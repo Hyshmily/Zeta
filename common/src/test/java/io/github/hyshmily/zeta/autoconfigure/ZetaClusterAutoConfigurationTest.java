@@ -91,10 +91,12 @@ class ZetaClusterAutoConfigurationTest {
 
   @Test
   void reportPlaneWiresRingAndReporterOnlyWhenReportSinkIsPresent() {
-    runner.withPropertyValues("zeta.report.enabled=true").run(ctx -> {
-      assertThat(ctx).hasSingleBean(ConsistentHashRing.class);
-      assertThat(ctx).doesNotHaveBean(KeyReporter.class);
-    });
+    runner
+      .withPropertyValues("zeta.report.enabled=true")
+      .run(ctx -> {
+        assertThat(ctx).hasSingleBean(ConsistentHashRing.class);
+        assertThat(ctx).doesNotHaveBean(KeyReporter.class);
+      });
 
     runner
       .withPropertyValues("zeta.report.enabled=true")
@@ -107,12 +109,14 @@ class ZetaClusterAutoConfigurationTest {
 
   @Test
   void syncPlaneRequiresSyncEnabledAndWiresPublisherWhenSinkPresent() {
-    runner.withPropertyValues("zeta.sync.enabled=true").run(ctx -> {
-      assertThat(ctx).doesNotHaveBean(CacheSyncPublisher.class);
-      assertThat(ctx).hasSingleBean(SyncContext.class);
-      assertThat(ctx).hasSingleBean(SyncPolicy.class);
-      assertThat(ctx).hasSingleBean(SyncReceiver.class);
-    });
+    runner
+      .withPropertyValues("zeta.sync.enabled=true")
+      .run(ctx -> {
+        assertThat(ctx).doesNotHaveBean(CacheSyncPublisher.class);
+        assertThat(ctx).hasSingleBean(SyncContext.class);
+        assertThat(ctx).hasSingleBean(SyncPolicy.class);
+        assertThat(ctx).hasSingleBean(SyncReceiver.class);
+      });
 
     runner
       .withPropertyValues("zeta.sync.enabled=true", "zeta.app-name=orders")
@@ -125,13 +129,15 @@ class ZetaClusterAutoConfigurationTest {
 
   @Test
   void decisionPlaneWiresHeatDirectoryHandlerAndWorkerListener() {
-    runner.withPropertyValues("zeta.decision.enabled=true", "zeta.app-name=orders").run(ctx -> {
-      assertThat(ctx).hasSingleBean(HeatDirectory.class);
-      assertThat(ctx).hasSingleBean(HeatPolicy.class);
-      assertThat(ctx).hasSingleBean(WorkerListener.class);
-      assertThat(ctx).hasBean("zetaHeatNotifyExecutor");
-      assertThat(ctx).hasBean("zetaDecisionScheduler");
-    });
+    runner
+      .withPropertyValues("zeta.decision.enabled=true", "zeta.app-name=orders")
+      .run(ctx -> {
+        assertThat(ctx).hasSingleBean(HeatDirectory.class);
+        assertThat(ctx).hasSingleBean(HeatPolicy.class);
+        assertThat(ctx).hasSingleBean(WorkerListener.class);
+        assertThat(ctx).hasBean("zetaHeatNotifyExecutor");
+        assertThat(ctx).hasBean("zetaDecisionScheduler");
+      });
 
     HeatPolicy custom = mock(HeatPolicy.class);
     runner

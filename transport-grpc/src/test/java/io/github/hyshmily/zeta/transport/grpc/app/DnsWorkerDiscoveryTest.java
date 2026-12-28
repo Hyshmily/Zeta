@@ -141,14 +141,12 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
   @Test
   void anEmptyAnswerAfterAFailureResetsTheOutageFlag() {
     int[] mode = { 0 };
-    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery(
-      "zeta-worker",
-      name ->
-        switch (mode[0]) {
-          case 0 -> throw new IllegalStateException("nameserver unreachable");
-          case 1 -> List.of();
-          default -> throw new IllegalStateException("nameserver unreachable again");
-        }
+    DnsWorkerDiscovery discovery = new DnsWorkerDiscovery("zeta-worker", name ->
+      switch (mode[0]) {
+        case 0 -> throw new IllegalStateException("nameserver unreachable");
+        case 1 -> List.of();
+        default -> throw new IllegalStateException("nameserver unreachable again");
+      }
     );
 
     Logger logger = (Logger) LoggerFactory.getLogger(DnsWorkerDiscovery.class);

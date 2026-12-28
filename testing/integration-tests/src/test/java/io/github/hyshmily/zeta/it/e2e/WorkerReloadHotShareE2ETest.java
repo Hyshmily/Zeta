@@ -58,41 +58,41 @@ class WorkerReloadHotShareE2ETest {
   private static final Duration AWAIT_TIMEOUT = Duration.ofSeconds(6);
 
   private static final String INITIAL_RULES = """
-  zeta:
-    worker:
-      defaults:
-        hot-qps: 10
-        cool-qps: 2
-        cool-for: 1500ms
-      rules:
-        - id: items
-          match: "item:*"
+    zeta:
+      worker:
+        defaults:
           hot-qps: 10
-          hot-share: 0.25
           cool-qps: 2
           cool-for: 1500ms
-  """;
+        rules:
+          - id: items
+            match: "item:*"
+            hot-qps: 10
+            hot-share: 0.25
+            cool-qps: 2
+            cool-for: 1500ms
+    """;
 
   private static final String RELOADED_RULES = """
-  zeta:
-    worker:
-      defaults:
-        hot-qps: 50
-        cool-qps: 5
-        cool-for: 1500ms
-      rules:
-        - id: items
-          match: "item:*"
-          hot-qps: 10
-          hot-share: 0.25
-          cool-qps: 2
+    zeta:
+      worker:
+        defaults:
+          hot-qps: 50
+          cool-qps: 5
           cool-for: 1500ms
-        - id: vip
-          match: "vip:*"
-          hot-qps: 5
-          cool-qps: 1
-          cool-for: 1500ms
-  """;
+        rules:
+          - id: items
+            match: "item:*"
+            hot-qps: 10
+            hot-share: 0.25
+            cool-qps: 2
+            cool-for: 1500ms
+          - id: vip
+            match: "vip:*"
+            hot-qps: 5
+            cool-qps: 1
+            cool-for: 1500ms
+    """;
 
   @TempDir
   Path tempDir;
@@ -213,21 +213,24 @@ class WorkerReloadHotShareE2ETest {
         long lowTickMs = Math.max(50L, window.windowMs() / (coolCount + 2L));
         AtomicLong lastBg = new AtomicLong(TimeSource.monotonicMillis());
         AtomicLong lastLow = new AtomicLong(lastBg.get());
-        Await.until(() -> {
-          long now = TimeSource.monotonicMillis();
-          long slice = pipeline.sliceIndex(now);
-          if (now - lastBg.get() >= bgTickMs) {
-            lastBg.set(now);
-            for (int i = 0; i < 10; i++) {
-              pipeline.onReport("item:bg" + i, bgTickPerKey, slice);
+        Await.until(
+          () -> {
+            long now = TimeSource.monotonicMillis();
+            long slice = pipeline.sliceIndex(now);
+            if (now - lastBg.get() >= bgTickMs) {
+              lastBg.set(now);
+              for (int i = 0; i < 10; i++) {
+                pipeline.onReport("item:bg" + i, bgTickPerKey, slice);
+              }
             }
-          }
-          if (now - lastLow.get() >= lowTickMs) {
-            lastLow.set(now);
-            pipeline.onReport("item:low-hot", 1L, slice);
-          }
-          return !registry.isHot("item:low-hot") && !zeta.detector().isClusterHot("item:low-hot");
-        }, AWAIT_TIMEOUT);
+            if (now - lastLow.get() >= lowTickMs) {
+              lastLow.set(now);
+              pipeline.onReport("item:low-hot", 1L, slice);
+            }
+            return !registry.isHot("item:low-hot") && !zeta.detector().isClusterHot("item:low-hot");
+          },
+          AWAIT_TIMEOUT
+        );
       });
     });
   }

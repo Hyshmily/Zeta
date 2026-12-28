@@ -717,15 +717,17 @@ public class SingleFlight {
     InFlight[] created = new InFlight[1];
     InFlight flight;
     try {
-      flight = inFlightLoads.asMap().computeIfAbsent(key, k -> {
-        long stamp = breaker.tryAcquireStamp();
-        if (stamp == CircuitBreaker.STAMP_REJECTED) {
-          return null;
-        }
-        InFlight candidate = new InFlight(breaker, stamp);
-        created[0] = candidate;
-        return candidate;
-      });
+      flight = inFlightLoads
+        .asMap()
+        .computeIfAbsent(key, k -> {
+          long stamp = breaker.tryAcquireStamp();
+          if (stamp == CircuitBreaker.STAMP_REJECTED) {
+            return null;
+          }
+          InFlight candidate = new InFlight(breaker, stamp);
+          created[0] = candidate;
+          return candidate;
+        });
     } catch (RuntimeException | Error e) {
       InFlight candidate = created[0];
       if (candidate != null) {
@@ -1900,7 +1902,7 @@ public class SingleFlight {
    */
   private static Throwable unwrapTransport(Throwable error) {
     Throwable failure = error;
-    while (failure instanceof CompletionException || failure instanceof ExecutionException) {
+    while ((failure instanceof CompletionException || failure instanceof ExecutionException)) {
       Throwable next = failure.getCause();
       if (next == null) {
         break;

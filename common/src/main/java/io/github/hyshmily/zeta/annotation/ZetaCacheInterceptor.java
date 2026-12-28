@@ -650,10 +650,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * @param operations the declared removals, in declaration order
    * @param resolved   the pre-body resolutions, or {@code null} when none was needed
    */
-  private void applyBeforeBody(
-    List<CachePlan.Invalidate.Operation> operations,
-    @Nullable Object @Nullable [] resolved
-  ) {
+  private void applyBeforeBody(List<CachePlan.Invalidate.Operation> operations, @Nullable Object@Nullable [] resolved) {
     if (resolved == null) {
       return;
     }
@@ -681,7 +678,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    */
   private void applyAfterBody(
     List<CachePlan.Invalidate.Operation> operations,
-    @Nullable Object @Nullable [] resolved,
+    @Nullable Object@Nullable [] resolved,
     Method specific,
     @Nullable Object[] args,
     @Nullable ZetaEvaluationContext context
@@ -765,7 +762,7 @@ public final class ZetaCacheInterceptor implements MethodInterceptor {
    * <p>A {@code null} entry indicates no pre-resolved work (either because the operation runs after
    * the body, its pre-body condition evaluated to {@code false}, or its key set was empty).
    */
-  private @Nullable Object @Nullable [] resolveBeforeBody(
+  private @Nullable Object@Nullable [] resolveBeforeBody(
     @Nullable Object[] args,
     Method specific,
     @Nullable ZetaEvaluationContext pre,

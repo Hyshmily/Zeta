@@ -1056,7 +1056,9 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     // stays a positive int.
     Assert.isTrue(
       opMaxCount > 0 && opMaxCount <= LOCAL_CAPACITY / 2,
-      "opMaxCount must be in (0, " + LOCAL_CAPACITY / 2 + "] so the open-addressing probe can never fill the local map"
+      "opMaxCount must be in (0, " +
+        (LOCAL_CAPACITY / 2) +
+        "] so the open-addressing probe can never fill the local map"
     );
     Assert.isTrue(hotLimit >= 0 && hotLimit <= MAX_HOT_LIMIT, "hotLimit must be in [0, " + MAX_HOT_LIMIT + "]");
     this.batchConsumer = batchConsumer;
@@ -1086,7 +1088,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
    * @return the admission ceiling
    */
   private static long capacityLimitOf(int capacity) {
-    return capacity > 0 ? capacity + capacity / 10L : Long.MAX_VALUE;
+    return capacity > 0 ? capacity + (capacity / 10L) : Long.MAX_VALUE;
   }
 
   /**
@@ -2872,14 +2874,14 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     if (floorBelowBucketEdge) {
       for (int i = 0; i < scanLimit; i++) {
         long v = counts[candidateIdx[i]];
-        if (v >>> bucket == 1 && v < minVal) {
+        if ((v >>> bucket) == 1 && v < minVal) {
           minVal = v;
         }
       }
     } else {
       for (int i = 0; i < scanLimit; i++) {
         long v = counts[i];
-        if (v >>> bucket == 1 && v < minVal) {
+        if ((v >>> bucket) == 1 && v < minVal) {
           minVal = v;
         }
       }
@@ -2901,14 +2903,14 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
     if (floorBelowBucketEdge) {
       for (int i = 0; i < scanLimit; i++) {
         long v = counts[candidateIdx[i]];
-        if (v >>> bucket == 1) {
+        if ((v >>> bucket) == 1) {
           selectValues[n++] = v;
         }
       }
     } else {
       for (int i = 0; i < scanLimit; i++) {
         long v = counts[i];
-        if (v >>> bucket == 1) {
+        if ((v >>> bucket) == 1) {
           selectValues[n++] = v;
         }
       }
@@ -3026,7 +3028,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
         long y = a[lo + (int) (((seed & 0xFFFFFFFFL) * span) >>> 32)];
         seed = seed * 1664525 + 1013904223;
         long z = a[lo + (int) (((seed & 0xFFFFFFFFL) * span) >>> 32)];
-        pivot = x <= y ? (y <= z ? y : Math.max(x, z)) : x <= z ? x : Math.max(y, z);
+        pivot = (x <= y) ? (y <= z ? y : Math.max(x, z)) : (x <= z ? x : Math.max(y, z));
       } else {
         pivot = a[(lo + hi) >>> 1];
       }
@@ -5146,12 +5148,12 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      */
     private WalkEnding releaseEnding(double renewal) {
       Walk walk = Objects.requireNonNull(this.walk, "releaseEnding is only called during a release walk");
-      walk.crashStreak = renewal < walk.crashBar ? walk.crashStreak + 1 : 0;
+      walk.crashStreak = (renewal < walk.crashBar) ? walk.crashStreak + 1 : 0;
       if (walk.crashStreak >= RELEASE_CRASH_PERSISTENCE) {
         return WalkEnding.CRASHED;
       }
       walk.samples++;
-      walk.beatBase |= renewal >= walk.baseSmoothed - 0.5 * MIN_TIDAL_EVIDENCE;
+      walk.beatBase |= renewal >= walk.baseSmoothed - (0.5 * MIN_TIDAL_EVIDENCE);
       if (walk.samples >= TIDAL_WALK_BUDGET) {
         return walk.beatBase ? WalkEnding.CONFIRMED : WalkEnding.FAILED;
       }
@@ -5292,7 +5294,7 @@ public class WaveCounter extends WaveCounterHotPad implements InitializingBean, 
      */
     void onVolume(long snapshotSum, long windowMs) {
       double rate = (snapshotSum * 1000.0) / Math.max(1L, windowMs);
-      volumeRate = volumeRate == 0.0 ? rate : volumeRate + VOLUME_ALPHA * (rate - volumeRate);
+      volumeRate = (volumeRate == 0.0) ? rate : volumeRate + VOLUME_ALPHA * (rate - volumeRate);
     }
 
     /** @return true when the rate EWMA is below the quiet threshold */

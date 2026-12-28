@@ -74,17 +74,20 @@ class HotKeyKeepWarmE2ETest {
       // Refresh read evidence after arming so the local-read gate observes a read inside the active cycle.
       AtomicReference<CacheEntry> renewedRef = new AtomicReference<>();
       AtomicInteger observedLoad = new AtomicInteger();
-      Await.until(() -> {
-        app.zeta().getIfPresent("hot:item");
-        int count = loads.get();
-        CacheEntry entry = app.rawCache().getIfPresent("hot:item");
-        if (count >= 2 && entry != null && ("v" + count).equals(entry.value())) {
-          observedLoad.set(count);
-          renewedRef.set(entry);
-          return true;
-        }
-        return false;
-      }, AWAIT_TIMEOUT);
+      Await.until(
+        () -> {
+          app.zeta().getIfPresent("hot:item");
+          int count = loads.get();
+          CacheEntry entry = app.rawCache().getIfPresent("hot:item");
+          if (count >= 2 && entry != null && ("v" + count).equals(entry.value())) {
+            observedLoad.set(count);
+            renewedRef.set(entry);
+            return true;
+          }
+          return false;
+        },
+        AWAIT_TIMEOUT
+      );
 
       CacheEntry renewed = renewedRef.get();
       assertThat(renewed).isNotNull();
@@ -135,16 +138,19 @@ class HotKeyKeepWarmE2ETest {
 
       AtomicReference<CacheEntry> renewedRef = new AtomicReference<>();
       AtomicInteger observedLoad = new AtomicInteger();
-      Await.until(() -> {
-        int count = loads.get();
-        CacheEntry entry = app.rawCache().getIfPresent("fallback:k1");
-        if (count >= 2 && entry != null && ("v" + count).equals(entry.value())) {
-          observedLoad.set(count);
-          renewedRef.set(entry);
-          return true;
-        }
-        return false;
-      }, AWAIT_TIMEOUT);
+      Await.until(
+        () -> {
+          int count = loads.get();
+          CacheEntry entry = app.rawCache().getIfPresent("fallback:k1");
+          if (count >= 2 && entry != null && ("v" + count).equals(entry.value())) {
+            observedLoad.set(count);
+            renewedRef.set(entry);
+            return true;
+          }
+          return false;
+        },
+        AWAIT_TIMEOUT
+      );
       CacheEntry renewed = renewedRef.get();
       assertThat(renewed).isNotNull();
       assertThat(renewed.getHardTtlMs()).isEqualTo(HARD_TTL.toMillis());

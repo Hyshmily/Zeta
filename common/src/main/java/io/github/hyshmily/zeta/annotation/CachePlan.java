@@ -801,7 +801,7 @@ sealed interface CachePlan {
     Ttl hardTtl,
     Ttl softTtl
   ) {
-    return anyReferencesRoot(key, condition, unless) || hardTtl.referencesRoot() || softTtl.referencesRoot();
+    return (anyReferencesRoot(key, condition, unless) || hardTtl.referencesRoot() || softTtl.referencesRoot());
   }
 
   /**
@@ -1368,7 +1368,7 @@ sealed interface CachePlan {
       if (length == 0) {
         return false;
       }
-      int start = text.charAt(0) == '+' || text.charAt(0) == '-' ? 1 : 0;
+      int start = (text.charAt(0) == '+' || text.charAt(0) == '-') ? 1 : 0;
       if (start == length) {
         return false;
       }

@@ -88,7 +88,7 @@ public record TtlDeclaration(long hardTtlMs, long softTtlMs) {
    */
   public Ttl resolve(Ttl fallback) {
     long hard = hardTtlMs > 0L ? hardTtlMs : fallback.hardTtlMs();
-    long soft = softTtlMs < 0L ? 0L : softTtlMs > 0L ? softTtlMs : fallback.softTtlMs();
+    long soft = softTtlMs < 0L ? 0L : (softTtlMs > 0L ? softTtlMs : fallback.softTtlMs());
     return Ttl.fromMillis(hard, soft);
   }
 }

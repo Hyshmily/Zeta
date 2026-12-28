@@ -85,7 +85,7 @@ public final class ParameterBindings {
    * {@code beanClass}, and only an array (or an unresolved type variable) marks the signature as
    * possibly carrying an array.
    */
-  public static ParameterBindings of(Class<?> beanClass, Method method, String @Nullable [] parameterNames) {
+  public static ParameterBindings of(Class<?> beanClass, Method method, String@Nullable [] parameterNames) {
     int count = method.getParameterCount();
     if (count == 0) {
       return EMPTY;

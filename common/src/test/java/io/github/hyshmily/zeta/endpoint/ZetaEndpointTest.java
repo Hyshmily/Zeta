@@ -201,16 +201,10 @@ class ZetaEndpointTest {
 
     Map<String, Object> local = (Map<String, Object>) endpoint.info(null).get("local");
     List<Map<String, Object>> topKeys = (List<Map<String, Object>>) local.get("topKeys");
-    assertThat((String) topKeys.get(0).get("key"))
-      .startsWith("k#")
-      .endsWith("(len=11)")
-      .doesNotContain("13800000000");
+    assertThat((String) topKeys.get(0).get("key")).startsWith("k#").endsWith("(len=11)").doesNotContain("13800000000");
 
     Map<String, Object> perKey = endpoint.info("13800000000");
-    assertThat((String) perKey.get("key"))
-      .startsWith("k#")
-      .endsWith("(len=11)")
-      .doesNotContain("13800000000");
+    assertThat((String) perKey.get("key")).startsWith("k#").endsWith("(len=11)").doesNotContain("13800000000");
   }
 
   @Test

@@ -188,9 +188,7 @@ class ApproachingHotEndpointTest {
       List<Map<String, Object>> redactedRows = (List<Map<String, Object>>) redactedEndpoint
         .info(null, null, 1)
         .get("approachingHot");
-      assertThat((String) redactedRows.get(0).get("key"))
-        .contains("#")
-        .contains("(len=5)");
+      assertThat((String) redactedRows.get(0).get("key")).contains("#").contains("(len=5)");
     } finally {
       meterRegistry.close();
     }

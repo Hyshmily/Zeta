@@ -87,10 +87,12 @@ class ZetaGrpcTransportAutoConfigurationTest {
 
   @Test
   void withoutStreamTransportReportPlaneStaysUnwired() {
-    standalone.withPropertyValues("zeta.app-name=order", "zeta.cluster.instance-id=app-1").run(context -> {
-      assertThat(context).hasNotFailed();
-      assertThat(context).doesNotHaveBean(ReportSink.class);
-    });
+    standalone
+      .withPropertyValues("zeta.app-name=order", "zeta.cluster.instance-id=app-1")
+      .run(context -> {
+        assertThat(context).hasNotFailed();
+        assertThat(context).doesNotHaveBean(ReportSink.class);
+      });
   }
 
   @Test

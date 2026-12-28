@@ -112,10 +112,13 @@ class KeyReporterTest {
   }
 
   private void awaitDropped(long minCount) {
-    Await.until(() -> {
-      KeyReporter.DispatcherStats stats = reporter.dispatcherStats();
-      return stats != null && stats.dropped() >= minCount;
-    }, AWAIT_TIMEOUT);
+    Await.until(
+      () -> {
+        KeyReporter.DispatcherStats stats = reporter.dispatcherStats();
+        return stats != null && stats.dropped() >= minCount;
+      },
+      AWAIT_TIMEOUT
+    );
   }
 
   @Test
@@ -225,10 +228,13 @@ class KeyReporterTest {
     record(reporterCounter, "key-y");
     // Wait until both keys appear across all messages (eager swap may
     // split keys across multiple batches).
-    Await.until(() -> {
-      Map<String, Long> merged = mergedCounts();
-      return merged.containsKey("key-x") && merged.containsKey("key-y");
-    }, AWAIT_TIMEOUT);
+    Await.until(
+      () -> {
+        Map<String, Long> merged = mergedCounts();
+        return merged.containsKey("key-x") && merged.containsKey("key-y");
+      },
+      AWAIT_TIMEOUT
+    );
   }
 
   @Test
@@ -380,10 +386,13 @@ class KeyReporterTest {
       // First flush: locateNode throws inside the detached routing task.
       record(failingCounter, "boom-key");
 
-      Await.until(() -> {
-        KeyReporter.RoutingStats stats = failing.routingStats();
-        return stats != null && stats.unroutableKeys() > 0;
-      }, AWAIT_TIMEOUT);
+      Await.until(
+        () -> {
+          KeyReporter.RoutingStats stats = failing.routingStats();
+          return stats != null && stats.unroutableKeys() > 0;
+        },
+        AWAIT_TIMEOUT
+      );
       KeyReporter.RoutingStats stats = failing.routingStats();
       assertThat(stats).isNotNull();
       assertThat(stats.unroutableKeys()).isPositive();
@@ -428,10 +437,13 @@ class KeyReporterTest {
     resilient.start();
     try {
       record(counter, "first-key");
-      Await.until(() -> {
-        KeyReporter.DispatcherStats stats = resilient.dispatcherStats();
-        return stats != null && stats.publishFailed() == 1L;
-      }, AWAIT_TIMEOUT);
+      Await.until(
+        () -> {
+          KeyReporter.DispatcherStats stats = resilient.dispatcherStats();
+          return stats != null && stats.publishFailed() == 1L;
+        },
+        AWAIT_TIMEOUT
+      );
 
       record(counter, "second-key");
       awaitPublish(1);

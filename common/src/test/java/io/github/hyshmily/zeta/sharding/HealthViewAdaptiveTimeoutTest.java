@@ -126,12 +126,8 @@ class HealthViewAdaptiveTimeoutTest {
     }
 
     record.onHeartbeatSample(now - 3_500L, 10_000L);
-    assertThat(record.isAlive(now, 10_000, 3_000))
-      .as("evidence older than the adaptive floor is dead")
-      .isFalse();
-    assertThat(record.isAlive(now, 10_000, 0))
-      .as("the same evidence is well inside the static window")
-      .isTrue();
+    assertThat(record.isAlive(now, 10_000, 3_000)).as("evidence older than the adaptive floor is dead").isFalse();
+    assertThat(record.isAlive(now, 10_000, 0)).as("the same evidence is well inside the static window").isTrue();
 
     record.onHeartbeatSample(now - 2_000L, 10_000L);
     assertThat(record.isAlive(now, 10_000, 3_000)).isTrue();

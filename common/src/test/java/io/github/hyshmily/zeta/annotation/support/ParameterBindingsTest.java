@@ -99,9 +99,11 @@ class ParameterBindingsTest {
   void singleEmptyNestedVarargsRowIsPreserved() throws NoSuchMethodException {
     Method method = ParameterBindingsTest.class.getMethod("nestedVarargs", String[][].class);
 
-    Object[] packed = ParameterBindings.pack(method.getParameterTypes(), method.isVarArgs(), new Object[] {
-      new String[0],
-    });
+    Object[] packed = ParameterBindings.pack(
+      method.getParameterTypes(),
+      method.isVarArgs(),
+      new Object[] { new String[0] }
+    );
 
     assertThat(packed).hasSize(1);
     assertThat((String[][]) packed[0]).hasDimensions(1, 0);
@@ -112,10 +114,11 @@ class ParameterBindingsTest {
   void expandedNestedVarargsTailIsPacked() throws NoSuchMethodException {
     Method method = ParameterBindingsTest.class.getMethod("nestedVarargs", String[][].class);
 
-    Object[] packed = ParameterBindings.pack(method.getParameterTypes(), method.isVarArgs(), new Object[] {
-      new Object[] { "a" },
-      new Object[] { "b" },
-    });
+    Object[] packed = ParameterBindings.pack(
+      method.getParameterTypes(),
+      method.isVarArgs(),
+      new Object[] { new Object[] { "a" }, new Object[] { "b" } }
+    );
 
     assertThat((Object[]) packed[0]).containsExactly(new String[] { "a" }, new String[] { "b" });
   }
@@ -125,9 +128,11 @@ class ParameterBindingsTest {
   void erasedPackedPrimitiveVarargsTailIsAdapted() throws NoSuchMethodException {
     Method method = ParameterBindingsTest.class.getMethod("primitiveNestedVarargs", int[][].class);
 
-    Object[] packed = ParameterBindings.pack(method.getParameterTypes(), method.isVarArgs(), new Object[] {
-      new Object[] { new Object[] { 1, 2 } },
-    });
+    Object[] packed = ParameterBindings.pack(
+      method.getParameterTypes(),
+      method.isVarArgs(),
+      new Object[] { new Object[] { new Object[] { 1, 2 } } }
+    );
 
     assertThat(packed).hasSize(1);
     assertThat(packed[0]).isInstanceOf(int[][].class);
@@ -211,7 +216,7 @@ class ParameterBindingsTest {
 
   public void serializableArg(Serializable payload) {}
 
-  private String @Nullable [] names(Method method) {
+  private String@Nullable [] names(Method method) {
     return parameterNames.getParameterNames(method);
   }
 }

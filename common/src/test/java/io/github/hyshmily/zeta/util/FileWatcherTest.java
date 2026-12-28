@@ -240,11 +240,8 @@ class FileWatcherTest {
     Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
   }
 
-  private static void assertNoCallbackWithin(
-    AtomicInteger calls,
-    int expected,
-    long waitMs
-  ) throws InterruptedException {
+  private static void assertNoCallbackWithin(AtomicInteger calls, int expected, long waitMs)
+    throws InterruptedException {
     CountDownLatch latch = new CountDownLatch(1);
     assertThat(latch.await(waitMs, TimeUnit.MILLISECONDS)).isFalse();
     assertThat(calls.get()).isEqualTo(expected);

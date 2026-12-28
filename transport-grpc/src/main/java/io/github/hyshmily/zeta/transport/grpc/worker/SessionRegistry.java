@@ -92,7 +92,7 @@ public final class SessionRegistry {
   private final AtomicInteger liveCount = new AtomicInteger();
   private final AtomicLong dropped = new AtomicLong();
   private final AtomicLong opened = new AtomicLong();
-  private final FanoutShard @Nullable [] shards;
+  private final FanoutShard@Nullable [] shards;
   private final int maxBatchBytes;
   private final int shardMask;
 

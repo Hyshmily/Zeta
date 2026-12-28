@@ -159,7 +159,7 @@ final class PipelineReplayHarness {
     long peakHotKeys
   ) {
     long ringBytes = ClassLayout.parseInstance(new long[geometry.alignedSlices() << 1]).instanceSize();
-    long gateBytes = maxTrackedKeys > 0L || admitThreshold > 0 ? 2L * admitGateBlockBytes(maxTrackedKeys) : 0L;
+    long gateBytes = (maxTrackedKeys > 0L || admitThreshold > 0) ? 2L * admitGateBlockBytes(maxTrackedKeys) : 0L;
     long windowBytes = peakTrackedWindows * (KEY_WINDOW_BYTES + ringBytes + CHM_NODE_BYTES);
     long hotBytes = peakHotKeys * (HE_BYTES + CHM_NODE_BYTES);
     return gateBytes + windowBytes + hotBytes;
@@ -472,12 +472,11 @@ final class PipelineReplayHarness {
       }
     }
 
-    double precision = tp + fp == 0L ? Double.NaN : (double) tp / (double) (tp + fp);
-    double recall = tp + fn == 0L ? Double.NaN : (double) tp / (double) (tp + fn);
-    double f1 =
-      Double.isNaN(precision) || Double.isNaN(recall) || precision + recall == 0.0d
-        ? Double.NaN
-        : (2.0d * precision * recall) / (precision + recall);
+    double precision = (tp + fp) == 0L ? Double.NaN : (double) tp / (double) (tp + fp);
+    double recall = (tp + fn) == 0L ? Double.NaN : (double) tp / (double) (tp + fn);
+    double f1 = (Double.isNaN(precision) || Double.isNaN(recall) || precision + recall == 0.0d)
+      ? Double.NaN
+      : (2.0d * precision * recall) / (precision + recall);
 
     long[] ttdSorted = toSortedArray(ttdSamples);
     long[] ttcSorted = toSortedArray(ttcSamples);

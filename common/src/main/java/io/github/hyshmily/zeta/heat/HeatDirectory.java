@@ -183,39 +183,41 @@ public final class HeatDirectory {
   public LeaseOutcome grant(WorkerDecision decision) {
     DecisionStamp incoming = decision.stamp();
     LeaseOutcome[] result = new LeaseOutcome[1];
-    clusterLeases.asMap().compute(decision.key(), (key, existing) -> {
-      // Liveness is judged inside the bin lock at the same instant as the resident, so an
-      // incoming decision from a dead incarnation never installs a lease or strips a same-node
-      // resident's version stamp.
-      if (!isIncarnationAlive(incoming)) {
-        result[0] = LeaseOutcome.SKIPPED_DEAD;
-        return existing;
-      }
-      boolean staysHot = false;
-      HeatLease dead = null;
-      if (existing != null) {
-        // A same-incarnation resident shares the incoming liveness verdict above, keeping the
-        // resident's stamp intact across heartbeat-boundary transitions (matching revoke()).
-        boolean sameOwner = existing.stamp().sameIncarnationAs(incoming);
-        boolean aliveHot = existing.hot() && (sameOwner || isIncarnationAlive(existing.stamp()));
-        DecisionStamp resident = existing.cool() || aliveHot ? existing.stamp() : null;
-        if (VersionGuard.shouldSkipForWorker(resident, incoming)) {
-          result[0] = LeaseOutcome.SKIPPED_STALE;
+    clusterLeases
+      .asMap()
+      .compute(decision.key(), (key, existing) -> {
+        // Liveness is judged inside the bin lock at the same instant as the resident, so an
+        // incoming decision from a dead incarnation never installs a lease or strips a same-node
+        // resident's version stamp.
+        if (!isIncarnationAlive(incoming)) {
+          result[0] = LeaseOutcome.SKIPPED_DEAD;
           return existing;
         }
-        // A same-node newer epoch means the lease's owner restarted even before the health view
-        // observes it. A different live Worker keeps the key continuously hot.
-        staysHot = aliveHot && !isSameNodeNewerEpoch(existing, incoming);
-        if (existing.hot() && !staysHot) {
-          dead = existing;
+        boolean staysHot = false;
+        HeatLease dead = null;
+        if (existing != null) {
+          // A same-incarnation resident shares the incoming liveness verdict above, keeping the
+          // resident's stamp intact across heartbeat-boundary transitions (matching revoke()).
+          boolean sameOwner = existing.stamp().sameIncarnationAs(incoming);
+          boolean aliveHot = existing.hot() && (sameOwner || isIncarnationAlive(existing.stamp()));
+          DecisionStamp resident = existing.cool() || aliveHot ? existing.stamp() : null;
+          if (VersionGuard.shouldSkipForWorker(resident, incoming)) {
+            result[0] = LeaseOutcome.SKIPPED_STALE;
+            return existing;
+          }
+          // A same-node newer epoch means the lease's owner restarted even before the health view
+          // observes it. A different live Worker keeps the key continuously hot.
+          staysHot = aliveHot && !isSameNodeNewerEpoch(existing, incoming);
+          if (existing.hot() && !staysHot) {
+            dead = existing;
+          }
         }
-      }
-      // A different Worker or a restarted incarnation is a new grant even when its version is
-      // below the resident one: those counters are node-local and incomparable.
-      HeatLease granted = new HeatLease(key, incoming, TimeSource.monotonicMillis());
-      result[0] = LeaseOutcome.granted(!staysHot, dead, granted);
-      return granted;
-    });
+        // A different Worker or a restarted incarnation is a new grant even when its version is
+        // below the resident one: those counters are node-local and incomparable.
+        HeatLease granted = new HeatLease(key, incoming, TimeSource.monotonicMillis());
+        result[0] = LeaseOutcome.granted(!staysHot, dead, granted);
+        return granted;
+      });
     LeaseOutcome outcome = result[0];
     HeatLease grantedLease = outcome.grantedLease();
     if (grantedLease != null) {
@@ -250,63 +252,65 @@ public final class HeatDirectory {
     reconcileRingForCrossNodeCool(key, incoming);
 
     LeaseOutcome[] result = new LeaseOutcome[1];
-    clusterLeases.asMap().compute(key, (k, existing) -> {
-      boolean incomingAlive = isIncarnationAlive(incoming);
-      boolean sameOwner = existing != null && existing.stamp().sameIncarnationAs(incoming);
-      // A resident of the same incarnation shares the probe above: asking twice could split the
-      // verdict (alive for the COOL, dead for the lease) and pick INCARNATION_DEAD for a pair
-      // that is in fact one live incarnation cooling its own grant.
-      boolean aliveResident = existing != null && (sameOwner ? incomingAlive : isIncarnationAlive(existing.stamp()));
+    clusterLeases
+      .asMap()
+      .compute(key, (k, existing) -> {
+        boolean incomingAlive = isIncarnationAlive(incoming);
+        boolean sameOwner = existing != null && existing.stamp().sameIncarnationAs(incoming);
+        // A resident of the same incarnation shares the probe above: asking twice could split the
+        // verdict (alive for the COOL, dead for the lease) and pick INCARNATION_DEAD for a pair
+        // that is in fact one live incarnation cooling its own grant.
+        boolean aliveResident = existing != null && (sameOwner ? incomingAlive : isIncarnationAlive(existing.stamp()));
 
-      // Liveness first: a COOL that arrives after its own Worker restarted carries a lower epoch
-      // than the resident's. The version guard reports that ordering as an epoch regression and
-      // the operator sees "Worker epoch file lost" for a healthy rolling restart; the real cause
-      // is that the sender's incarnation is gone. Judging the sender first keeps the two alarms
-      // apart (matching grant()).
-      if (!incomingAlive) {
-        // A delayed COOL from a dead incarnation may still pair-close the HOT it issued in the
-        // same incarnation; it must never revoke a lease owned by a live or newer incarnation.
-        if (existing != null && existing.hot() && sameOwner) {
-          if (VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
-            result[0] = LeaseOutcome.SKIPPED_STALE;
-            return existing;
+        // Liveness first: a COOL that arrives after its own Worker restarted carries a lower epoch
+        // than the resident's. The version guard reports that ordering as an epoch regression and
+        // the operator sees "Worker epoch file lost" for a healthy rolling restart; the real cause
+        // is that the sender's incarnation is gone. Judging the sender first keeps the two alarms
+        // apart (matching grant()).
+        if (!incomingAlive) {
+          // A delayed COOL from a dead incarnation may still pair-close the HOT it issued in the
+          // same incarnation; it must never revoke a lease owned by a live or newer incarnation.
+          if (existing != null && existing.hot() && sameOwner) {
+            if (VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
+              result[0] = LeaseOutcome.SKIPPED_STALE;
+              return existing;
+            }
+            result[0] = LeaseOutcome.revoked(existing, HeatLease.EndReason.INCARNATION_DEAD);
+            // Leave the COOL tombstone behind instead of deleting the record: a heartbeat gap inside
+            // one epoch is not a restart, so the incarnation may come back, and a network-delayed
+            // HOT the Worker sent before the gap must not resurrect a key this COOL ended. The
+            // tombstone is safe across eras — a new epoch and a different Worker both outrank it,
+            // and a cross-node COOL over it is allowed by the ghost-COOL guard because the
+            // tombstone's own owner is no longer alive.
+            return new HeatLease(k, incoming, TimeSource.monotonicMillis());
           }
-          result[0] = LeaseOutcome.revoked(existing, HeatLease.EndReason.INCARNATION_DEAD);
-          // Leave the COOL tombstone behind instead of deleting the record: a heartbeat gap inside
-          // one epoch is not a restart, so the incarnation may come back, and a network-delayed
-          // HOT the Worker sent before the gap must not resurrect a key this COOL ended. The
-          // tombstone is safe across eras — a new epoch and a different Worker both outrank it,
-          // and a cross-node COOL over it is allowed by the ghost-COOL guard because the
-          // tombstone's own owner is no longer alive.
-          return new HeatLease(k, incoming, TimeSource.monotonicMillis());
+
+          result[0] = LeaseOutcome.SKIPPED_DEAD;
+          return existing;
         }
 
-        result[0] = LeaseOutcome.SKIPPED_DEAD;
-        return existing;
-      }
+        if (existing != null && VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
+          result[0] = LeaseOutcome.SKIPPED_STALE;
+          return existing;
+        }
 
-      if (existing != null && VersionGuard.shouldSkipForWorker(existing.stamp(), incoming)) {
-        result[0] = LeaseOutcome.SKIPPED_STALE;
-        return existing;
-      }
+        if (aliveResident && isStaleCrossNodeCool(existing, key, incoming)) {
+          result[0] = LeaseOutcome.SKIPPED_GHOST;
+          return existing;
+        }
 
-      if (aliveResident && isStaleCrossNodeCool(existing, key, incoming)) {
-        result[0] = LeaseOutcome.SKIPPED_GHOST;
-        return existing;
-      }
+        if (existing != null && existing.hot()) {
+          boolean liveOwner = aliveResident && !isSameNodeNewerEpoch(existing, incoming);
+          result[0] = LeaseOutcome.revoked(
+            existing,
+            liveOwner ? HeatLease.EndReason.COOL : HeatLease.EndReason.INCARNATION_DEAD
+          );
+        } else {
+          result[0] = LeaseOutcome.APPLIED_UNCHANGED;
+        }
 
-      if (existing != null && existing.hot()) {
-        boolean liveOwner = aliveResident && !isSameNodeNewerEpoch(existing, incoming);
-        result[0] = LeaseOutcome.revoked(
-          existing,
-          liveOwner ? HeatLease.EndReason.COOL : HeatLease.EndReason.INCARNATION_DEAD
-        );
-      } else {
-        result[0] = LeaseOutcome.APPLIED_UNCHANGED;
-      }
-
-      return new HeatLease(k, incoming, TimeSource.monotonicMillis());
-    });
+        return new HeatLease(k, incoming, TimeSource.monotonicMillis());
+      });
     return result[0];
   }
 
@@ -372,17 +376,19 @@ public final class HeatDirectory {
    */
   public @Nullable HeatLease revokeAbsent(String key, String workerId, long epoch, long fenceVersion) {
     HeatLease[] ended = new HeatLease[1];
-    clusterLeases.asMap().computeIfPresent(key, (k, existing) -> {
-      // Liveness is re-judged at the same instant as the resident: a Worker that restarted
-      // between the caller's walk and this bin lock would otherwise leave a COOL tombstone owned
-      // by an incarnation no later decision can outrank.
-      if (!isIncarnationAlive(workerId, epoch) || !matchesFence(existing, workerId, epoch, fenceVersion)) {
-        return existing;
-      }
-      ended[0] = existing;
-      DecisionStamp tombstone = new DecisionStamp(existing.stamp().version(), workerId, epoch, DecisionKind.COOL);
-      return new HeatLease(k, tombstone, TimeSource.monotonicMillis());
-    });
+    clusterLeases
+      .asMap()
+      .computeIfPresent(key, (k, existing) -> {
+        // Liveness is re-judged at the same instant as the resident: a Worker that restarted
+        // between the caller's walk and this bin lock would otherwise leave a COOL tombstone owned
+        // by an incarnation no later decision can outrank.
+        if (!isIncarnationAlive(workerId, epoch) || !matchesFence(existing, workerId, epoch, fenceVersion)) {
+          return existing;
+        }
+        ended[0] = existing;
+        DecisionStamp tombstone = new DecisionStamp(existing.stamp().version(), workerId, epoch, DecisionKind.COOL);
+        return new HeatLease(k, tombstone, TimeSource.monotonicMillis());
+      });
     return ended[0];
   }
 

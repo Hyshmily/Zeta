@@ -230,13 +230,8 @@ class WireCodecGoldenTest {
     assertThat(WireCodec.decodeHeartbeat(badHeartbeatFlags)).isNull();
   }
 
-  private static void assertSingleSync(
-    String file,
-    SyncType type,
-    long id,
-    long version,
-    String key
-  ) throws IOException {
+  private static void assertSingleSync(String file, SyncType type, long id, long version, String key)
+    throws IOException {
     WireFrame encoded = WireCodec.encodeSync("order", "inst-1", 7L, type, id, version, key);
     WireFrame frame = verifyOrUpdate(file, WireFrame.Tag.SYNC, encoded);
 
@@ -245,13 +240,8 @@ class WireCodecGoldenTest {
     assertThat(decoded).isEqualTo(new WireCodec.SingleSync("inst-1", 7L, new SyncEvent(key, type, version, id)));
   }
 
-  private static void assertDecision(
-    String file,
-    DecisionKind kind,
-    long version,
-    long epoch,
-    long id
-  ) throws IOException {
+  private static void assertDecision(String file, DecisionKind kind, long version, long epoch, long id)
+    throws IOException {
     WireFrame encoded = WireCodec.encodeDecision("user:42", kind, version, epoch, id, "worker-1", "order");
     WireFrame frame = verifyOrUpdate(file, WireFrame.Tag.DECISION, encoded);
 
@@ -303,19 +293,13 @@ class WireCodecGoldenTest {
         }
       }
     }
-    assertThat(digits.length() % 2)
-      .as("even number of hex digits")
-      .isZero();
+    assertThat(digits.length() % 2).as("even number of hex digits").isZero();
     byte[] out = new byte[digits.length() / 2];
     for (int i = 0; i < out.length; i++) {
       int hi = Character.digit(digits.charAt(i * 2), 16);
       int lo = Character.digit(digits.charAt(i * 2 + 1), 16);
-      assertThat(hi)
-        .as("hex digit at %d", i * 2)
-        .isBetween(0, 15);
-      assertThat(lo)
-        .as("hex digit at %d", i * 2 + 1)
-        .isBetween(0, 15);
+      assertThat(hi).as("hex digit at %d", i * 2).isBetween(0, 15);
+      assertThat(lo).as("hex digit at %d", i * 2 + 1).isBetween(0, 15);
       out[i] = (byte) ((hi << 4) | lo);
     }
     return out;

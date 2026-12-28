@@ -162,14 +162,16 @@ class WriteAndInvalidationSpecTest {
     try (ZetaFixture fixture = ZetaFixture.builder().stampClock(clockAt(7L)).build()) {
       fixture.cache().setWarmScheduler(warmScheduler);
 
-      String served = fixture.cache().get(
-        "k",
-        () -> {
-          fixture.rawCache().put("k", entry("raced", 7L));
-          return "loaded";
-        },
-        GetPolicy.defaults().noReport()
-      );
+      String served = fixture
+        .cache()
+        .get(
+          "k",
+          () -> {
+            fixture.rawCache().put("k", entry("raced", 7L));
+            return "loaded";
+          },
+          GetPolicy.defaults().noReport()
+        );
 
       assertThat(served).isEqualTo("loaded");
       assertThat(fixture.rawCache().getIfPresent("k").value()).isEqualTo("raced");

@@ -334,19 +334,16 @@ class WorkerListenerSnapshotTest {
     boolean newlyHot,
     boolean fromSnapshot
   ) {
-    return (HeatContext) Proxy.newProxyInstance(
-      type.getClassLoader(),
-      new Class<?>[] { type },
-      (proxy, method, args) ->
-        switch (method.getName()) {
-          case "decision" -> decision;
-          case "newlyHot" -> newlyHot;
-          case "fromSnapshot" -> fromSnapshot;
-          case "toString" -> "HeatContext[" + decision.key() + "]";
-          case "hashCode" -> System.identityHashCode(proxy);
-          case "equals" -> proxy == args[0];
-          default -> defaultValue(method.getReturnType());
-        }
+    return (HeatContext) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, (proxy, method, args) ->
+      switch (method.getName()) {
+        case "decision" -> decision;
+        case "newlyHot" -> newlyHot;
+        case "fromSnapshot" -> fromSnapshot;
+        case "toString" -> "HeatContext[" + decision.key() + "]";
+        case "hashCode" -> System.identityHashCode(proxy);
+        case "equals" -> proxy == args[0];
+        default -> defaultValue(method.getReturnType());
+      }
     );
   }
 

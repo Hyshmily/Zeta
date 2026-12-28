@@ -226,10 +226,7 @@ class SyncContextRefreshFallbackTest {
   @Test
   void tombstoneRefusedValueStillAppliesCoveredInvalidate() {
     hotResident("old");
-    CacheEntry clipped = fixture
-      .rawCache()
-      .getIfPresent(KEY)
-      .withSoftExpireAt(clock.monoMillis() - 1L);
+    CacheEntry clipped = fixture.rawCache().getIfPresent(KEY).withSoftExpireAt(clock.monoMillis() - 1L);
     fixture.rawCache().put(KEY, clipped);
     lifecycle.recordInvalidation(KEY, 12L);
 

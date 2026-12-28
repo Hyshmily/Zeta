@@ -134,10 +134,7 @@ public final class DiagnosticsExtension
       .append(methodName)
       .append(" ===\n");
     report.append("Failure: ").append(throwable).append('\n');
-    report
-      .append("Reproduce: ")
-      .append(reproducer(className, simpleName, methodName, seed))
-      .append('\n');
+    report.append("Reproduce: ").append(reproducer(className, simpleName, methodName, seed)).append('\n');
     if (seed != null) {
       report.append("Seed: ").append(seed).append('\n');
     }
@@ -166,8 +163,8 @@ public final class DiagnosticsExtension
       .entrySet()
       .stream()
       .sorted(
-        Comparator.comparing(
-          (Map.Entry<Thread, StackTraceElement[]> e) -> !e.getKey().getName().startsWith("zeta-")
+        Comparator.comparing((Map.Entry<Thread, StackTraceElement[]> e) ->
+          !e.getKey().getName().startsWith("zeta-")
         ).thenComparing(e -> e.getKey().getName())
       )
       .limit(MAX_DUMP_THREADS)

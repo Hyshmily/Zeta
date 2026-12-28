@@ -225,7 +225,9 @@ final class ProxySupport {
    * JDK dynamic proxy. Invoking one re-enters an advice chain instead of running a method.
    */
   static boolean isProxy(Object candidate) {
-    return candidate instanceof Advised || candidate instanceof SpringProxy || Proxy.isProxyClass(candidate.getClass());
+    return (
+      candidate instanceof Advised || candidate instanceof SpringProxy || Proxy.isProxyClass(candidate.getClass())
+    );
   }
 
   /**

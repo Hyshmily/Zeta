@@ -146,9 +146,7 @@ class ZetaWorkerEndpointTest {
       mock(SlidingWindowDetector.class),
       KeyRedactor.of(false)
     ).info(null, "k", null);
-    assertThat((String) redacted.get("key"))
-      .startsWith("k#")
-      .contains("(len=1)");
+    assertThat((String) redacted.get("key")).startsWith("k#").contains("(len=1)");
     assertThat((Long) redacted.get("nextCheckInMs")).isNegative();
 
     TimeSource.freeze(1L, -1_000L);

@@ -76,14 +76,16 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
  */
 @Internal
 @AutoConfiguration(after = { ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class })
-@EnableConfigurationProperties({
-  ZetaReportProperties.class,
-  ZetaWarmProperties.class,
-  ZetaClusterProperties.class,
-  ZetaAppProperties.class,
-  CacheSyncProperties.class,
-  DecisionProperties.class,
-})
+@EnableConfigurationProperties(
+  {
+    ZetaReportProperties.class,
+    ZetaWarmProperties.class,
+    ZetaClusterProperties.class,
+    ZetaAppProperties.class,
+    CacheSyncProperties.class,
+    DecisionProperties.class,
+  }
+)
 public class ZetaClusterAutoConfiguration {
 
   private static ScheduledExecutorService newJitterScheduler(int poolSize, String component) {

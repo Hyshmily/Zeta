@@ -67,24 +67,12 @@ class WaveCounterKthAndScanTest {
   }
 
   private static void assertSamePassOutputs(long[] ref, PromotionPass actual, String label) {
-    assertThat(actual.boundary)
-      .as(label + ": boundary")
-      .isEqualTo(ref[0]);
-    assertThat(actual.threshold)
-      .as(label + ": threshold")
-      .isEqualTo(ref[1]);
-    assertThat(actual.overflow ? 1L : 0L)
-      .as(label + ": overflow")
-      .isEqualTo(ref[2]);
-    assertThat(actual.blockedKeys)
-      .as(label + ": blockedKeys")
-      .isEqualTo((int) ref[3]);
-    assertThat(actual.above)
-      .as(label + ": above")
-      .isEqualTo(ref[4]);
-    assertThat(actual.boundaryBucket)
-      .as(label + ": boundaryBucket")
-      .isEqualTo((int) ref[5]);
+    assertThat(actual.boundary).as(label + ": boundary").isEqualTo(ref[0]);
+    assertThat(actual.threshold).as(label + ": threshold").isEqualTo(ref[1]);
+    assertThat(actual.overflow ? 1L : 0L).as(label + ": overflow").isEqualTo(ref[2]);
+    assertThat(actual.blockedKeys).as(label + ": blockedKeys").isEqualTo((int) ref[3]);
+    assertThat(actual.above).as(label + ": above").isEqualTo(ref[4]);
+    assertThat(actual.boundaryBucket).as(label + ": boundaryBucket").isEqualTo((int) ref[5]);
   }
 
   private static long[] capture(PromotionPass pass) {

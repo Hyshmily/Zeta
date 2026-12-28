@@ -933,50 +933,52 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
     private RenewOutcome settleLoaded(VersionedValue loaded, boolean hard) {
       RenewOutcome[] outcome = { RenewOutcome.Skipped.SOFT_REFRESH };
       CacheEntry[] written = { null };
-      cache.asMap().compute(key, (k, entry) -> {
-        // Read inside the bin lock, at the same instant as the resident: a short-TTL write that
-        // landed between this ticket's load and the lock expires its own entry, and a superseded
-        // flag sampled before the lock would let the settlement rebuild the pre-write value.
-        boolean writeSuperseded = superseded();
-        if (entryLifecycle.staleAgainstInvalidation(key, loaded.dataVersion())) {
-          outcome[0] = RenewOutcome.Skipped.INVALIDATED;
-          return entry;
-        }
-        if (entry == null) {
-          if (writeSuperseded) {
-            outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
-            return null;
-          }
-          if (!hard || !ttlPolicy.isLogicallyExpired(snapshot)) {
-            outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
-            return null;
-          }
-        } else {
-          if (entry.dataVersion() > snapshot.dataVersion()) {
-            outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
+      cache
+        .asMap()
+        .compute(key, (k, entry) -> {
+          // Read inside the bin lock, at the same instant as the resident: a short-TTL write that
+          // landed between this ticket's load and the lock expires its own entry, and a superseded
+          // flag sampled before the lock would let the settlement rebuild the pre-write value.
+          boolean writeSuperseded = superseded();
+          if (entryLifecycle.staleAgainstInvalidation(key, loaded.dataVersion())) {
+            outcome[0] = RenewOutcome.Skipped.INVALIDATED;
             return entry;
           }
-          if (!hard && ttlPolicy.isLogicallyExpired(entry)) {
-            outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
-            return entry;
+          if (entry == null) {
+            if (writeSuperseded) {
+              outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
+              return null;
+            }
+            if (!hard || !ttlPolicy.isLogicallyExpired(snapshot)) {
+              outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
+              return null;
+            }
+          } else {
+            if (entry.dataVersion() > snapshot.dataVersion()) {
+              outcome[0] = RenewOutcome.Skipped.NEWER_VALUE;
+              return entry;
+            }
+            if (!hard && ttlPolicy.isLogicallyExpired(entry)) {
+              outcome[0] = RenewOutcome.Skipped.ABSENT_OR_EXPIRED;
+              return entry;
+            }
           }
-        }
-        CacheEntry base = entry != null ? entry : snapshot;
-        long now = TimeSource.monotonicMillis();
-        long nextHard = hard ? ttlPolicy.hardExpireAt(base.getHardTtlMs(), now) : base.getHardExpireAtMs();
-        long nextSoft = ttlPolicy.softExpireAt(base.getSoftTtlMs(), now);
-        CacheEntry updated = base.withRefreshed(
-          loaded.value(),
-          Math.max(base.dataVersion(), loaded.dataVersion()),
-          nextHard,
-          nextSoft
-        );
-        if (hard) {
-          outcome[0] = new RenewOutcome.Applied(updated);
-        }
-        written[0] = updated;
-        return updated;
-      });
+          CacheEntry base = entry != null ? entry : snapshot;
+          long now = TimeSource.monotonicMillis();
+          long nextHard = hard ? ttlPolicy.hardExpireAt(base.getHardTtlMs(), now) : base.getHardExpireAtMs();
+          long nextSoft = ttlPolicy.softExpireAt(base.getSoftTtlMs(), now);
+          CacheEntry updated = base.withRefreshed(
+            loaded.value(),
+            Math.max(base.dataVersion(), loaded.dataVersion()),
+            nextHard,
+            nextSoft
+          );
+          if (hard) {
+            outcome[0] = new RenewOutcome.Applied(updated);
+          }
+          written[0] = updated;
+          return updated;
+        });
       CacheEntry stored = written[0];
       if (stored != null && entryLifecycle.discardIfCleared(key, stored)) {
         // A clear/invalidation watermark recorded while this load was in flight covered the write
@@ -1000,17 +1002,19 @@ public class DefaultBackgroundRefresher implements BackgroundRefresher {
      */
     private void closeRetryWindow() {
       boolean[] closed = { false };
-      cache.asMap().compute(key, (k, entry) -> {
-        if (entry != snapshot) {
-          return entry;
-        }
-        closed[0] = true;
-        long softTtlMs = snapshot.getSoftTtlMs();
-        long hardExpireAtMs = snapshot.getHardExpireAtMs();
-        long nextSoft =
-          hardExpireAtMs == Long.MAX_VALUE && softTtlMs > 0L ? ttlPolicy.softExpireAt(softTtlMs) : hardExpireAtMs;
-        return snapshot.withSoftExpireAt(nextSoft);
-      });
+      cache
+        .asMap()
+        .compute(key, (k, entry) -> {
+          if (entry != snapshot) {
+            return entry;
+          }
+          closed[0] = true;
+          long softTtlMs = snapshot.getSoftTtlMs();
+          long hardExpireAtMs = snapshot.getHardExpireAtMs();
+          long nextSoft =
+            hardExpireAtMs == Long.MAX_VALUE && softTtlMs > 0L ? ttlPolicy.softExpireAt(softTtlMs) : hardExpireAtMs;
+          return snapshot.withSoftExpireAt(nextSoft);
+        });
       if (closed[0]) {
         log.debug("Background soft refresh settled without a value; closed the retry window for key={}", key);
       }

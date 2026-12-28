@@ -130,9 +130,12 @@ class DefaultBackgroundRefresherEdgeTest {
 
   @Test
   void batchShardHandlesEmptyInputRejectedDispatchLimiterExhaustionAndSettlementFailure() {
-    DefaultBackgroundRefresher rejectRefresher = refresherWith(command -> {
-      throw new RejectedExecutionException("full");
-    }, 1);
+    DefaultBackgroundRefresher rejectRefresher = refresherWith(
+      command -> {
+        throw new RejectedExecutionException("full");
+      },
+      1
+    );
     rejectRefresher.triggerBackgroundRefreshBatch(Set.of(), keys -> Map.of(), ACCEPT_ALL_BATCH);
     assertThat(rejectRefresher.renewHardBatch(Set.of(), keys -> Map.of(), ACCEPT_ALL_BATCH)).isEmpty();
 

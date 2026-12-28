@@ -146,9 +146,7 @@ class MonotonicStampClockTest {
     for (int i = 0; i < 100; i++) {
       long next = clock.nextStamp();
       assertThat(next).isGreaterThan(prev);
-      assertThat((next >>> 12) & 0x3FFL)
-        .as("node identity must stay local")
-        .isEqualTo(3L);
+      assertThat((next >>> 12) & 0x3FFL).as("node identity must stay local").isEqualTo(3L);
       prev = next;
     }
   }

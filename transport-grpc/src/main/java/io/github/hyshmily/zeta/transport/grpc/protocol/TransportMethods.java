@@ -282,7 +282,7 @@ public final class TransportMethods {
 
     @Override
     public int read() {
-      return pos < buf.length ? buf[pos++] & 0xFF : -1;
+      return pos < buf.length ? (buf[pos++] & 0xFF) : -1;
     }
 
     @Override

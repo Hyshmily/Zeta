@@ -155,11 +155,13 @@ class AsyncAndWeightedFacadeE2ETest {
             CountDownLatch release = new CountDownLatch(1);
             CompletableFuture<String> source = new CompletableFuture<>();
 
-            CompletionStage<@Nullable String> asyncStage = zeta.async().get("coal:1", () -> {
-              loads.incrementAndGet();
-              started.countDown();
-              return source;
-            });
+            CompletionStage<@Nullable String> asyncStage = zeta
+              .async()
+              .get("coal:1", () -> {
+                loads.incrementAndGet();
+                started.countDown();
+                return source;
+              });
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
 
             Future<@Nullable String> syncFuture = pool.submit(() ->

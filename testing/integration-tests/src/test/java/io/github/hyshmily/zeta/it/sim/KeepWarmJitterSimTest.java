@@ -104,12 +104,14 @@ class KeepWarmJitterSimTest {
         .cacheProperties(props -> props.setTtlJitter(0.0d))
         .build()
     ) {
-      fixture.policyRegistry().pattern("prod:*", rule ->
-        rule
-          .ttl(Ttl.of(hardTtl))
-          .keepWarm(HeatTrigger.LOCAL)
-          .loader(key -> "v")
-      );
+      fixture
+        .policyRegistry()
+        .pattern("prod:*", rule ->
+          rule
+            .ttl(Ttl.of(hardTtl))
+            .keepWarm(HeatTrigger.LOCAL)
+            .loader(key -> "v")
+        );
       fixture.policyStore().validateAndFreeze();
 
       EntryLifecycle lifecycle = new EntryLifecycle(fixture.rawCache(), cacheProps);

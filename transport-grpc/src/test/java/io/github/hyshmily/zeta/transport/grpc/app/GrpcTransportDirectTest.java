@@ -196,9 +196,7 @@ class GrpcTransportDirectTest {
         channel.state(attempt == 2 ? ConnectivityState.TRANSIENT_FAILURE : ConnectivityState.READY);
         scheduler.runNext();
         long delay = scheduler.recordedDelaysMillis().get(attempt);
-        assertThat(delay)
-          .as("attempt %d delay", attempt)
-          .isBetween(floor, Math.min(10_000L, floor + span));
+        assertThat(delay).as("attempt %d delay", attempt).isBetween(floor, Math.min(10_000L, floor + span));
       }
       assertThat(scheduler.recordedDelaysMillis()).allMatch(delay -> delay <= 10_000L);
       assertThat(channel.resetBackoffCalls()).isEqualTo(1);

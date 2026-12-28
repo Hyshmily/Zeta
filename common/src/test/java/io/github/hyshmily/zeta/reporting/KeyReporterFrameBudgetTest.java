@@ -101,8 +101,6 @@ class KeyReporterFrameBudgetTest {
 
     int size = DefaultKeyReporter.frameSize(keys, 0, keys.length, APP.length());
 
-    assertThat(size)
-      .isEqualTo(entriesPerFullFrame(3 + 14))
-      .isLessThanOrEqualTo(ReportMessage.MAX_ENTRIES);
+    assertThat(size).isEqualTo(entriesPerFullFrame(3 + 14)).isLessThanOrEqualTo(ReportMessage.MAX_ENTRIES);
   }
 }

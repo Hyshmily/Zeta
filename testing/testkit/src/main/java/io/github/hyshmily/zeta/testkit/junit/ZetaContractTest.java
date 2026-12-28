@@ -39,10 +39,12 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 @Execution(ExecutionMode.SAME_THREAD)
 @ResourceLock(value = ZetaLocks.TIME_SOURCE, mode = ResourceAccessMode.READ_WRITE)
 @ResourceLock(value = ZetaLocks.GLOBAL_THREADS, mode = ResourceAccessMode.READ_WRITE)
-@ExtendWith({
-  VirtualClockExtension.class,
-  ThreadLeakExtension.class,
-  UncaughtExceptionExtension.class,
-  DiagnosticsExtension.class,
-})
+@ExtendWith(
+  {
+    VirtualClockExtension.class,
+    ThreadLeakExtension.class,
+    UncaughtExceptionExtension.class,
+    DiagnosticsExtension.class,
+  }
+)
 public @interface ZetaContractTest {}

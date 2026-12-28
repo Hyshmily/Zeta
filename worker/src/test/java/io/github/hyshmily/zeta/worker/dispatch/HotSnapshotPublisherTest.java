@@ -62,9 +62,7 @@ class HotSnapshotPublisherTest {
 
     assertThat(frames).as("the hot set needs several chunks").hasSizeGreaterThan(1);
     assertThat(frames).allSatisfy(frame ->
-      assertThat(frame.size())
-        .as("a non-ASCII chunk must stay under 64 KiB")
-        .isLessThan(64 * 1024)
+      assertThat(frame.size()).as("a non-ASCII chunk must stay under 64 KiB").isLessThan(64 * 1024)
     );
     assertThat(keys(frames)).as("every accepted entry is published once").hasSize(600);
   }

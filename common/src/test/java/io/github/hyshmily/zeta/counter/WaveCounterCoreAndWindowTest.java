@@ -483,7 +483,7 @@ class WaveCounterCoreAndWindowTest {
   private static String[] coldKeys(int count) {
     String[] keys = new String[count];
     for (int i = 0; i < count; i++) {
-      keys[i] = "k-" + i * 131_071;
+      keys[i] = "k-" + (i * 131_071);
     }
     return keys;
   }

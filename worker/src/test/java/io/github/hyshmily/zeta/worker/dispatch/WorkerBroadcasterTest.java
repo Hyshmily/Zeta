@@ -76,9 +76,7 @@ class WorkerBroadcasterTest {
     List<RecordingDecisionSink.Sent> sent = sink.sent();
     assertThat(sent).hasSize(4);
     for (int i = 0; i < sent.size(); i++) {
-      assertThat(sent.get(i).decisionVersion())
-        .as("message %d", i)
-        .isEqualTo(3L + i);
+      assertThat(sent.get(i).decisionVersion()).as("message %d", i).isEqualTo(3L + i);
     }
   }
 
@@ -367,9 +365,7 @@ class WorkerBroadcasterTest {
     }
 
     for (int i = 0; i < hotKeys; i++) {
-      assertThat(broadcaster.acceptedVersion("hot-" + i))
-        .as("hot-%d survived the flood", i)
-        .isEqualTo(1L);
+      assertThat(broadcaster.acceptedVersion("hot-" + i)).as("hot-%d survived the flood", i).isEqualTo(1L);
     }
     assertThat(broadcaster.acceptedVersion("cool-0")).isZero();
   }

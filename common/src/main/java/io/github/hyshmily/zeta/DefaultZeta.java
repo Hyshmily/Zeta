@@ -546,20 +546,23 @@ public class DefaultZeta implements Zeta {
       for (Runnable task : tasks) {
         try {
           futures.add(
-            CompletableFuture.runAsync(() -> {
-              try {
-                task.run();
-              } catch (Throwable ex) {
-                // Throwable, not RuntimeException: an Error escaping the task
-                // would complete the future exceptionally and every other key's
-                // failure would be lost. Restore an interrupt a sneaky-throwing
-                // supplier consumed so the pool thread keeps its signal.
-                if (ex instanceof InterruptedException) {
-                  Thread.currentThread().interrupt();
+            CompletableFuture.runAsync(
+              () -> {
+                try {
+                  task.run();
+                } catch (Throwable ex) {
+                  // Throwable, not RuntimeException: an Error escaping the task
+                  // would complete the future exceptionally and every other key's
+                  // failure would be lost. Restore an interrupt a sneaky-throwing
+                  // supplier consumed so the pool thread keeps its signal.
+                  if (ex instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                  }
+                  failures.add(ex);
                 }
-                failures.add(ex);
-              }
-            }, executor)
+              },
+              executor
+            )
           );
         } catch (RejectedExecutionException rejection) {
           // The pool is saturated or shut down: record the admission failure and stop

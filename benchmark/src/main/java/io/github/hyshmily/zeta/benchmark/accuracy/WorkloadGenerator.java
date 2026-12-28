@@ -248,7 +248,7 @@ final class WorkloadGenerator {
     long scaled = (long) qps * DEFAULT_TICK_MS;
     int base = (int) (scaled / 1_000L);
     long rem = scaled % 1_000L;
-    return rem == 0L ? base : rng.nextInt(1_000) < rem ? base + 1 : base;
+    return rem == 0L ? base : (rng.nextInt(1_000) < rem ? base + 1 : base);
   }
 
   private static void emitFixed(String[] keys, int qps, SplittableRandom rng, EventConsumer consumer) {
@@ -256,7 +256,7 @@ final class WorkloadGenerator {
     int base = (int) (scaled / 1_000L);
     long rem = scaled % 1_000L;
     for (String key : keys) {
-      int count = rem == 0L ? base : rng.nextInt(1_000) < rem ? base + 1 : base;
+      int count = rem == 0L ? base : (rng.nextInt(1_000) < rem ? base + 1 : base);
       for (int i = 0; i < count; i++) {
         consumer.accept(key);
       }

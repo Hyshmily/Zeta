@@ -137,9 +137,7 @@ class WireCodecLimitTest {
     for (int badCount : new int[] { -1, 0, SyncEntry.MAX_BATCH_ENTRIES + 1, 2 }) {
       WireFrame frame = rawSyncBatch(badCount, new byte[9]);
 
-      assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2"))
-        .as("count=%d", badCount)
-        .isNull();
+      assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2")).as("count=%d", badCount).isNull();
     }
 
     // Exact remaining() / 9 with empty keys drops every entry and rejects the resulting empty batch.

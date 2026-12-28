@@ -205,12 +205,8 @@ class GrpcWorkerServerMultiTenantTest {
     assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
   }
 
-  private static Status.Code probeStatus(
-    String serverName,
-    String tenant,
-    String instanceId,
-    @Nullable String token
-  ) throws InterruptedException {
+  private static Status.Code probeStatus(String serverName, String tenant, String instanceId, @Nullable String token)
+    throws InterruptedException {
     ManagedChannel channel = openChannel(serverName, tenant, instanceId, token);
     try {
       CountDownLatch done = new CountDownLatch(1);

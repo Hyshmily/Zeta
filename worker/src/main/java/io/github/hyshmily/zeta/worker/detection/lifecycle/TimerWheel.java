@@ -409,7 +409,7 @@ final class TimerWheel {
   private int bucketIndex(long timeMs) {
     long xor = timeMs ^ clockMs;
     for (int level = 0; level < BUCKETS.length - 1; level++) {
-      if (xor >>> SHIFT[level + 1] == 0L) {
+      if ((xor >>> SHIFT[level + 1]) == 0L) {
         return (level << 6) | (int) ((timeMs >>> SHIFT[level]) & (BUCKETS[level] - 1));
       }
     }

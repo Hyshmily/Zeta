@@ -433,7 +433,7 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
   private static String stripComment(String line) {
     int hash = line.indexOf('#');
     int semi = line.indexOf(';');
-    int cut = hash < 0 ? semi : semi < 0 ? hash : Math.min(hash, semi);
+    int cut = hash < 0 ? semi : (semi < 0 ? hash : Math.min(hash, semi));
     return cut < 0 ? line : line.substring(0, cut);
   }
 

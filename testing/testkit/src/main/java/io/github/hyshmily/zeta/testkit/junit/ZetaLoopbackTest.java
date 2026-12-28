@@ -38,10 +38,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 @Tag("grpc-loopback")
 @Execution(ExecutionMode.SAME_THREAD)
 @ResourceLock(value = ZetaLocks.GLOBAL_THREADS, mode = ResourceAccessMode.READ_WRITE)
-@ExtendWith({
-  ThreadLeakExtension.class,
-  UncaughtExceptionExtension.class,
-  LogHygieneExtension.class,
-  DiagnosticsExtension.class,
-})
+@ExtendWith(
+  { ThreadLeakExtension.class, UncaughtExceptionExtension.class, LogHygieneExtension.class, DiagnosticsExtension.class }
+)
 public @interface ZetaLoopbackTest {}

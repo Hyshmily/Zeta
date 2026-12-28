@@ -211,16 +211,16 @@ public class ZetaEndpoint {
     EntryView view =
       entry == null
         ? null
-        : ttlPolicy != null
-          ? ttlPolicy.view(entry, now)
-          : new EntryView(
-              entry.value(),
-              entry.dataVersion(),
-              entry.getSoftExpireAtMs(),
-              entry.getHardExpireAtMs(),
-              entry.getSoftExpireAtMs() != Long.MAX_VALUE && entry.getSoftExpireAtMs() <= now,
-              entry.getHardExpireAtMs() != Long.MAX_VALUE && now >= entry.getHardExpireAtMs()
-            );
+        : (ttlPolicy != null
+            ? ttlPolicy.view(entry, now)
+            : new EntryView(
+                entry.value(),
+                entry.dataVersion(),
+                entry.getSoftExpireAtMs(),
+                entry.getHardExpireAtMs(),
+                entry.getSoftExpireAtMs() != Long.MAX_VALUE && entry.getSoftExpireAtMs() <= now,
+                entry.getHardExpireAtMs() != Long.MAX_VALUE && now >= entry.getHardExpireAtMs()
+              ));
     boolean resident = EntryView.isLive(view);
     result.put("resident", resident);
     result.put("fresh", view != null && view.isFresh());

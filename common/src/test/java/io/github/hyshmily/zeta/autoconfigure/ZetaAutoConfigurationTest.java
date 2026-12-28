@@ -405,14 +405,26 @@ class ZetaAutoConfigurationTest {
     List<String> events = java.util.Collections.synchronizedList(new ArrayList<>());
     CountDownLatch done = new CountDownLatch(1);
     new ApplicationContextRunner()
-      .withBean("firstDecorator", TaskDecorator.class, () -> task -> () -> {
-        events.add("dec1");
-        task.run();
-      })
-      .withBean("secondDecorator", TaskDecorator.class, () -> task -> () -> {
-        events.add("dec2");
-        task.run();
-      })
+      .withBean(
+        "firstDecorator",
+        TaskDecorator.class,
+        () ->
+          task ->
+            () -> {
+              events.add("dec1");
+              task.run();
+            }
+      )
+      .withBean(
+        "secondDecorator",
+        TaskDecorator.class,
+        () ->
+          task ->
+            () -> {
+              events.add("dec2");
+              task.run();
+            }
+      )
       .withUserConfiguration(OrderedCustomizerConfig.class)
       .withBean("orderEvents", List.class, () -> events)
       .withConfiguration(AutoConfigurations.of(ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class))
@@ -476,17 +488,21 @@ class ZetaAutoConfigurationTest {
 
   @Test
   void warmConfigurerFallbackLoaderRegistersAndStandaloneCacheLoaderDoesNot() {
-    runner.withUserConfiguration(FallbackLoaderConfiguration.class).run(ctx -> {
-      KeyPolicyStore policies = ctx.getBean(KeyPolicyStore.class);
-      assertThat(policies.defaultPolicy().hasLoader()).isTrue();
-      assertThat(policies.resolve("any:42").loader().load("any:42")).isEqualTo("fallback-any:42");
-    });
+    runner
+      .withUserConfiguration(FallbackLoaderConfiguration.class)
+      .run(ctx -> {
+        KeyPolicyStore policies = ctx.getBean(KeyPolicyStore.class);
+        assertThat(policies.defaultPolicy().hasLoader()).isTrue();
+        assertThat(policies.resolve("any:42").loader().load("any:42")).isEqualTo("fallback-any:42");
+      });
 
-    runner.withUserConfiguration(StandaloneLoaderConfiguration.class).run(ctx -> {
-      KeyPolicyStore policies = ctx.getBean(KeyPolicyStore.class);
-      assertThat(policies.defaultPolicy().hasLoader()).isFalse();
-      assertThat(policies.resolve("any:42").loader()).isNull();
-    });
+    runner
+      .withUserConfiguration(StandaloneLoaderConfiguration.class)
+      .run(ctx -> {
+        KeyPolicyStore policies = ctx.getBean(KeyPolicyStore.class);
+        assertThat(policies.defaultPolicy().hasLoader()).isFalse();
+        assertThat(policies.resolve("any:42").loader()).isNull();
+      });
   }
 
   @Test

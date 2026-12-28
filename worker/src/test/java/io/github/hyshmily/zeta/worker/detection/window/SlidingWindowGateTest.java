@@ -64,14 +64,10 @@ class SlidingWindowGateTest {
   void theFirstSingleAccessIsAbsorbedAndTheSecondCarriesBoth() {
     SlidingWindowDetector detector = gated();
 
-    assertThat(detector.addCountAtSlice("scan", 1, 100))
-      .as("the first hit is still traffic")
-      .isEqualTo(1);
+    assertThat(detector.addCountAtSlice("scan", 1, 100)).as("the first hit is still traffic").isEqualTo(1);
     assertThat(detector.activeWindows()).as("a one-hit key costs one bit, not a window").isZero();
 
-    assertThat(detector.addCountAtSlice("scan", 1, 101))
-      .as("the absorbed hit comes back with the second")
-      .isEqualTo(2);
+    assertThat(detector.addCountAtSlice("scan", 1, 101)).as("the absorbed hit comes back with the second").isEqualTo(2);
     assertThat(detector.activeWindows()).isOne();
   }
 
@@ -113,9 +109,7 @@ class SlidingWindowGateTest {
   void aBatchSampledBeforeTheBoundaryDoesNotClearTheNewerWindowsBlock() {
     SlidingWindowDetector detector = gated();
 
-    assertThat(detector.addCountAtSlice("late", 1, 4))
-      .as("the first hit costs one bit")
-      .isEqualTo(1);
+    assertThat(detector.addCountAtSlice("late", 1, 4)).as("the first hit costs one bit").isEqualTo(1);
     assertThat(detector.addCountAtSlice("stale", 1, 1))
       .as("a batch from the window that just rotated out")
       .isEqualTo(1);
@@ -148,9 +142,7 @@ class SlidingWindowGateTest {
         for (Future<Integer> report : reports) {
           assertThat(report.get(10, TimeUnit.SECONDS)).isPositive();
         }
-        assertThat(detector.activeWindows() - before)
-          .as("round %d created one window", round)
-          .isOne();
+        assertThat(detector.activeWindows() - before).as("round %d created one window", round).isOne();
         assertThat(detector.windowSumAt(key, slice))
           .as("round %d: no absorbed hit lost or duplicated", round)
           .isEqualTo(threads);

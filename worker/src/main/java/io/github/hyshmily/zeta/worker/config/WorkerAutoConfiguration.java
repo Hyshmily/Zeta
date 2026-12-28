@@ -81,12 +81,9 @@ import org.springframework.core.env.Environment;
  */
 @AutoConfiguration
 @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "true")
-@EnableConfigurationProperties({
-  WorkerProperties.class,
-  ZetaAppProperties.class,
-  ZetaMonitorProperties.class,
-  TransportProperties.class,
-})
+@EnableConfigurationProperties(
+  { WorkerProperties.class, ZetaAppProperties.class, ZetaMonitorProperties.class, TransportProperties.class }
+)
 @RequiredArgsConstructor
 @Slf4j
 public class WorkerAutoConfiguration {

@@ -316,7 +316,8 @@ class DispatcherLifecycleAndSnapshotTest {
         GlobalUncaughtExceptionListener.consumeMatching(
           "zeta-worker-broadcast-",
           error -> error instanceof AssertionError && "fatal send failure".equals(error.getMessage())
-        ) >= 1,
+        ) >=
+        1,
       Duration.ofSeconds(5)
     );
 

@@ -851,13 +851,10 @@ public class HotKeyCache {
     WarmOutcome[] leaderOutcome = new WarmOutcome[1];
     CompletableFuture<LoaderOutcome<VersionedValue>> flight;
     try {
-      flight = singleFlight.loadAsync(
-        key,
-        reader,
-        value ->
-          leaderOutcome[0] = admitsValue(loader, key, value.value())
-            ? storeWarm(key, value, hardTtl, softTtl)
-            : WarmOutcome.DECLINED
+      flight = singleFlight.loadAsync(key, reader, value ->
+        leaderOutcome[0] = admitsValue(loader, key, value.value())
+          ? storeWarm(key, value, hardTtl, softTtl)
+          : WarmOutcome.DECLINED
       );
     } catch (RuntimeException | Error failure) {
       // Nothing was submitted, so the permit must not stay checked out: the limiter is shared.
@@ -2378,22 +2375,24 @@ public class HotKeyCache {
   @SuppressWarnings("NullAway") // ConcurrentMap.compute passes nullable existing and returns null to remove
   private void dropLocal(String key, long stamp, long now) {
     boolean[] applied = new boolean[1];
-    caffeineCache.asMap().compute(key, (k, existing) -> {
-      boolean live = existing != null && !ttlPolicy.isLogicallyExpired(existing, now);
-      if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
-        return existing;
-      }
-      boolean alreadyCovered = entryLifecycle.staleAgainstInvalidation(key, stamp);
-      if (!live && alreadyCovered) {
+    caffeineCache
+      .asMap()
+      .compute(key, (k, existing) -> {
+        boolean live = existing != null && !ttlPolicy.isLogicallyExpired(existing, now);
+        if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
+          return existing;
+        }
+        boolean alreadyCovered = entryLifecycle.staleAgainstInvalidation(key, stamp);
+        if (!live && alreadyCovered) {
+          return null;
+        }
+        if (!alreadyCovered) {
+          entryLifecycle.recordInvalidation(key, stamp);
+          singleFlight.invalidate(key);
+        }
+        applied[0] = true;
         return null;
-      }
-      if (!alreadyCovered) {
-        entryLifecycle.recordInvalidation(key, stamp);
-        singleFlight.invalidate(key);
-      }
-      applied[0] = true;
-      return null;
-    });
+      });
     if (applied[0]) {
       backgroundRefresher.markSuperseded(key);
       cancelWarm(key, stamp);

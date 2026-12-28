@@ -824,7 +824,7 @@ public final class PlanResolver {
    * Discovers parameter names for a method group, prioritizing the view carrying the verb
    * annotation, then the most-specific method, and finally any non-bridge source view.
    */
-  private String @Nullable [] parameterNames(Method annotated, Method specific, Set<Method> views) {
+  private String@Nullable [] parameterNames(Method annotated, Method specific, Set<Method> views) {
     String[] names = parameterNameDiscoverer.getParameterNames(annotated);
     if (names != null) {
       return names;

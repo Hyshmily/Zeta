@@ -91,16 +91,18 @@ import org.springframework.core.task.support.CompositeTaskDecorator;
 @Internal
 @AutoConfiguration(after = ZetaRuntimeAutoConfiguration.class)
 @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
-@EnableConfigurationProperties({
-  ZetaCacheProperties.class,
-  ZetaLoadProperties.class,
-  ZetaDetectorProperties.class,
-  ZetaReportProperties.class,
-  ZetaWarmProperties.class,
-  ZetaCircuitBreakerProperties.class,
-  ZetaExecutorProperties.class,
-  CacheSyncProperties.class,
-})
+@EnableConfigurationProperties(
+  {
+    ZetaCacheProperties.class,
+    ZetaLoadProperties.class,
+    ZetaDetectorProperties.class,
+    ZetaReportProperties.class,
+    ZetaWarmProperties.class,
+    ZetaCircuitBreakerProperties.class,
+    ZetaExecutorProperties.class,
+    CacheSyncProperties.class,
+  }
+)
 @Slf4j
 public class ZetaAutoConfiguration {
 

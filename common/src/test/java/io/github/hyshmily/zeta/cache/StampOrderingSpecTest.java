@@ -72,15 +72,17 @@ class StampOrderingSpecTest {
     try (ZetaFixture fixture = ZetaFixture.builder().stampClock(clock).build()) {
       List<String> order = new ArrayList<>();
 
-      String served = fixture.cache().get(
-        "k",
-        () -> {
-          order.add("read");
-          fixture.cache().put("k", "written", 0L, 0L, true, false);
-          return "loaded";
-        },
-        GetPolicy.defaults()
-      );
+      String served = fixture
+        .cache()
+        .get(
+          "k",
+          () -> {
+            order.add("read");
+            fixture.cache().put("k", "written", 0L, 0L, true, false);
+            return "loaded";
+          },
+          GetPolicy.defaults()
+        );
 
       assertThat(served).isEqualTo("loaded");
       assertThat(order).containsExactly("read");
@@ -172,9 +174,7 @@ class StampOrderingSpecTest {
       List<Long> sorted = ((WireCodec.BatchSync) decoded).entries().stream().map(SyncEvent::version).sorted().toList();
       assertThat(sorted).hasSize(keys.size());
       for (int i = 1; i < sorted.size(); i++) {
-        assertThat(sorted.get(i))
-          .as("block stamps are contiguous")
-          .isEqualTo(sorted.get(i - 1) + 1L);
+        assertThat(sorted.get(i)).as("block stamps are contiguous").isEqualTo(sorted.get(i - 1) + 1L);
       }
       assertThat(sorted.get(0)).isGreaterThan(seedStamp);
 
@@ -204,13 +204,15 @@ class StampOrderingSpecTest {
       fixture.cache().get("seed", () -> "v", GetPolicy.defaults());
       long seedStamp = fixture.rawCache().getIfPresent("seed").dataVersion();
 
-      Map<String, Object> hitOnly = fixture.cache().getAll(
-        List.of("seed"),
-        keys -> {
-          throw new AssertionError("hit-only batch must not invoke loader");
-        },
-        GetPolicy.defaults().noReport()
-      );
+      Map<String, Object> hitOnly = fixture
+        .cache()
+        .getAll(
+          List.of("seed"),
+          keys -> {
+            throw new AssertionError("hit-only batch must not invoke loader");
+          },
+          GetPolicy.defaults().noReport()
+        );
       assertThat(hitOnly).containsEntry("seed", "v");
 
       Map<String, Object> loaded = fixture

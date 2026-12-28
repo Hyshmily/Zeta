@@ -421,11 +421,9 @@ public final class GrpcTransport implements AutoCloseable {
     boolean published = false;
     try {
       newUplinkCall = channel.newCall(TransportMethods.UPLINK, CallOptions.DEFAULT);
-      ClientCallStreamObserver<WireFrame> stream =
-        (ClientCallStreamObserver<WireFrame>) ClientCalls.asyncClientStreamingCall(
-          newUplinkCall,
-          uplinkObserver(current)
-        );
+      ClientCallStreamObserver<WireFrame> stream = (ClientCallStreamObserver<
+        WireFrame
+      >) ClientCalls.asyncClientStreamingCall(newUplinkCall, uplinkObserver(current));
 
       newDownlinkCall = channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT);
       ClientCalls.asyncServerStreamingCall(newDownlinkCall, TransportMethods.Empty.INSTANCE, downlinkObserver(current));

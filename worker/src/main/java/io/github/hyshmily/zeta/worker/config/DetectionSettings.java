@@ -202,10 +202,10 @@ public record DetectionSettings(
     } else if (override.getCoolQps() != null || override.getCoolFor() != null) {
       boolean inheritLowQps = base.getCoolAfter() == null;
       target.setCoolQps(
-        override.getCoolQps() != null ? override.getCoolQps() : inheritLowQps ? base.getCoolQps() : null
+        override.getCoolQps() != null ? override.getCoolQps() : (inheritLowQps ? base.getCoolQps() : null)
       );
       target.setCoolFor(
-        override.getCoolFor() != null ? override.getCoolFor() : inheritLowQps ? base.getCoolFor() : null
+        override.getCoolFor() != null ? override.getCoolFor() : (inheritLowQps ? base.getCoolFor() : null)
       );
       target.setCoolAfter(null);
     } else {
