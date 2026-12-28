@@ -7,14 +7,14 @@
 
 # Stage 1: extract Spring Boot layered JAR so dependencies cache separately from application classes.
 # 阶段 1：按 Spring Boot 分层模式解压 JAR，使依赖层与应用类分开缓存。
-FROM eclipse-temurin:17-jre AS extractor
+FROM eclipse-temurin:25-jre AS extractor
 WORKDIR /build
 COPY target/zeta-worker-*-exec.jar app.jar
 RUN java -Djarmode=tools -jar app.jar extract --layers --destination extracted
 
 # Stage 2: minimal JRE runtime with curl (for HEALTHCHECK), non-root user zeta (10001), and epoch directory.
 # 阶段 2：最小 JRE 运行镜像，安装 curl 供健康检查使用，创建非 root 用户 zeta（UID/GID 10001）及 epoch 持久化目录。
-FROM eclipse-temurin:17-jre
+FROM eclipse-temurin:25-jre
 
 # Apply Ubuntu security updates, install curl for HEALTHCHECK, and drop the unused pebble binary
 # baked into the base image (no package owns it, so apt cannot update it).
