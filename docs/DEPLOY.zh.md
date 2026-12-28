@@ -47,7 +47,7 @@ docker run -d --name zeta-worker \
   ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-如需覆盖 JVM 参数，可通过 `JAVA_OPTS` 传入（例如 `-e JAVA_OPTS="-XX:MaxRAMPercentage=60"`）；如需外置规则文件，请将包含 `application.yml` 的**目录**只读挂载至 `/etc/zeta`（例如 `-v ./config:/etc/zeta:ro`）。若依赖 `WorkerConfigReloader` 实时热更新，切勿使用单文件绑定挂载（例如 `./rules.yml:/etc/zeta/application.yml:ro`）：Docker 会将单文件挂载固定到原始 inode，宿主机上的原子重命名保存无法同步至容器内。
+如需覆盖 JVM 参数，可通过 `JAVA_OPTS` 传入（例如 `-e JAVA_OPTS="-XX:MaxRAMPercentage=60"`）；如需外置规则文件，请将包含 `application.yml` 的**目录**只读挂载至 `/etc/zeta`（例如 `-v ./config:/etc/zeta:ro`）。若依赖 `WorkerConfigReloader` 实时热更新，切勿使用单文件绑定挂载（例如 `./rules.yml:/etc/zeta/application.yml:ro`）：Docker 会将单文件挂载固定到原始 inode，宿主机上的原子重命名保存无法同步至容器内。每个稳定的 `X.Y.Z` 版本还会同步将 `latest` 标签指向同一镜像；生产环境仍应固定具体版本标签。
 
 ### Docker Compose
 

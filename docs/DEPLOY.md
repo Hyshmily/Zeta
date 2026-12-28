@@ -47,7 +47,7 @@ docker run -d --name zeta-worker \
   ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-Override JVM options via `JAVA_OPTS` (for example `-e JAVA_OPTS="-XX:MaxRAMPercentage=60"`). Supply external rules by mounting a **directory** containing `application.yml` at `/etc/zeta` (read-only, e.g. `-v ./config:/etc/zeta:ro`). Do not bind-mount a single file (such as `./rules.yml:/etc/zeta/application.yml:ro`) when relying on live `WorkerConfigReloader` hot-reloads: Docker pins single-file bind mounts to the original inode, so atomic-rename saves on the host will not propagate into the container.
+Override JVM options via `JAVA_OPTS` (for example `-e JAVA_OPTS="-XX:MaxRAMPercentage=60"`). Supply external rules by mounting a **directory** containing `application.yml` at `/etc/zeta` (read-only, e.g. `-v ./config:/etc/zeta:ro`). Do not bind-mount a single file (such as `./rules.yml:/etc/zeta/application.yml:ro`) when relying on live `WorkerConfigReloader` hot-reloads: Docker pins single-file bind mounts to the original inode, so atomic-rename saves on the host will not propagate into the container. Stable `X.Y.Z` releases also advance the `latest` tag to the same image; pin the explicit version tag in production.
 
 ### Docker Compose
 
