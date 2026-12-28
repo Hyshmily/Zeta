@@ -295,7 +295,7 @@ public final class ClientIdentityMatcher {
    * Parses an IPv4 or IPv6 literal into canonical bytes (4 for IPv4 or IPv4-mapped IPv6, 16 for
    * IPv6) without DNS resolution, or returns {@code null} when {@code text} is not a numeric IP.
    */
-  static byte@Nullable [] parseIpLiteral(String text) {
+  static byte @Nullable [] parseIpLiteral(String text) {
     if (text.isEmpty()) {
       return null;
     }
@@ -305,7 +305,7 @@ public final class ClientIdentityMatcher {
     return text.indexOf('.') >= 0 ? parseIpv4(text, 0, text.length()) : null;
   }
 
-  private static byte@Nullable [] parseIpv4(String text, int start, int end) {
+  private static byte @Nullable [] parseIpv4(String text, int start, int end) {
     byte[] out = new byte[4];
     int octet = 0;
     int value = 0;
@@ -339,7 +339,7 @@ public final class ClientIdentityMatcher {
     return out;
   }
 
-  private static byte@Nullable [] parseIpv6(String text) {
+  private static byte @Nullable [] parseIpv6(String text) {
     int len = text.length();
     int compressAt = text.indexOf("::");
     if (compressAt >= 0 && text.indexOf("::", compressAt + 2) >= 0) {
@@ -476,6 +476,6 @@ public final class ClientIdentityMatcher {
     String exact,
     @Nullable String asciiExact,
     @Nullable String wildcardDotSuffix,
-    byte@Nullable [] ipBytes
+    byte @Nullable [] ipBytes
   ) {}
 }

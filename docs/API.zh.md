@@ -48,6 +48,7 @@ User loaded = zeta.get("users:42", User.class);
 
 // 无 Loader 缓存读（Cache-Aside）：仅命中新鲜条目，计命中/未命中并参与热点检测
 User cached = zeta.getIfPresent("users:42", User.class);
+
 if (cached == null) {
   cached = userRepo.findById(42L);
   if (cached != null) {
@@ -57,6 +58,7 @@ if (cached == null) {
 
 // 静默诊断探测：不回源、不刷新、不计数、不上报
 EntryView view = zeta.peekEntry("users:42");
+
 if (EntryView.isLive(view) && view.isStale()) {
   log.debug("stale version={} remainingHard={}", view.dataVersion(), view.remainingHard());
 }

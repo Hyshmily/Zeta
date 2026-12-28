@@ -295,6 +295,7 @@ For full Nacos / Consul / Eureka setup, Spring Cloud `discovery://`, and custom 
 // Wire ZetaTestClock as a bean before Caffeine builds the L1 table; Spring closes AutoCloseable beans on shutdown
 @TestConfiguration
 static class TestClockConfig {
+
   @Bean
   ZetaTestClock zetaTestClock() {
     return ZetaTestClock.fixed();
@@ -308,17 +309,21 @@ static class TestClockConfig {
 
 // Inside the test (with @Autowired Zeta zeta and ZetaTestClock clock):
 zeta.put("items:1", "v1", PutPolicy.hardTtl(Duration.ofSeconds(30)));
+
 clock.advance(Duration.ofSeconds(31));
+
 assertThat(zeta.getIfPresent("items:1")).isNull();
 
 // 2. Real Worker container via Testcontainers (JUnit 5)
-try (ZetaWorkerContainer worker = new ZetaWorkerContainer()
-  .withAppName("order-service")
-  .withAuthToken("test-token")
-  .withRulesFile(Path.of("src/test/resources/worker-rules.yml"))) {
+try (
+  ZetaWorkerContainer worker = new ZetaWorkerContainer()
+    .withAppName("order-service")
+    .withAuthToken("test-token")
+    .withRulesFile(Path.of("src/test/resources/worker-rules.yml"))
+) {
   worker.start();
-  String endpoint = worker.workerEndpoint();       // host:mapped9090
-  String mgmtUrl = worker.managementBaseUrl();     // http://host:mapped8080
+  String endpoint = worker.workerEndpoint(); // host:mapped9090
+  String mgmtUrl = worker.managementBaseUrl(); // http://host:mapped8080
 }
 ```
 

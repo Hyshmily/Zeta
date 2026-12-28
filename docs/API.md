@@ -48,6 +48,7 @@ User loaded = zeta.get("users:42", User.class);
 
 // Cache-aside request read: fresh L1 only; counts hit/miss and feeds detection
 User cached = zeta.getIfPresent("users:42", User.class);
+
 if (cached == null) {
   cached = userRepo.findById(42L);
   if (cached != null) {
@@ -57,6 +58,7 @@ if (cached == null) {
 
 // Quiet diagnostic probe: never loads, refreshes, counts, or reports
 EntryView view = zeta.peekEntry("users:42");
+
 if (EntryView.isLive(view) && view.isStale()) {
   log.debug("stale version={} remainingHard={}", view.dataVersion(), view.remainingHard());
 }

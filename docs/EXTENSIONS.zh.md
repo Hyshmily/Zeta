@@ -294,6 +294,7 @@ Nacos / Consul / Eureka 完整配置、Spring Cloud `discovery://` 与自定义 
 // 1. 确定性 TTL 与过期测试（零 sleep）：在测试上下文构建期将 clock.customizer() 注入 Caffeine
 @TestConfiguration
 static class TestClockConfig {
+
   @Bean(destroyMethod = "close")
   ZetaTestClock zetaTestClock() {
     return ZetaTestClock.fixed();
@@ -307,17 +308,21 @@ static class TestClockConfig {
 
 // 在测试方法中注入 ZetaTestClock 与 Zeta（独立单测也可配合 ApplicationContextRunner 使用 try-with-resources）
 zeta.put("items:1", "v1", PutPolicy.hardTtl(Duration.ofSeconds(30)));
+
 clock.advance(Duration.ofSeconds(31));
+
 assertThat(zeta.getIfPresent("items:1")).isNull();
 
 // 2. 基于 Testcontainers 启动真实 Worker 容器（JUnit 5）
-try (ZetaWorkerContainer worker = new ZetaWorkerContainer()
-  .withAppName("order-service")
-  .withAuthToken("test-token")
-  .withRulesFile(Path.of("src/test/resources/worker-rules.yml"))) {
+try (
+  ZetaWorkerContainer worker = new ZetaWorkerContainer()
+    .withAppName("order-service")
+    .withAuthToken("test-token")
+    .withRulesFile(Path.of("src/test/resources/worker-rules.yml"))
+) {
   worker.start();
-  String endpoint = worker.workerEndpoint();       // host:mapped9090
-  String mgmtUrl = worker.managementBaseUrl();     // http://host:mapped8080
+  String endpoint = worker.workerEndpoint(); // host:mapped9090
+  String mgmtUrl = worker.managementBaseUrl(); // http://host:mapped8080
 }
 ```
 

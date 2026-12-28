@@ -347,8 +347,11 @@ public final class ReloadableTls implements AutoCloseable {
     }
   }
 
-  private static SslBundle loadPemBundle(@Nullable Path certPath, @Nullable Path keyPath, @Nullable Path trustPath)
-    throws IOException {
+  private static SslBundle loadPemBundle(
+    @Nullable Path certPath,
+    @Nullable Path keyPath,
+    @Nullable Path trustPath
+  ) throws IOException {
     PemSslStoreDetails keyDetails = null;
     if (certPath != null && keyPath != null) {
       String certPem = Files.readString(certPath, StandardCharsets.UTF_8);
@@ -415,14 +418,14 @@ public final class ReloadableTls implements AutoCloseable {
     }
 
     @Override
-    public String@Nullable [] getClientAliases(String keyType, Principal@Nullable [] issuers) {
+    public String @Nullable [] getClientAliases(String keyType, Principal @Nullable [] issuers) {
       return current.manager().getClientAliases(keyType, issuers);
     }
 
     @Override
     public @Nullable String chooseClientAlias(
       String[] keyType,
-      Principal@Nullable [] issuers,
+      Principal @Nullable [] issuers,
       @Nullable Socket socket
     ) {
       KeyState state = current;
@@ -430,18 +433,18 @@ public final class ReloadableTls implements AutoCloseable {
     }
 
     @Override
-    public String@Nullable [] getServerAliases(String keyType, Principal@Nullable [] issuers) {
+    public String @Nullable [] getServerAliases(String keyType, Principal @Nullable [] issuers) {
       return current.manager().getServerAliases(keyType, issuers);
     }
 
     @Override
-    public @Nullable String chooseServerAlias(String keyType, Principal@Nullable [] issuers, @Nullable Socket socket) {
+    public @Nullable String chooseServerAlias(String keyType, Principal @Nullable [] issuers, @Nullable Socket socket) {
       KeyState state = current;
       return wrapAlias(state, state.manager().chooseServerAlias(keyType, issuers, socket));
     }
 
     @Override
-    public X509Certificate@Nullable [] getCertificateChain(String alias) {
+    public X509Certificate @Nullable [] getCertificateChain(String alias) {
       ResolvedAlias resolved = resolve(alias);
       return resolved.manager().getCertificateChain(resolved.alias());
     }
@@ -455,7 +458,7 @@ public final class ReloadableTls implements AutoCloseable {
     @Override
     public @Nullable String chooseEngineClientAlias(
       String[] keyType,
-      Principal@Nullable [] issuers,
+      Principal @Nullable [] issuers,
       @Nullable SSLEngine engine
     ) {
       KeyState state = current;
@@ -465,7 +468,7 @@ public final class ReloadableTls implements AutoCloseable {
     @Override
     public @Nullable String chooseEngineServerAlias(
       String keyType,
-      Principal@Nullable [] issuers,
+      Principal @Nullable [] issuers,
       @Nullable SSLEngine engine
     ) {
       KeyState state = current;
@@ -507,26 +510,38 @@ public final class ReloadableTls implements AutoCloseable {
     }
 
     @Override
-    public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket)
-      throws CertificateException {
+    public void checkClientTrusted(
+      X509Certificate[] chain,
+      String authType,
+      Socket socket
+    ) throws CertificateException {
       delegate.checkClientTrusted(chain, authType, socket);
     }
 
     @Override
-    public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket)
-      throws CertificateException {
+    public void checkServerTrusted(
+      X509Certificate[] chain,
+      String authType,
+      Socket socket
+    ) throws CertificateException {
       delegate.checkServerTrusted(chain, authType, socket);
     }
 
     @Override
-    public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
-      throws CertificateException {
+    public void checkClientTrusted(
+      X509Certificate[] chain,
+      String authType,
+      SSLEngine engine
+    ) throws CertificateException {
       delegate.checkClientTrusted(chain, authType, engine);
     }
 
     @Override
-    public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
-      throws CertificateException {
+    public void checkServerTrusted(
+      X509Certificate[] chain,
+      String authType,
+      SSLEngine engine
+    ) throws CertificateException {
       delegate.checkServerTrusted(chain, authType, engine);
     }
 

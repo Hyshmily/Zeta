@@ -279,7 +279,9 @@ class HeatDirectoryTest {
     heat.grant(hot(4L, 1L));
     heat.revokeAbsent(KEY, NODE, 1L, 9L);
 
-    assertThat(heat.grant(hot(4L, 1L)).applied()).as("the duplicated HOT is the lease just revoked").isFalse();
+    assertThat(heat.grant(hot(4L, 1L)).applied())
+      .as("the duplicated HOT is the lease just revoked")
+      .isFalse();
     assertThat(heat.isClusterHot(KEY)).isFalse();
 
     assertThat(heat.grant(hot(5L, 1L)).newlyHot()).isTrue();

@@ -172,10 +172,10 @@ public final class NodeIdentity {
     if (port == null || port.isBlank()) {
       port = System.getenv("SERVER_PORT");
     }
-    String portPart = (port != null && !port.isBlank()) ? port : DEFAULT_PORT_SEGMENT;
+    String portPart = port != null && !port.isBlank() ? port : DEFAULT_PORT_SEGMENT;
 
     String hostname = System.getenv("HOSTNAME");
-    String hostPart = (hostname != null && !hostname.isBlank()) ? hostname : DEFAULT_HOST_SEGMENT;
+    String hostPart = hostname != null && !hostname.isBlank() ? hostname : DEFAULT_HOST_SEGMENT;
 
     // Fresh per-context random suffix: the first 8 UUID chars are hex digits, short and safe in stream identifiers.
     String suffix = UUID.randomUUID().toString().substring(0, AUTO_ID_SUFFIX_LENGTH);

@@ -53,12 +53,17 @@
 
 ```java
 @ZetaCached(key = "#id", keyPrefix = "users:", hardTtl = "5m", softTtl = "30s")
-public User findUser(Long id) { return userRepo.findById(id); }
+public User findUser(Long id) {
+  return userRepo.findById(id);
+}
 
 User u = zeta.get("users:42", () -> userRepo.findById(42L)); // 读穿透 + SingleFlight（单飞合并）
-zeta.tag("product:123");                                       // 仅计数与上报，不读写 L1
-User cached = zeta.getIfPresent("users:42");                   // 无 Loader 缓存读（仅命中新鲜条目）
-User quiet  = zeta.peek("users:42");                           // 静默内存探测，无统计与上报副作用
+
+zeta.tag("product:123"); // 仅计数与上报，不读写 L1
+
+User cached = zeta.getIfPresent("users:42"); // 无 Loader 缓存读（仅命中新鲜条目）
+
+User quiet = zeta.peek("users:42"); // 静默内存探测，无统计与上报副作用
 ```
 
 - **本地层（默认开启）** — 单张 Caffeine L1 表 + `SingleFlight` 去重 + HeavyKeeper Top-K，实时标记本实例热点需求（`Local-Hot`）。

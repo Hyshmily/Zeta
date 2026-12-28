@@ -49,12 +49,9 @@ class AwaitTest {
       .hasMessageContaining("Condition was not satisfied");
 
     assertThatThrownBy(() ->
-      Await.untilAsserted(
-        () -> {
-          throw new IllegalStateException("not ready");
-        },
-        Duration.ofMillis(25)
-      )
+      Await.untilAsserted(() -> {
+        throw new IllegalStateException("not ready");
+      }, Duration.ofMillis(25))
     )
       .isInstanceOf(AssertionError.class)
       .hasMessageContaining("not ready")

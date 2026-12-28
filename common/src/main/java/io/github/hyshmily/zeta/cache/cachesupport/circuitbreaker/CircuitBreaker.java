@@ -139,7 +139,7 @@ public class CircuitBreaker {
    * load: it matches no exception, so nothing is eligible — a broken whitelist must not silently
    * invert into "every exception trips".
    */
-  private final Class<?>@Nullable [] includeClasses;
+  private final Class<?> @Nullable [] includeClasses;
 
   /** Clock-driven ring buffer of packed {@code [window | failures | successes]} words. */
   private final AtomicLongArray buckets;
@@ -204,7 +204,7 @@ public class CircuitBreaker {
     final int bucketSize;
     final long halfRingMs;
     final Class<?>[] excludeClasses;
-    final Class<?>@Nullable [] includeClasses;
+    final Class<?> @Nullable [] includeClasses;
 
     Spec(ZetaCircuitBreakerProperties config) {
       long windowMs = config.windowMillis();
@@ -670,7 +670,7 @@ public class CircuitBreaker {
     return ((window - floor) & WINDOW_MASK) > HALF_WINDOW_RANGE;
   }
 
-  private static Class<?>@Nullable [] resolveIncludeClasses(@Nullable List<String> classNames) {
+  private static Class<?> @Nullable [] resolveIncludeClasses(@Nullable List<String> classNames) {
     return classNames == null || classNames.isEmpty()
       ? null
       : ZetaCircuitBreakerProperties.resolveThrowableClasses(classNames);

@@ -215,7 +215,7 @@ public class SlidingWindowDetector {
      * itself instead of replacing the newer count. Published by one volatile write after the array is
      * fully built.
      */
-    volatile long@Nullable [] slices;
+    volatile long @Nullable [] slices;
 
     /**
      * Creates a single-slice window holding {@code initialCount} at {@code nowSlice}.
@@ -381,7 +381,7 @@ public class SlidingWindowDetector {
      * @param window the rotation index the block must hold
      * @return the block's words, or {@code null} when the slot has already rotated past {@code window}
      */
-    private long@Nullable [] block(int index, long window) {
+    private long @Nullable [] block(int index, long window) {
       long[] words = blocks[index];
       long cleared = clearedFor.get(index);
       if (cleared == window) {
@@ -453,9 +453,7 @@ public class SlidingWindowDetector {
     this.timeMillisPerSlice = geometry.sliceMs();
     this.sliceShift = Long.bitCount(timeMillisPerSlice) == 1 ? Long.numberOfTrailingZeros(timeMillisPerSlice) : -1;
     this.lengthMask = (geometry.alignedSlices() << 1) - 1;
-    this.admissionGate = (maxTrackedKeys > 0L || clamped > 0)
-      ? new AdmissionGate(this.windowSize, maxTrackedKeys)
-      : null;
+    this.admissionGate = maxTrackedKeys > 0L || clamped > 0 ? new AdmissionGate(this.windowSize, maxTrackedKeys) : null;
     this.admitThreshold = this.admissionGate != null ? clamped : 0;
     this.reclaimer = new SamplingReclaimer<>(windows, EVICTION_SAMPLE, maxTrackedKeys);
   }

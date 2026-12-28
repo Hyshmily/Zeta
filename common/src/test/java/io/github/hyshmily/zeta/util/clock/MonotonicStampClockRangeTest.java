@@ -158,7 +158,9 @@ class MonotonicStampClockRangeTest {
     List<long[]> sorted = new ArrayList<>(ranges);
     sorted.sort((a, b) -> Long.compare(a[0], b[0]));
     for (int i = 1; i < sorted.size(); i++) {
-      assertThat(sorted.get(i)[0]).as("ranges must not overlap").isGreaterThan(sorted.get(i - 1)[1]);
+      assertThat(sorted.get(i)[0])
+        .as("ranges must not overlap")
+        .isGreaterThan(sorted.get(i - 1)[1]);
     }
     // 2) no single stamp inside any range — binary search over range bases.
     long[] bases = sorted

@@ -51,19 +51,7 @@ class TimerWheelCascadeAndHorizonTest {
     TimeSource.freeze(1L, 0L);
     try {
       long[] boundaries = {
-        1L,
-        63L,
-        64L,
-        65L,
-        4_095L,
-        4_096L,
-        4_097L,
-        131_071L,
-        131_072L,
-        131_073L,
-        524_287L,
-        524_288L,
-        524_289L,
+        1L, 63L, 64L, 65L, 4_095L, 4_096L, 4_097L, 131_071L, 131_072L, 131_073L, 524_287L, 524_288L, 524_289L,
       };
       TimerWheel wheel = new TimerWheel();
       for (long due : boundaries) {

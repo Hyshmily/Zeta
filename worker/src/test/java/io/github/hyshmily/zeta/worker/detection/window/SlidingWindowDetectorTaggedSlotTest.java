@@ -139,7 +139,9 @@ class SlidingWindowDetectorTaggedSlotTest {
     assertThat(slots[(int) (1L & MASK)])
       .as("migrated at the slice it was written at")
       .isEqualTo(SlidingWindowDetector.pack(1L, 100));
-    assertThat(SlidingWindowDetector.sumRange(slots, anchor, WINDOW)).as("no sum reaches a slice that old").isZero();
+    assertThat(SlidingWindowDetector.sumRange(slots, anchor, WINDOW))
+      .as("no sum reaches a slice that old")
+      .isZero();
   }
 
   /**

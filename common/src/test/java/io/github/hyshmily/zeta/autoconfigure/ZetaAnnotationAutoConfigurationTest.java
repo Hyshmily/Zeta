@@ -110,12 +110,10 @@ class ZetaAnnotationAutoConfigurationTest {
   @DisplayName("advisor and plan resolver never pull the facade during BeanPostProcessor registration")
   void advisorCreationDoesNotCreateTheFacade() {
     LAZY_FACADE_CREATED.set(0);
-    runner
-      .withUserConfiguration(LazyFacadeConfiguration.class)
-      .run(context -> {
-        assertThat(context).hasSingleBean(ZetaCacheAdvisor.class);
-        assertThat(LAZY_FACADE_CREATED).hasValue(0);
-      });
+    runner.withUserConfiguration(LazyFacadeConfiguration.class).run(context -> {
+      assertThat(context).hasSingleBean(ZetaCacheAdvisor.class);
+      assertThat(LAZY_FACADE_CREATED).hasValue(0);
+    });
   }
 
   static class AnnotatedService {

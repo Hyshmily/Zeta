@@ -620,8 +620,7 @@ public class BroadcastBuffer implements DisposableBean {
           return version;
         }
         return Math.max(version, old);
-      }) !=
-      null
+      }) != null
     );
   }
 

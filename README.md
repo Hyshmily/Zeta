@@ -53,12 +53,17 @@ Add the starter in standalone mode with zero YAML, or deploy lightweight `Worker
 
 ```java
 @ZetaCached(key = "#id", keyPrefix = "users:", hardTtl = "5m", softTtl = "30s")
-public User findUser(Long id) { return userRepo.findById(id); }
+public User findUser(Long id) {
+  return userRepo.findById(id);
+}
 
 User u = zeta.get("users:42", () -> userRepo.findById(42L)); // read-through + SingleFlight
-zeta.tag("product:123");                                       // count & report without caching
-User cached = zeta.getIfPresent("users:42");                   // fresh-only cache-aside read
-User quiet  = zeta.peek("users:42");                           // stats-quiet diagnostic probe
+
+zeta.tag("product:123"); // count & report without caching
+
+User cached = zeta.getIfPresent("users:42"); // fresh-only cache-aside read
+
+User quiet = zeta.peek("users:42"); // stats-quiet diagnostic probe
 ```
 
 - **Local Tier (on by default)** — Single Caffeine L1 table + `SingleFlight` dedup + HeavyKeeper Top-K tracking instance-local demand (`Local-Hot`).

@@ -86,7 +86,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     Map.entry(
       Boolean.class,
       new ScalarCodec(new Object[] { Boolean.TRUE, Boolean.FALSE }, s ->
-        ("true".equals(s) || "false".equals(s)) ? Boolean.valueOf(s) : null
+        "true".equals(s) || "false".equals(s) ? Boolean.valueOf(s) : null
       )
     ),
     Map.entry(Byte.class, new ScalarCodec(new Object[] { (byte) 7, (byte) -11 }, Byte::valueOf)),
@@ -333,9 +333,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     }
     try {
       Pointcut pointcut = pointcutAdvisor.getPointcut();
-      return (
-        pointcut.getClassFilter().matches(targetClass) && pointcut.getMethodMatcher().matches(method, targetClass)
-      );
+      return pointcut.getClassFilter().matches(targetClass) && pointcut.getMethodMatcher().matches(method, targetClass);
     } catch (RuntimeException unevaluable) {
       return true;
     }
@@ -603,7 +601,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     /**
      * The method arguments one key reproduces, or {@code null} when the key is not this pattern's.
      */
-    private @Nullable Object@Nullable [] argsOf(String key) {
+    private @Nullable Object @Nullable [] argsOf(String key) {
       KeyPattern pattern = spec.pattern();
       if (!pattern.matches(key)) {
         return null;
@@ -630,7 +628,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
    * @param type the declared parameter type
    * @return one or two probe values, or {@code null} when the type is not reversible
    */
-  static Object@Nullable [] probeValues(Class<?> type) {
+  static Object @Nullable [] probeValues(Class<?> type) {
     Class<?> boxed = ClassUtils.resolvePrimitiveIfNecessary(type);
     ScalarCodec codec = SCALAR_CODECS.get(boxed);
     if (codec != null) {

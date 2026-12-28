@@ -76,7 +76,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
   private final WorkerProperties.RuleDefaults baseDefaults;
   private final List<WorkerProperties.RuleSpec> baseRules;
   private final Consumer<List<String>> identityUpdater;
-  private final byte@Nullable [] initialFingerprint;
+  private final byte @Nullable [] initialFingerprint;
   private final Consumer<List<String>> tokenUpdater;
   private final RuleResolver ruleResolver;
   private final @Nullable Path rulesPath;
@@ -152,7 +152,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     Consumer<List<String>> identityUpdater,
     List<String> initialClientIdentities,
     boolean seeded,
-    byte@Nullable [] initialFingerprint
+    byte @Nullable [] initialFingerprint
   ) {
     this.window = window;
     this.seeded = seeded;

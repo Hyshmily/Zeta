@@ -234,60 +234,52 @@ class SyncMeshSpecTest {
       ZetaFixture local = mesh.node(0);
       ZetaFixture peer = mesh.node(1);
 
-      String preClear = local
-        .cache()
-        .get(
-          "k-clear",
-          () -> {
-            local.cache().clear(InvalidatePolicy.immediate());
-            return "pre-clear";
-          },
-          opts
-        );
+      String preClear = local.cache().get(
+        "k-clear",
+        () -> {
+          local.cache().clear(InvalidatePolicy.immediate());
+          return "pre-clear";
+        },
+        opts
+      );
       assertThat(preClear).isEqualTo("pre-clear");
       assertThat(local.rawCache().getIfPresent("k-clear")).isNull();
 
       assertThat(local.cache().get("k-clear", () -> "post-clear", opts)).isEqualTo("post-clear");
       assertThat(local.rawCache().getIfPresent("k-clear")).isNotNull();
 
-      String preInv = local
-        .cache()
-        .get(
-          "k-inv",
-          () -> {
-            local.cache().invalidate("k-inv", InvalidatePolicy.defaults());
-            return "pre-inv";
-          },
-          opts
-        );
+      String preInv = local.cache().get(
+        "k-inv",
+        () -> {
+          local.cache().invalidate("k-inv", InvalidatePolicy.defaults());
+          return "pre-inv";
+        },
+        opts
+      );
       assertThat(preInv).isEqualTo("pre-inv");
       assertThat(local.rawCache().getIfPresent("k-inv")).isNull();
 
-      String prePeerInv = local
-        .cache()
-        .get(
-          "k-peer-inv",
-          () -> {
-            peer.cache().invalidate("k-peer-inv", InvalidatePolicy.immediate());
-            mesh.deliverAll();
-            return "pre-peer-inv";
-          },
-          opts
-        );
+      String prePeerInv = local.cache().get(
+        "k-peer-inv",
+        () -> {
+          peer.cache().invalidate("k-peer-inv", InvalidatePolicy.immediate());
+          mesh.deliverAll();
+          return "pre-peer-inv";
+        },
+        opts
+      );
       assertThat(prePeerInv).isEqualTo("pre-peer-inv");
       assertThat(local.rawCache().getIfPresent("k-peer-inv")).isNull();
 
-      String prePeerClear = local
-        .cache()
-        .get(
-          "k-peer-clear",
-          () -> {
-            peer.cache().clear(InvalidatePolicy.immediate());
-            mesh.deliverAll();
-            return "pre-peer-clear";
-          },
-          opts
-        );
+      String prePeerClear = local.cache().get(
+        "k-peer-clear",
+        () -> {
+          peer.cache().clear(InvalidatePolicy.immediate());
+          mesh.deliverAll();
+          return "pre-peer-clear";
+        },
+        opts
+      );
       assertThat(prePeerClear).isEqualTo("pre-peer-clear");
       assertThat(local.rawCache().getIfPresent("k-peer-clear")).isNull();
     }
@@ -298,29 +290,25 @@ class SyncMeshSpecTest {
   void prefixClearScopesSweepAndTombstone() {
     GetPolicy opts = GetPolicy.defaults().noReport();
     try (ZetaFixture fixture = ZetaFixture.create()) {
-      String blocked = fixture
-        .cache()
-        .get(
-          "users:k",
-          () -> {
-            fixture.cache().clearPrefix("users:", InvalidatePolicy.immediate());
-            return "pre-clear";
-          },
-          opts
-        );
+      String blocked = fixture.cache().get(
+        "users:k",
+        () -> {
+          fixture.cache().clearPrefix("users:", InvalidatePolicy.immediate());
+          return "pre-clear";
+        },
+        opts
+      );
       assertThat(blocked).isEqualTo("pre-clear");
       assertThat(fixture.rawCache().getIfPresent("users:k")).isNull();
 
-      String sibling = fixture
-        .cache()
-        .get(
-          "orders:k",
-          () -> {
-            fixture.cache().clearPrefix("users:", InvalidatePolicy.immediate());
-            return "order-value";
-          },
-          opts
-        );
+      String sibling = fixture.cache().get(
+        "orders:k",
+        () -> {
+          fixture.cache().clearPrefix("users:", InvalidatePolicy.immediate());
+          return "order-value";
+        },
+        opts
+      );
       assertThat(sibling).isEqualTo("order-value");
       assertThat(fixture.rawCache().getIfPresent("orders:k")).isNotNull();
 
@@ -403,17 +391,15 @@ class SyncMeshSpecTest {
     ExecutorService pool = Executors.newSingleThreadExecutor();
     try (ZetaFixture fixture = ZetaFixture.create(); RaceGate gate = new RaceGate()) {
       Future<?> refresh = pool.submit(() ->
-        fixture
-          .cache()
-          .refresh(
-            "k",
-            () -> {
-              gate.arriveAndWait("in-loader");
-              return "fresh";
-            },
-            RefreshPolicy.defaults(),
-            null
-          )
+        fixture.cache().refresh(
+          "k",
+          () -> {
+            gate.arriveAndWait("in-loader");
+            return "fresh";
+          },
+          RefreshPolicy.defaults(),
+          null
+        )
       );
       gate.awaitArrivals("in-loader", 1);
 

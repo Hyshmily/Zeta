@@ -146,7 +146,7 @@ public final class ObjectLayoutAudit {
     int headerSize = vm.objectHeaderSize();
     int alignment = vm.objectAlignment();
     int addrSize = vm.addressSize();
-    String compressedOops = addrSize == 8 ? Boolean.toString(refSize == 4) : "n/a (" + (addrSize * 8) + "-bit)";
+    String compressedOops = addrSize == 8 ? Boolean.toString(refSize == 4) : "n/a (" + addrSize * 8 + "-bit)";
 
     System.out.println("### JVM Mode");
     System.out.println();

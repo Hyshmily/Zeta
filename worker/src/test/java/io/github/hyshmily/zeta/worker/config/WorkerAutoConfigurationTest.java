@@ -101,13 +101,11 @@ class WorkerAutoConfigurationTest {
       assertThat(context).doesNotHaveBean(ZetaWorkerEndpoint.class);
     });
 
-    absent
-      .withPropertyValues("zeta.worker.enabled=false")
-      .run(context -> {
-        assertThat(context).hasNotFailed();
-        assertThat(context).doesNotHaveBean(TenantRuntimes.class);
-        assertThat(context).doesNotHaveBean(GrpcWorkerServer.class);
-      });
+    absent.withPropertyValues("zeta.worker.enabled=false").run(context -> {
+      assertThat(context).hasNotFailed();
+      assertThat(context).doesNotHaveBean(TenantRuntimes.class);
+      assertThat(context).doesNotHaveBean(GrpcWorkerServer.class);
+    });
   }
 
   @Test
@@ -181,7 +179,9 @@ class WorkerAutoConfigurationTest {
     assertThat(WorkerAutoConfiguration.resolveWorkerId("", Map.of("HOSTNAME", "a1b2c3d4e5f6")::get))
       .startsWith("worker-")
       .hasSize(15);
-    assertThat(WorkerAutoConfiguration.resolveWorkerId("", key -> null)).startsWith("worker-").hasSize(15);
+    assertThat(WorkerAutoConfiguration.resolveWorkerId("", key -> null))
+      .startsWith("worker-")
+      .hasSize(15);
   }
 
   @Test

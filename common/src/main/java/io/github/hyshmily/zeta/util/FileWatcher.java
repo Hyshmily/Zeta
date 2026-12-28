@@ -81,7 +81,7 @@ public final class FileWatcher implements AutoCloseable {
   @GuardedBy("lifecycleLock")
   private @Nullable Thread thread;
 
-  private byte@Nullable [] lastFingerprint;
+  private byte @Nullable [] lastFingerprint;
 
   private volatile boolean closed;
 
@@ -109,8 +109,13 @@ public final class FileWatcher implements AutoCloseable {
    * @param fallbackPollMs maximum idle wait between fingerprint checks in milliseconds ({@code >= 1})
    * @throws IOException if the underlying {@link WatchService} cannot be opened
    */
-  public FileWatcher(String name, List<Path> files, Runnable onChange, long debounceMs, long fallbackPollMs)
-    throws IOException {
+  public FileWatcher(
+    String name,
+    List<Path> files,
+    Runnable onChange,
+    long debounceMs,
+    long fallbackPollMs
+  ) throws IOException {
     this(name, files, onChange, debounceMs, fallbackPollMs, false, null);
   }
 
@@ -132,7 +137,7 @@ public final class FileWatcher implements AutoCloseable {
     String name,
     List<Path> files,
     Runnable onChange,
-    byte@Nullable [] initialFingerprint
+    byte @Nullable [] initialFingerprint
   ) throws IOException {
     return new FileWatcher(
       name,
@@ -167,7 +172,7 @@ public final class FileWatcher implements AutoCloseable {
     long debounceMs,
     long fallbackPollMs,
     boolean seeded,
-    byte@Nullable [] initialFingerprint
+    byte @Nullable [] initialFingerprint
   ) throws IOException {
     if (name == null || name.isBlank()) {
       throw new IllegalArgumentException("name must not be blank");
@@ -386,7 +391,7 @@ public final class FileWatcher implements AutoCloseable {
     }
   }
 
-  private byte@Nullable [] computeFingerprint() {
+  private byte @Nullable [] computeFingerprint() {
     MessageDigest digest = shaDigest;
     digest.reset();
     for (int i = 0; i < files.size(); i++) {

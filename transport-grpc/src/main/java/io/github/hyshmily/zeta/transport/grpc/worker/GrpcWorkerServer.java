@@ -959,9 +959,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
     // The callbacks of one client-streaming call are serialized by gRPC on the call executor, so the
     // consumed counter below needs no synchronization.
     String tenant = Objects.requireNonNull(TransportMethods.PEER_APP_NAME.get(), "missing peer app name");
-    ServerCallStreamObserver<TransportMethods.Ack> call = (ServerCallStreamObserver<
-      TransportMethods.Ack
-    >) responseObserver;
+    ServerCallStreamObserver<TransportMethods.Ack> call =
+      (ServerCallStreamObserver<TransportMethods.Ack>) responseObserver;
     // Disabled before admission check so a refused stream receives no implicit prefetch grant.
     call.disableAutoInboundFlowControl();
     UplinkCall handle = new UplinkCall(call);

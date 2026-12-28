@@ -53,15 +53,13 @@ public final class EntryMutations {
   ) {
     @Nullable
     CacheEntry[] written = new CacheEntry[1];
-    cache
-      .asMap()
-      .compute(key, (k, existing) -> {
-        CacheEntry next = mutation.apply(existing);
-        if (next != existing) {
-          written[0] = next;
-        }
-        return next;
-      });
+    cache.asMap().compute(key, (k, existing) -> {
+      CacheEntry next = mutation.apply(existing);
+      if (next != existing) {
+        written[0] = next;
+      }
+      return next;
+    });
     return written[0];
   }
 }

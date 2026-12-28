@@ -644,7 +644,9 @@ public final class GrpcAppLinks implements AutoCloseable {
       return;
     }
     long nextDelay = byNodeId.isEmpty()
-      ? (delayMs >= refreshMillis / 2L ? refreshMillis : delayMs * 2L)
+      ? delayMs >= refreshMillis / 2L
+        ? refreshMillis
+        : delayMs * 2L
       : refreshMillis;
     scheduleRefresh(nextDelay);
   }

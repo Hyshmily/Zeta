@@ -55,16 +55,14 @@ class DataIntegritySimTest {
       GetPolicy opts = GetPolicy.defaults().noReport();
 
       Future<String> inFlight = loaderPool.submit(() ->
-        local
-          .zeta()
-          .get(
-            "users:1",
-            key -> {
-              gate.arriveAndWait("loaded-before-clear");
-              return "stale-user";
-            },
-            opts
-          )
+        local.zeta().get(
+          "users:1",
+          key -> {
+            gate.arriveAndWait("loaded-before-clear");
+            return "stale-user";
+          },
+          opts
+        )
       );
       gate.awaitArrivals("loaded-before-clear", 1);
 
@@ -142,8 +140,10 @@ class DataIntegritySimTest {
 
   @Test
   @WithSeededRandom
-  void propagatesClearAllUnderReorderAndDuplicatesAndSuppressesPreClearLoads(VirtualClock clock, RandomGenerator random)
-    throws Exception {
+  void propagatesClearAllUnderReorderAndDuplicatesAndSuppressesPreClearLoads(
+    VirtualClock clock,
+    RandomGenerator random
+  ) throws Exception {
     ExecutorService loaderPool = Executors.newSingleThreadExecutor(new ZetaThreadFactory("zeta-sim-clear-load"));
     try (
       InMemoryMesh mesh = InMemoryMesh.builder()
@@ -164,16 +164,14 @@ class DataIntegritySimTest {
       peer2.zeta().put("a:2", "old-2");
 
       Future<String> staleLoad = loaderPool.submit(() ->
-        peer1
-          .zeta()
-          .get(
-            "a:inflight",
-            key -> {
-              gate.arriveAndWait("peer1-loading");
-              return "pre-clear";
-            },
-            opts
-          )
+        peer1.zeta().get(
+          "a:inflight",
+          key -> {
+            gate.arriveAndWait("peer1-loading");
+            return "pre-clear";
+          },
+          opts
+        )
       );
       gate.awaitArrivals("peer1-loading", 1);
 

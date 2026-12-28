@@ -102,10 +102,12 @@ class WireCodecTest {
 
   @Test
   void decodeDecisionKind_roundTripsWireCodesAndRejectsUnknownBytes() {
-    byte hotWire = WireCodec.encodeDecision("k", DecisionKind.HOT, 1L, 1L, 1L, "w", "order").bytes()[1 +
-    ByteWriter.encodedNullableStringSize("order")];
-    byte coolWire = WireCodec.encodeDecision("k", DecisionKind.COOL, 1L, 1L, 1L, "w", "order").bytes()[1 +
-    ByteWriter.encodedNullableStringSize("order")];
+    byte hotWire = WireCodec.encodeDecision("k", DecisionKind.HOT, 1L, 1L, 1L, "w", "order").bytes()[
+      1 + ByteWriter.encodedNullableStringSize("order")
+    ];
+    byte coolWire = WireCodec.encodeDecision("k", DecisionKind.COOL, 1L, 1L, 1L, "w", "order").bytes()[
+      1 + ByteWriter.encodedNullableStringSize("order")
+    ];
 
     assertThat(WireCodec.decodeDecisionKind(hotWire)).isEqualTo(DecisionKind.HOT);
     assertThat(WireCodec.decodeDecisionKind(coolWire)).isEqualTo(DecisionKind.COOL);

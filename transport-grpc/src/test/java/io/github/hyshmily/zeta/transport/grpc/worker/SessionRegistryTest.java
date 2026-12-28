@@ -80,7 +80,9 @@ class SessionRegistryTest {
     for (int i = 0; i < 255; i++) {
       assertThat(session.offer(large)).as("queued frame %d", i).isTrue();
     }
-    assertThat(session.pendingBytes()).isEqualTo(accepted).isGreaterThan(Integer.MAX_VALUE - 8L * 1024L * 1024L);
+    assertThat(session.pendingBytes())
+      .isEqualTo(accepted)
+      .isGreaterThan(Integer.MAX_VALUE - 8L * 1024L * 1024L);
 
     assertThat(session.offer(large)).as("a remaining budget smaller than one frame rejects it").isFalse();
     assertThat(session.pendingBytes()).isEqualTo(accepted);
@@ -318,8 +320,14 @@ class SessionRegistryTest {
     boolean[] accepting = { true };
     FakeObserver racing = new FakeObserver(true);
     racing.onCancelHandlerInstalled = () -> accepting[0] = false;
-    SessionRegistry.Session raced = registry.openIfAccepting("app-2", racing, null, 8, 1024, DIRECT, () ->
-      accepting[0]
+    SessionRegistry.Session raced = registry.openIfAccepting(
+      "app-2",
+      racing,
+      null,
+      8,
+      1024,
+      DIRECT,
+      () -> accepting[0]
     );
     assertThat(raced).isNull();
     assertThat(racing.completed).isFalse();

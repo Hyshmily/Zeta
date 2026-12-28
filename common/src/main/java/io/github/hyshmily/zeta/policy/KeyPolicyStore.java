@@ -340,11 +340,17 @@ public final class KeyPolicyStore {
     long hard =
       ownTtl != null && ownTtl.hardTtlMs() > 0L
         ? ownTtl.hardTtlMs()
-        : (parent.hardDeclared() ? base.ttl().hardTtlMs() : 0L);
+        : parent.hardDeclared()
+          ? base.ttl().hardTtlMs()
+          : 0L;
     long soft =
       ownTtl != null && ownTtl.softTtlMs() != 0L
         ? ownTtl.softTtlMs()
-        : (parent.softDeclared() ? (base.ttl().softTtlMs() == 0L ? -1L : base.ttl().softTtlMs()) : 0L);
+        : parent.softDeclared()
+          ? base.ttl().softTtlMs() == 0L
+            ? -1L
+            : base.ttl().softTtlMs()
+          : 0L;
     boolean ownDeclaresAnyLoader = own.loader() != null || own.batchLoader() != null;
     return new Declared(
       own.prewarm() != null ? own.prewarm() : base.prewarm(),
@@ -637,7 +643,7 @@ public final class KeyPolicyStore {
 
   private ResolvedKeyPolicy defaultPolicyOf() {
     BatchCacheLoader<Object> batch = fallbackBatchLoader;
-    CacheLoader<Object> single = fallbackLoader != null ? fallbackLoader : (batch != null ? adaptSingle(batch) : null);
+    CacheLoader<Object> single = fallbackLoader != null ? fallbackLoader : batch != null ? adaptSingle(batch) : null;
     return new ResolvedKeyPolicy(
       null,
       currentDefaultTtl(),

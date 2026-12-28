@@ -274,19 +274,16 @@ class InterfaceViewPrecedenceTest {
       Arguments.of(TwoInterfaceConflict.class, "load", String.class, new String[] { "mutually exclusive" }),
       Arguments.of(SameVerbConflict.class, "load", String.class, new String[] { "conflicting @ZetaCached" }),
       Arguments.of(FlippedInvalidations.class, "update", String.class, new String[] { "conflicting @ZetaInvalidate" }),
-      Arguments.of(
-        GenericReaderImpl.class,
-        "get",
-        Object.class,
-        new String[] { "mutually exclusive", "conflicting verbs:", "@ZetaCached", "@ZetaPut" }
-      ),
+      Arguments.of(GenericReaderImpl.class, "get", Object.class, new String[] {
+        "mutually exclusive",
+        "conflicting verbs:",
+        "@ZetaCached",
+        "@ZetaPut",
+      }),
       Arguments.of(DiamondImpl.class, "load", String.class, new String[] { "conflicting @ZetaCached", "v1", "v2" }),
-      Arguments.of(
-        AnnotatedUnrelatedDiamondImpl.class,
-        "load",
-        String.class,
-        new String[] { "conflicting @ZetaCached" }
-      ),
+      Arguments.of(AnnotatedUnrelatedDiamondImpl.class, "load", String.class, new String[] {
+        "conflicting @ZetaCached",
+      }),
       Arguments.of(InheritedAndAddedReader.class, "load", String.class, new String[] { "conflicting @ZetaCached" }),
       Arguments.of(ConflictingDiamondView.class, "load", String.class, new String[] { "mutually exclusive" })
     );
@@ -294,8 +291,12 @@ class InterfaceViewPrecedenceTest {
 
   @ParameterizedTest
   @MethodSource("conflictingDeclarations")
-  void conflictingDeclarationsFailResolution(Class<?> type, String name, Class<?> param, String[] fragments)
-    throws NoSuchMethodException {
+  void conflictingDeclarationsFailResolution(
+    Class<?> type,
+    String name,
+    Class<?> param,
+    String[] fragments
+  ) throws NoSuchMethodException {
     Method method = type.getMethod(name, param);
     assertThatThrownBy(() -> resolver.matches(method, type))
       .isInstanceOf(IllegalStateException.class)

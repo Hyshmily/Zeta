@@ -305,8 +305,13 @@ class ReloadableTlsTest {
     }
   }
 
-  private static void step(SSLEngine engine, ByteBuffer empty, ByteBuffer outNet, ByteBuffer inNet, ByteBuffer inApp)
-    throws SSLException {
+  private static void step(
+    SSLEngine engine,
+    ByteBuffer empty,
+    ByteBuffer outNet,
+    ByteBuffer inNet,
+    ByteBuffer inApp
+  ) throws SSLException {
     SSLEngineResult.HandshakeStatus status = engine.getHandshakeStatus();
     if (status == SSLEngineResult.HandshakeStatus.NEED_TASK) {
       Runnable task;

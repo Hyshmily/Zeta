@@ -767,7 +767,7 @@ public class HeavyKeeper implements TopK {
   private int bucketIndex(long hash64, int row) {
     long mixed = row == 0 ? hash64 : Hashes.mix64(hash64 + row * ROW_MIX_CONSTANT_64);
     int hash = (int) mixed;
-    return widthIsPow2 ? (hash & widthMask) : (int) (((hash & 0xFFFFFFFFL) * width) >>> 32);
+    return widthIsPow2 ? hash & widthMask : (int) (((hash & 0xFFFFFFFFL) * width) >>> 32);
   }
 
   /**

@@ -481,7 +481,7 @@ public final class GrpcCluster implements AutoCloseable {
   }
 
   private static long linkKey(int appIdx, int workerIdx) {
-    return (((long) appIdx) << 32) | (workerIdx & 0xFFFF_FFFFL);
+    return ((long) appIdx << 32) | (workerIdx & 0xFFFF_FFFFL);
   }
 
   private record SessionHook(@Nullable Supplier<WireFrame> greeting, @Nullable Consumer<FrameSender> onOpened) {}

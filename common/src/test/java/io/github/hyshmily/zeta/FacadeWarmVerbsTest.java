@@ -165,7 +165,11 @@ class FacadeWarmVerbsTest {
     when(cache.hasLiveEntry(KEY)).thenReturn(true);
     when(cache.warmAsync(eq(SECOND), any(), anyLong(), anyLong())).thenReturn(WarmOutcome.STORED.stage());
 
-    Map<String, WarmOutcome> outcomes = zeta.warm().prewarmAll(List.of(KEY, SECOND, KEY)).toCompletableFuture().join();
+    Map<String, WarmOutcome> outcomes = zeta
+      .warm()
+      .prewarmAll(List.of(KEY, SECOND, KEY))
+      .toCompletableFuture()
+      .join();
 
     assertThat(outcomes).containsExactly(
       Map.entry(KEY, WarmOutcome.ALREADY_RESIDENT),
