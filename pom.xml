@@ -67,29 +67,29 @@
     <tomcat.version>10.1.63</tomcat.version>
     <jackson-bom.version>2.23.1</jackson-bom.version>
     <commons-compress.version>1.28.0</commons-compress.version>
-    <logback.version>1.5.38</logback.version>
+    <logback.version>1.6.10</logback.version>
     <log4j.version>2.26.1</log4j.version>
     <hibernate-validator.version>8.0.6.Final</hibernate-validator.version>
     <json-smart.version>2.6.1</json-smart.version>
     <asm.version>9.11.1</asm.version>
     <objenesis.version>3.6</objenesis.version>
     <jacoco.version>0.8.16</jacoco.version>
-    <error-prone.version>2.53.0</error-prone.version>
+    <error-prone.version>2.54.0</error-prone.version>
     <nullaway.version>0.14.4</nullaway.version>
     <nullaway.severity>ERROR</nullaway.severity>
     <junit-jupiter.version>5.14.5</junit-jupiter.version>
-    <slf4j.version>2.0.19</slf4j.version>
+    <slf4j.version>2.0.20</slf4j.version>
     <gson.version>2.15.0</gson.version>
     <grpc.version>1.86.0</grpc.version>
     <archunit.version>1.5.1</archunit.version>
-    <jqwik.version>1.9.3</jqwik.version>
+    <jqwik.version>1.10.2</jqwik.version>
     <jspecify.version>1.0.1</jspecify.version>
     <surefire.version>3.7.0</surefire.version>
-    <enforcer.version>3.7.0</enforcer.version>
+    <enforcer.version>3.8.0</enforcer.version>
     <dependency-plugin.version>3.11.0</dependency-plugin.version>
     <flatten.version>1.10.1</flatten.version>
-    <shade.version>3.6.0</shade.version>
-    <pitest.version>1.31.0</pitest.version>
+    <shade.version>3.6.2</shade.version>
+    <pitest.version>1.31.1</pitest.version>
     <pitest-junit5.version>1.2.3</pitest-junit5.version>
     <jazzer.version>0.30.0</jazzer.version>
     <jcstress.version>0.16</jcstress.version>
@@ -320,17 +320,17 @@
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-install-plugin</artifactId>
-          <version>3.1.4</version>
+          <version>3.2.0</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-site-plugin</artifactId>
-          <version>3.12.1</version>
+          <version>3.22.0</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-resources-plugin</artifactId>
-          <version>3.4.0</version>
+          <version>3.5.0</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
@@ -428,7 +428,7 @@
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-jar-plugin</artifactId>
-          <version>3.4.2</version>
+          <version>3.5.1</version>
           <configuration>
             <excludes>
               <exclude>**/junit-platform.properties</exclude>
@@ -438,7 +438,7 @@
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-deploy-plugin</artifactId>
-          <version>3.1.4</version>
+          <version>3.2.0</version>
           <configuration>
             <skip>${zeta.publish.skip}</skip>
           </configuration>
@@ -446,7 +446,7 @@
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-source-plugin</artifactId>
-          <version>3.4.0</version>
+          <version>3.5.0</version>
           <configuration>
             <skipSource>${zeta.publish.skip}</skipSource>
           </configuration>
