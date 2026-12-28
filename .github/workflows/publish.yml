@@ -68,6 +68,9 @@ jobs:
           ignore-unfixed: true
           severity: CRITICAL,HIGH
           exit-code: "1"
+          # Time-boxed exceptions for Spring Framework 6.2.x CVEs fixed only in 6.2.20+
+          # (not yet on Maven Central); each entry carries an expiry date and a reachability note.
+          trivyignores: .trivyignore.yaml
       - name: Remove Trivy scan image
         if: always()
         run: docker rmi -f zeta-worker:trivy-scan || true

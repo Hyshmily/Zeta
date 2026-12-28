@@ -16,9 +16,14 @@ RUN java -Djarmode=tools -jar app.jar extract --layers --destination extracted
 # 阶段 2：最小 JRE 运行镜像，安装 curl 供健康检查使用，创建非 root 用户 zeta（UID/GID 10001）及 epoch 持久化目录。
 FROM eclipse-temurin:17-jre
 
+# Apply Ubuntu security updates, install curl for HEALTHCHECK, and drop the unused pebble binary
+# baked into the base image (no package owns it, so apt cannot update it).
+# 应用 Ubuntu 安全更新、安装 curl 供健康检查使用，并移除基础镜像内置且无软件包归属的 pebble 二进制（apt 无法更新它）。
 RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
   && apt-get install -y --no-install-recommends curl \
   && rm -rf /var/lib/apt/lists/* \
+  && rm -f /usr/bin/pebble \
   && groupadd --gid 10001 zeta \
   && useradd --uid 10001 --gid zeta --no-create-home --shell /usr/sbin/nologin zeta \
   && mkdir -p /var/lib/zeta \

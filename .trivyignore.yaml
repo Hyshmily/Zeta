@@ -1,0 +1,29 @@
+# Trivy exceptions for the zeta-worker container image.
+# 容器镜像的 Trivy 例外清单。
+#
+# The five Spring Framework 6.2.19 CVEs below are fixed only in Spring Framework 6.2.20 / 7.0.9+.
+# As of 2026-12-28 Spring Framework 6.2.20 is not yet published on Maven Central (the latest 6.2.x
+# is 6.2.19, managed by Spring Boot 3.5.16) and 7.0.x requires Spring Boot 4. None of the affected
+# surfaces is reachable in the Worker: it serves Actuator JSON endpoints only (no XsltView, no MVC
+# view rendering, no SSE, no Jetty/WebFlux, no user-controlled model-attribute data binding).
+# Remove each entry as soon as Spring Framework 6.2.20+ is published and the Boot/Spring version is bumped.
+# 以下 5 个 Spring Framework 6.2.19 CVE 仅在 6.2.20 / 7.0.9+ 修复；截至 2026-12-28，6.2.20 尚未发布到
+# Maven Central（6.2.x 最新为 6.2.19，由 Spring Boot 3.5.16 管理），而 7.0.x 需要 Spring Boot 4。
+# Worker 不具备任何受影响入口（仅提供 Actuator JSON 端点，无 XsltView、无 MVC 视图渲染、无 SSE、
+# 无 Jetty/WebFlux、无用户可控的模型属性数据绑定）。待 6.2.20+ 发布并升级后立即删除这些例外。
+vulnerabilities:
+  - id: CVE-2026-47884
+    expired_at: 2027-03-31
+    statement: "XsltView path traversal / RCE; the Worker renders no MVC views. Fixed only in Spring 6.2.20+ (not yet published on Maven Central) / 7.0.8.1+."
+  - id: CVE-2026-47889
+    expired_at: 2027-03-31
+    statement: "WebFlux Jetty adapter drops SameSite; the Worker runs Spring MVC on Tomcat without Jetty or WebFlux. Fixed only in Spring 6.2.20+ (not yet published) / 7.0.9+."
+  - id: CVE-2026-47890
+    expired_at: 2027-03-31
+    statement: "SSE view-fragment stream corruption; the Worker exposes no SSE endpoints. Fixed only in Spring 6.2.20+ (not yet published) / 7.0.8.1+."
+  - id: CVE-2026-59313
+    expired_at: 2027-03-31
+    statement: "Spring MVC SSE stream corruption; the Worker exposes no SSE endpoints. Fixed only in Spring 6.2.20+ (not yet published) / 7.0.8.1+."
+  - id: CVE-2026-59282
+    expired_at: 2027-03-31
+    statement: "Data-binding unbounded list growth DoS; Worker Actuator endpoints bind @RequestParam/@PathVariable only, no model attributes. Fixed only in Spring 6.2.20+ (not yet published) / 7.0.9+."
