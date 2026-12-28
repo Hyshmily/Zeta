@@ -143,11 +143,14 @@ service name moved with the batch feature. Owner: `WireFrame`, `WireCodec`, `Tra
 **A batch is a fully validated frame, never nested and never half-decoded.** `TAG_BATCH = 6`
 wraps up to `MAX_BATCH_FRAMES = 128` non-batch frames with layout
 `[TAG_BATCH][count:varint]([len:varint][frameBytes])*count`. `WireCodec.decodeFrameBatch`
-validates the whole bundle before invoking its consumer for any inner frame: tag, count bounds,
-each entry's positive length and bounds, the non-nesting rule (`TAG_BATCH` inside `TAG_BATCH` is
-refused), and exact payload consumption (no trailing bytes). A malformed bundle therefore yields
-no partial delivery. `frame-batch.hex` is the golden vector for the encoding. Owner: `WireFrame`,
-`WireCodec`.
+validates the whole bundle before invoking its consumer for any inner frame — packing each entry's
+validated offset and length into a single `long[]` span array rather than two parallel `int[]`
+arrays — checking tag, count bounds, each entry's positive length and bounds, the non-nesting rule
+(`TAG_BATCH` inside `TAG_BATCH` is refused), and exact payload consumption (no trailing bytes). A
+malformed bundle therefore yields no partial delivery. `ByteReader.readVarInt` and `readVarLong`
+inline the common single-byte non-negative fast path (`first >= 0`) ahead of the multi-byte loop.
+`frame-batch.hex` is the golden vector for the encoding. Owner: `WireFrame`, `WireCodec`,
+`ByteReader`.
 
 **Measured layout (`WireFrame`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
 
@@ -328,12 +331,117 @@ callback thread, and a short Ack is rejected as a malformed 4-byte payload inste
 
 ### Discovery, reconnects and wire bounds
 
-**The reconnect backoff is capped after jitter, not before.** `backoff(attempt)` chose its base
-≤ 10 s and then added up to 50% jitter, so the actual delay reached 15 s while the constant and
-class doc named 10 s as the ceiling; the cap now applies to the final delay. The DNS failure flag
-resets before the empty-record return, so a successful lookup with no records (a cold start or a
-scale-to-zero Service) ends the outage and the next real failure can log its one WARN again.
+**The reconnect backoff keeps jitter at its ceiling.** `backoff(attempt)` caps the exponential
+ceiling at `MAX_BACKOFF_MS` (10 s) and then applies uniform jitter in `[ceiling / 2, ceiling]`
+(`[5s, 10s]` at the cap), preventing two concrete failures: uncapped jitter overshooting the 10 s
+ceiling up to 15 s (previous shape #1), and clamping `[base, 1.5 * base]` to `MAX_BACKOFF_MS` once
+`base >= MAX_BACKOFF_MS` collapsing every repeated retry to an identical deterministic `10s`
+reconnect thundering herd across Apps when a Worker restarts (previous shape #2). The DNS failure
+flag resets before the empty-record return, so a successful lookup with no records (a cold start or
+a scale-to-zero Service) ends the outage and the next real failure can log its one WARN again.
 Owner: `GrpcTransport.backoff`, `DnsWorkerDiscovery.resolve`.
+
+**DNS search-domain expansion, `ndots`, and configured default port across `zeta.workers`.**
+Requiring a full `zeta-worker.<ns>.svc.cluster.local` FQDN in Kubernetes duplicated namespace
+knowledge across App configs and failed when headless services lacked SRV records, while hardcoding
+`9090` silently dialed the wrong port whenever `zeta.transport.port` was overridden.
+`ZetaGrpcTransportAutoConfiguration` passes the configured `zeta.transport.port` (default `9090`)
+as the default port to `FixedWorkerDiscovery`, `DnsWorkerDiscovery`, and
+`DiscoveryClientWorkerDiscovery`. For `dns://<service>[?port=<name>]`, `DnsWorkerDiscovery` parses
+both `search`/`domain` and `options ndots:N` (default `1`, clamped to `[0, 15]`) from
+`/etc/resolv.conf`: names with fewer than `ndots` dots try search-domain suffixes first and still
+keep the bare `<service>` last (so un-rooted external FQDNs still resolve under Kubernetes
+`ndots:5`), while names with `>= ndots` dots try the bare name first, falling back to A/AAAA records
+on the configured default port when SRV is absent. Failure prevented: cold-start discovery deadlock
+when SRV records are omitted, `ndots` differs from `1`, namespace names change, or
+`zeta.transport.port` overrides `9090`. Owner: `DnsWorkerDiscovery`, `FixedWorkerDiscovery`,
+`DiscoveryClientWorkerDiscovery`, `ZetaGrpcTransportAutoConfiguration`.
+
+**`GrpcAppLinks` state machine and lock-free `onNodeRemoved`.** Holding the link registry lock
+while notifying removal callbacks risked deadlocks against health/ring listeners re-entering link
+queries. `GrpcAppLinks` tracks connection lifecycle through an explicit state machine and emits
+`onNodeRemoved` lock-free outside state transitions; its constructor shuts down any owned
+`scheduler` and closes `ownedTls` if executor initialization throws, preventing leaked threads or
+file watchers on partial construction. Failure prevented: shutdown/reconnect deadlock
+between transport links and `ClusterHealth`, and leaked resources on failed startup. Owner:
+`GrpcAppLinks`.
+
+**Decoupled Worker `permitKeepAlive` ceiling (`min(7.5s, 3/4 * keepAlive)`).** Requiring identical
+`keep-alive-time` values on both App and Worker caused `GOAWAY too_many_pings` storms during rolling
+updates or independent tuning. The Worker clamps `permitKeepAlive` to `min(7.5s, 3/4 * keepAlive)` so
+default App pings never trip the server guard even when values differ. Failure prevented: reconnect
+storms from `too_many_pings` disconnects. Owner: `GrpcWorkerServer`.
+
+**Dual-active token rotation (`auth-tokens`) and zero-downtime TLS/mTLS rotation (`ReloadableTls`).**
+Exposing plaintext, unauthenticated gRPC streams allowed any pod reaching port `9090` to inject
+reports or spoof decisions, while single-token equality and startup-only PEM loading forced
+coordinated restarts and caused outages whenever a secret or cert rotated.
+`zeta.transport.auth-tokens` (`List<String>`, default `[]`, no null/blank entries) carries ordered
+shared secrets: Apps send `primaryAuthToken()` (the first entry) on every call via a dynamic
+per-call interceptor, and Workers validate token lists fail-closed via
+`TransportProperties.requireNormalizedAuthTokens` (rejecting null/blank entries everywhere,
+including `WorkerProperties.isTenantsValid()`, `GrpcWorkerServer` constructors, and
+`updateAuthTokens`, instead of stripping blanks to `List.of()` which previously failed open and
+disabled auth). Verification scans every entry using a non-short-circuiting constant-time
+`MessageDigest.isEqual` loop in `GrpcWorkerServer.verifyAuthToken` (rejecting missing/mismatched
+tokens with `UNAUTHENTICATED`), and `GrpcWorkerServer.updateAuthTokens` swaps accepted tokens
+atomically without disconnecting existing streams. For TLS/mTLS, `ReloadableTls` configures a single
+`SslContext` with `GrpcSslContexts.configure(..., SslProvider.JDK)` backed by a generation-tagged
+`DelegatingKeyManager` (retaining current and previous generation prefixes so concurrent handshakes
+cannot pair Cert A with Key B) and a `DelegatingTrustManager` so both leaf certs and mTLS client CA
+roots rotate live for new handshakes while existing HTTP/2 streams stay alive; `requiresClientAuth()`
+checks `server && trustManager != null` so client TLS contexts carrying a custom trust CA never
+report mTLS client-auth enabled. Credentials load either from a Spring Boot `SslBundles` name
+(`zeta.transport.tls.bundle`, mutually exclusive with `cert-chain`/`private-key`/`trust-cert`, with a
+`reload-on-update` listener) or from direct PEM files watched by `FileWatcher` (parent-directory
+`WatchService` handling Kubernetes `..data` symlink swaps, length-delimited SHA-256 fingerprint on a
+reused `MessageDigest` reset at the top of every poll, debounce, and fallback polling; corrupt or
+partial writes log a warning and retain the last valid credentials). `ReloadableTls.start()` starts
+`FileWatcher` before publishing `watcher` and `started`, closing the created watcher if `start()`
+throws so a failed start neither leaks the watcher nor poisons retries. Failure prevented: fail-open
+authentication when blank tokens are passed, `UNAUTHENTICATED` outages during token rotation, timing
+side channels, handshake failures pairing mismatched rotated cert/key generations, leaked or stuck
+file-watcher initialization, corrupted digest state after a transient missing file, and expired-cert
+restarts. Owner: `TransportProperties`, `GrpcWorkerServer`, `GrpcAppLinks`, `ReloadableTls`,
+`FileWatcher`.
+
+**Per-tenant mTLS client certificate identity allowlist (`allowed-client-identities`).** When a
+multi-tenant Worker (`zeta.worker.tenants`) shares one mTLS CA across tenants without distinct
+per-tenant `auth-tokens`, mutual TLS alone proves only that a peer's certificate was signed by the
+shared CA: a client issued a valid certificate for Tenant A can spoof the `x-zeta-app-name-bin`
+header to connect to Tenant B's uplink and downlink, injecting forged hot-key reports, receiving
+Tenant B's decisions, or relaying cache invalidations into Tenant B. Conversely, configuring an
+identity allowlist on a plaintext or server-only TLS Worker — or deploying shared-CA multi-tenant
+mTLS with no identity or token separation — would silently fail open or defer misconfiguration until
+a runtime handshake failure. `zeta.transport.tls.allowed-client-identities` (and per-tenant
+`zeta.worker.tenants.<app>.allowed-client-identities`, inheriting from top-level unless overridden,
+with explicit `[]` disabling inheritance) closes both gaps. Pattern syntax and matching live in a
+single shared `ClientIdentityMatcher` (`common/transport`): `TransportProperties` delegates bind-time
+and single-pass boundary validation (`dns:`, `uri:`, `cn:` case-insensitive qualifiers or unprefixed
+SAN values, allowing a leading single-label `*.` DNS wildcard only on `dns:` or unprefixed DNS
+entries) to `ClientIdentityMatcher.isValidPattern`, and `GrpcWorkerServer.TenantAccess` validates and
+normalizes both `authTokens` and `allowedClientIdentities` once at the boundary. Explicit
+`dns:`/`uri:`/`cn:` rules match only their declared fields, while unprefixed entries match
+DNS/URI/email/IP SANs (comparing IPv4/IPv6 literals by canonical parsed address bytes without DNS
+lookups so compressed IPv6 allowlist entries like `::1` match Java's expanded `0:0:0:0:0:0:0:1` SAN
+strings) and apply RFC 6125 Subject CN fallback (`LdapName` over RFC 2253 `X500Principal`) only when
+the certificate carries no DNS or URI SANs. `TenantGate.interceptCall` runs `verifyPeerIdentity` at
+`startCall` before disabling flow control or granting inbound prefetch, reading the leaf
+`X509Certificate` from `Grpc.TRANSPORT_ATTR_SSL_SESSION` and rejecting missing/unverified
+certificates with `UNAUTHENTICATED` and unauthorized identities with `PERMISSION_DENIED`. Startup
+(`GrpcWorkerServer.openServerTls`) checks `ReloadableTls.requiresClientAuth()` unconditionally (no
+test-only bypass seam) and fails fast with `IllegalStateException` if any tenant configures a
+non-empty allowlist without mTLS (closing the `ReloadableTls` handle on error);
+`WorkerAutoConfiguration.warnUnprotectedMultiTenantMtls` logs a startup `WARN` naming any
+multi-tenant mTLS tenant that has neither `allowed-client-identities` nor exclusively unique
+`auth-tokens`. Live reloads in `WorkerConfigReloader` apply `identityUpdater` **before** mutating
+`RuleResolver` or `auth-tokens` so a rejected allowlist (such as enabling identities on a non-mTLS
+Worker) aborts cleanly without leaving rules or tokens half-updated. Failure prevented: cross-tenant
+header spoofing under a shared mTLS CA, silent non-mTLS allowlist misconfiguration, compressed IPv6
+allowlist mismatches, duplicated parser drift between `TransportProperties` and `GrpcWorkerServer`,
+and partial live reloads. Owner: `ClientIdentityMatcher`, `TransportProperties`, `ReloadableTls`,
+`GrpcWorkerServer`, `GrpcWorkerServer.TenantAccess`, `GrpcWorkerServer.TenantGate`,
+`WorkerAutoConfiguration`, `WorkerConfigReloader`.
 
 **A refused handshake is a WARN, not a silent reconnect loop.** The Worker answers a tenant mismatch
 with `PERMISSION_DENIED`, a wire-version mismatch with `UNIMPLEMENTED`, and a frame over its inbound
@@ -715,12 +823,15 @@ crash. Owner: `WireCodec`, `WorkerHeartbeatMessage`, `HealthView`, `ClusterHealt
 
 **Unified multi-tenant `GrpcWorkerServer` (`PEER_APP_NAME`).** Deploying one Worker pod and port per
 microservice multiplies idle JVM overhead and Service configuration. `GrpcWorkerServer` stores
-per-tenant `TenantState` (auth tokens, `SessionRegistry`, sync tenant bytes) keyed by `appName` and
+per-tenant `TenantEndpoint` state initialized from `TenantAccess` (auth tokens, mTLS client identity
+allowlist, and isolated `SessionRegistry`) keyed by `appName` and
 resolves the authenticated tenant once during handshake into gRPC `Context`
 (`TransportMethods.PEER_APP_NAME`). Both single-tenant and multi-tenant deployments use the exact
 same server routing path (`broadcast(tenant, frame)`, `sessions(tenant)`, `updateAuthTokens(tenant,
-tokens)`), with zero cross-tenant fan-out or token bleed. Failure prevented: cross-tenant decision
-leakage, mismatched auth tokens across tenants, and redundant per-tenant port/process proliferation.
+tokens)`, `updateAllowedClientIdentities(tenant, identities)`), with zero cross-tenant fan-out or
+credential bleed. Failure prevented: cross-tenant decision
+leakage, mismatched auth tokens or client identities across tenants, and redundant per-tenant
+port/process proliferation.
 Owner: `GrpcWorkerServer`, `TransportMethods`.
 
 **Spring Cloud `discovery://` bridge and isolated event wiring.** Environments running Eureka,
@@ -1011,55 +1122,6 @@ batch, and no publisher confirm is requested. Owner: `DefaultKeyReporter`.
 `50ms`) is the fixed base interval; `TidePacer` compresses toward `50ms` under backlog pressure and
 stretches idle cycles up to `2×` via the empty-tide ladder, keeping behavior predictable with one
 controller instead of two. Owner: `KeyReporter`, `AccessCounter`, `TidePacer`.
-
-**DNS search-domain expansion and A/AAAA fallback on `zeta.workers`.** Requiring a full
-`zeta-worker.<ns>.svc.cluster.local` FQDN in Kubernetes duplicated namespace knowledge across App
-configs and failed when headless services lacked SRV records. A single `dns://<service>[?port=<name>]`
-entry expands `/etc/resolv.conf` search domains and falls back to A/AAAA records with
-`zeta.transport.port` (`9090`). Failure prevented: cold-start discovery deadlock when SRV records
-are omitted or namespace names change. Owner: `ZetaGrpcTransportAutoConfiguration`.
-
-**`GrpcAppLinks` state machine and lock-free `onNodeRemoved`.** Holding the link registry lock
-while notifying removal callbacks risked deadlocks against health/ring listeners re-entering link
-queries. `GrpcAppLinks` tracks connection lifecycle through an explicit state machine and emits
-`onNodeRemoved` lock-free outside state transitions; its constructor shuts down any owned
-`scheduler` and closes `ownedTls` if executor initialization throws, preventing leaked threads or
-file watchers on partial construction. Failure prevented: shutdown/reconnect deadlock
-between transport links and `ClusterHealth`, and leaked resources on failed startup. Owner:
-`GrpcAppLinks`.
-
-**Decoupled Worker `permitKeepAlive` ceiling (`min(7.5s, 3/4 * keepAlive)`).** Requiring identical
-`keep-alive-time` values on both App and Worker caused `GOAWAY too_many_pings` storms during rolling
-updates or independent tuning. The Worker clamps `permitKeepAlive` to `min(7.5s, 3/4 * keepAlive)` so
-default App pings never trip the server guard even when values differ. Failure prevented: reconnect
-storms from `too_many_pings` disconnects. Owner: `GrpcWorkerServer`.
-
-**Dual-active token rotation (`auth-tokens`) and zero-downtime TLS/mTLS rotation (`ReloadableTls`).**
-Exposing plaintext, unauthenticated gRPC streams allowed any pod reaching port `9090` to inject
-reports or spoof decisions, while single-token equality and startup-only PEM loading forced
-coordinated restarts and caused outages whenever a secret or cert rotated.
-`zeta.transport.auth-tokens` (`List<String>`, default `[]`, no null/blank entries) carries ordered
-shared secrets: Apps send `primaryAuthToken()` (the first entry) on every call via a dynamic
-per-call interceptor, and Workers verify against every entry using a non-short-circuiting
-constant-time `MessageDigest.isEqual` scan in `GrpcWorkerServer.verifyAuthToken` (rejecting
-missing/mismatched tokens with `UNAUTHENTICATED`). `GrpcWorkerServer.updateAuthTokens(List<String>)`
-swaps accepted tokens atomically at runtime without disconnecting existing streams. For TLS/mTLS,
-`ReloadableTls` configures a single `SslContext` with `GrpcSslContexts.configure(..., SslProvider.JDK)`
-backed by a generation-tagged `DelegatingKeyManager` (retaining current and previous generation
-prefixes so concurrent handshakes cannot pair Cert A with Key B) and a `DelegatingTrustManager` so
-both leaf certs and mTLS client CA roots rotate live for new handshakes while existing HTTP/2 streams
-stay alive. Credentials load either from a Spring Boot `SslBundles` name
-(`zeta.transport.tls.bundle`, mutually exclusive with `cert-chain`/`private-key`/`trust-cert`, with a
-`reload-on-update` listener) or from direct PEM files watched by `FileWatcher` (parent-directory
-`WatchService` handling Kubernetes `..data` symlink swaps, length-delimited SHA-256 fingerprint,
-debounce, and fallback polling; corrupt or partial writes log a warning and retain the last valid
-credentials). `ReloadableTls.start()` starts `FileWatcher` before publishing `watcher` and
-`started`, closing the created watcher if `start()` throws so a failed start neither leaks the
-watcher nor poisons retries. Failure prevented: `UNAUTHENTICATED` outages during token rotation, timing side
-channels, handshake failures pairing mismatched rotated cert/key generations, leaked or stuck
-file-watcher initialization, and expired-cert
-restarts. Owner: `TransportProperties`, `GrpcWorkerServer`, `GrpcAppLinks`, `ReloadableTls`,
-`FileWatcher`.
 
 **Cadence quantizes the detection window.** `addCountAtSlice` places a whole reported batch in the slice
 of its arrival and `ReportMessage` has no span, so the Worker cannot spread a batch across the

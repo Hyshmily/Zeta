@@ -404,6 +404,67 @@ class KeyPolicyRegistryTest {
     assertThat(policies.resolveTtl("vip:gold:1")).isEqualTo(expectedDeclared);
   }
 
+  @Test
+  @DisplayName("Duration TTL overloads declare a complete baseline, disable omitted soft windows, and reject conflicts")
+  void durationTtlOverloadsDeclareCompleteBaselineAndRejectConflicts() {
+    KeyPolicyStore policies = store();
+    KeyPolicyRegistry registry = DefaultKeyPolicyRegistry.create(policies);
+    registry.pattern("users:*", rule ->
+      rule
+        .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1))
+        .warm(HeatTrigger.LOCAL)
+        .loader(key -> "v")
+    );
+    registry.pattern("users:hard-only:*", rule -> rule.ttl(Duration.ofSeconds(30)));
+    registry.pattern("users:null-soft:*", rule -> rule.ttl(Duration.ofSeconds(45), null));
+    registry.pattern("users:perm-no-soft:*", KeyPolicyRegistry.KeyRegistration::ttlPermanent);
+    registry.pattern("users:inherit-soft:*", rule -> rule.hardTtl(Duration.ofSeconds(30)));
+    registry.pattern("banner_perm_soft", rule -> rule.ttlPermanent(Duration.ofSeconds(20)));
+    registry.pattern("banner_perm_null", rule -> rule.ttlPermanent(null));
+    policies.validateAndFreeze();
+
+    assertThat(policies.resolveTtl("users:42")).isEqualTo(Ttl.of(Duration.ofMinutes(5), Duration.ofMinutes(1)));
+    assertThat(policies.resolveTtl("users:hard-only:1"))
+      .as("ttl(Duration) disables soft instead of inheriting parent soft")
+      .isEqualTo(Ttl.of(Duration.ofSeconds(30)));
+    assertThat(policies.resolveTtl("users:null-soft:1")).isEqualTo(Ttl.of(Duration.ofSeconds(45)));
+    assertThat(policies.resolveTtl("users:perm-no-soft:1"))
+      .as("ttlPermanent() disables soft instead of inheriting parent soft")
+      .isEqualTo(Ttl.permanent());
+    assertThat(policies.resolveTtl("users:inherit-soft:1"))
+      .as("hardTtl(Duration) keeps inheriting parent soft")
+      .isEqualTo(Ttl.of(Duration.ofSeconds(30), Duration.ofMinutes(1)));
+    assertThat(policies.resolveTtl("banner_perm_soft")).isEqualTo(Ttl.permanent(Duration.ofSeconds(20)));
+    assertThat(policies.resolveTtl("banner_perm_null")).isEqualTo(Ttl.permanent());
+
+    KeyPolicyRegistry conflicts = DefaultKeyPolicyRegistry.create(store());
+    assertThatThrownBy(() ->
+      conflicts.pattern("c1:*", rule -> rule.ttl(Duration.ofSeconds(10)).hardTtl(Duration.ofSeconds(20)))
+    )
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already declared");
+    assertThatThrownBy(() ->
+      conflicts.pattern("c2:*", rule -> rule.ttl(Duration.ofSeconds(10)).softTtl(Duration.ofSeconds(5)))
+    )
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already declared");
+    assertThatThrownBy(() ->
+      conflicts.pattern("c3:*", rule ->
+        rule.hardTtl(Duration.ofSeconds(10)).ttl(Duration.ofSeconds(20), Duration.ofSeconds(5))
+      )
+    )
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already declared");
+    assertThatThrownBy(() -> conflicts.pattern("c4:*", rule -> rule.softTtl(Duration.ofSeconds(5)).ttlPermanent()))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already declared");
+    assertThatThrownBy(() ->
+      conflicts.pattern("c5:*", rule -> rule.disableSoftTtl().ttlPermanent(Duration.ofSeconds(5)))
+    )
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("already declared");
+  }
+
   private static KeyPolicyStore store() {
     return new KeyPolicyStore(new ZetaCacheProperties(), new ZetaWarmProperties());
   }

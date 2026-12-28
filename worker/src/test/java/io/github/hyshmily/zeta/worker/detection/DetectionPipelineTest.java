@@ -91,12 +91,14 @@ class DetectionPipelineTest {
 
   @Test
   void anExactRuleBypassesTheAdmissionGate() {
-    when(view.hasExactRule("vip")).thenReturn(true);
+    RuleBinding exact = mock(RuleBinding.class);
+    when(view.exactRule("vip")).thenReturn(exact);
     when(detector.addCountAtSlice("vip", 2L, 7L, true)).thenReturn(2L);
 
     pipeline(120_000L).onReport("vip", 2L, 7L);
 
     verify(detector).addCountAtSlice("vip", 2L, 7L, true);
+    verify(view).resolveIfEligible("vip", 2L, exact);
   }
 
   @Test
@@ -113,7 +115,7 @@ class DetectionPipelineTest {
   void aRefusedPromotionIsNeverHandedToTheDispatcher() {
     when(detector.addCountAtSlice("k", 2L, 7L, false)).thenReturn(9L);
     RuleBinding binding = mock(RuleBinding.class);
-    when(view.resolveIfEligible("k", 9L)).thenReturn(binding);
+    when(view.resolveIfEligible("k", 9L, null)).thenReturn(binding);
     when(registry.promote("k", binding)).thenReturn(null);
 
     pipeline(120_000L).onReport("k", 2L, 7L);
@@ -124,7 +126,7 @@ class DetectionPipelineTest {
   private HE stubPromotion(ZetaDecision decision) {
     when(detector.addCountAtSlice("k", 2L, 7L, false)).thenReturn(9L);
     RuleBinding binding = mock(RuleBinding.class);
-    when(view.resolveIfEligible("k", 9L)).thenReturn(binding);
+    when(view.resolveIfEligible("k", 9L, null)).thenReturn(binding);
     HE entry = mock(HE.class);
     when(entry.version()).thenReturn(decision.decisionVersion());
     when(registry.promote("k", binding)).thenReturn(entry);

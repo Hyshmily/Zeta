@@ -64,8 +64,8 @@ public record DetectionSettings(
   int maxHotBroadcastsPerSecond,
   int maxCoolBroadcastsPerSecond
 ) {
-  /** Internal slice count every window shares. */
-  public static final int INTERNAL_SLICES = 16;
+  /** Internal slice count every window shares (power-of-two divisor of the default 1000ms window). */
+  public static final int INTERNAL_SLICES = 8;
 
   /** Floor for idle-window reclamation threshold. */
   public static final long MIN_RETENTION_MS = 15_000L;
@@ -97,7 +97,11 @@ public record DetectionSettings(
    * @throws IllegalStateException listing every validation violation
    */
   public static DetectionSettings of(WorkerProperties properties) {
-    return new Validator(properties).validate();
+    return of(properties, true);
+  }
+
+  static DetectionSettings of(WorkerProperties properties, boolean emitWarnings) {
+    return new Validator(properties, emitWarnings).validate();
   }
 
   /**
@@ -111,6 +115,15 @@ public record DetectionSettings(
    * @throws IllegalStateException if the tenant key or merged settings are invalid
    */
   public static DetectionSettings ofTenant(String tenant, WorkerProperties base, WorkerProperties.TenantSpec spec) {
+    return ofTenant(tenant, base, spec, true);
+  }
+
+  static DetectionSettings ofTenant(
+    String tenant,
+    WorkerProperties base,
+    WorkerProperties.TenantSpec spec,
+    boolean emitWarnings
+  ) {
     validateTenantKey(tenant);
     WorkerProperties merged = new WorkerProperties();
     merged.setEnabled(base.isEnabled());
@@ -132,8 +145,28 @@ public record DetectionSettings(
     merged.getBroadcastRate().setCool(rate.getCool());
 
     mergeDefaults(base.getDefaults(), spec.getDefaults(), merged.getDefaults());
-    merged.setRules(spec.getRules() != null ? new ArrayList<>(spec.getRules()) : new ArrayList<>(base.getRules()));
-    return of(merged);
+    merged.setRules(effectiveRules(base, spec));
+    return of(merged, emitWarnings);
+  }
+
+  /** Returns a snapshot copy of the effective inline/inherited defaults for startup-baseline fallback. */
+  static WorkerProperties.RuleDefaults effectiveDefaults(
+    WorkerProperties base,
+    WorkerProperties.@Nullable TenantSpec spec
+  ) {
+    WorkerProperties.RuleDefaults copy = new WorkerProperties.RuleDefaults();
+    mergeDefaults(base.getDefaults(), spec == null ? null : spec.getDefaults(), copy);
+    return copy;
+  }
+
+  /** Returns a snapshot copy of the effective inline/inherited explicit rules for startup-baseline fallback. */
+  static List<WorkerProperties.RuleSpec> effectiveRules(
+    WorkerProperties base,
+    WorkerProperties.@Nullable TenantSpec spec
+  ) {
+    List<WorkerProperties.RuleSpec> source =
+      spec != null && spec.getRules() != null ? spec.getRules() : base.getRules();
+    return source == null ? List.of() : new ArrayList<>(source);
   }
 
   /** Validates that a tenant key is non-blank and matches {@code ^[A-Za-z0-9_-]+$}. */
@@ -182,6 +215,22 @@ public record DetectionSettings(
     }
   }
 
+  /** Returns a copy of these settings carrying {@code ruleSet}. */
+  DetectionSettings withRuleSet(RuleSet ruleSet) {
+    return new DetectionSettings(
+      enabled,
+      window,
+      ruleSet,
+      maxTrackedKeys,
+      retentionMs,
+      sweepIntervalMs,
+      coolingThreads,
+      maxHotKeys,
+      maxHotBroadcastsPerSecond,
+      maxCoolBroadcastsPerSecond
+    );
+  }
+
   /**
    * Validates and resolves a rule set against {@code window}. Shared by startup validation and
    * runtime rule reloads so both enforce one boundary contract.
@@ -197,7 +246,16 @@ public record DetectionSettings(
     WorkerProperties.RuleDefaults defaults,
     List<WorkerProperties.RuleSpec> rules
   ) {
-    return new Validator(window).validateRules(defaults, rules);
+    return resolveRuleSet(window, defaults, rules, true);
+  }
+
+  static RuleSet resolveRuleSet(
+    WindowGeometry window,
+    WorkerProperties.RuleDefaults defaults,
+    List<WorkerProperties.RuleSpec> rules,
+    boolean emitWarnings
+  ) {
+    return new Validator(window, emitWarnings).validateRules(defaults, rules);
   }
 
   /**
@@ -235,16 +293,19 @@ public record DetectionSettings(
 
     private final List<String> errors = new ArrayList<>();
     private final @Nullable WorkerProperties properties;
+    private final boolean emitWarnings;
     private @Nullable WindowGeometry window;
     private long checkIntervalMs;
 
-    private Validator(WorkerProperties properties) {
+    private Validator(WorkerProperties properties, boolean emitWarnings) {
       this.properties = properties;
+      this.emitWarnings = emitWarnings;
     }
 
-    private Validator(WindowGeometry window) {
+    private Validator(WindowGeometry window, boolean emitWarnings) {
       this.properties = null;
       this.window = window;
+      this.emitWarnings = emitWarnings;
       this.checkIntervalMs = window.windowMs();
     }
 
@@ -300,7 +361,9 @@ public record DetectionSettings(
         rate.getHot(),
         rate.getCool()
       );
-      settings.warn();
+      if (emitWarnings) {
+        settings.warn();
+      }
       return settings;
     }
 
@@ -492,14 +555,8 @@ public record DetectionSettings(
         return null;
       }
       long effectiveHotQps = window().toEffectiveQps(hotCount);
-      if (effectiveHotQps < 10) {
-        log.warn(
-          "rule '{}' promotes at {} accesses per {}ms window (~{} qps): single bursts may flap near threshold",
-          id,
-          hotCount,
-          window().windowMs(),
-          effectiveHotQps
-        );
+      if (emitWarnings && effectiveHotQps < 10) {
+        logLowHotThreshold(id, hotCount, window(), effectiveHotQps);
       }
       Pattern regex = null;
       if (type == MatchType.REGEX) {
@@ -627,7 +684,7 @@ public record DetectionSettings(
     private record CoolParameters(long coolCount, long lowQpsForMs, long checkIntervalMs) {}
   }
 
-  private void warn() {
+  void warn() {
     if (!enabled) {
       return;
     }
@@ -688,5 +745,24 @@ public record DetectionSettings(
         maxCoolBroadcastsPerSecond
       );
     }
+  }
+
+  void warnLowThresholds() {
+    for (HotKeyRule rule : ruleSet.allRules()) {
+      long effectiveHotQps = window.toEffectiveQps(rule.hotCount());
+      if (effectiveHotQps < 10) {
+        logLowHotThreshold(rule.id(), rule.hotCount(), window, effectiveHotQps);
+      }
+    }
+  }
+
+  private static void logLowHotThreshold(String id, long hotCount, WindowGeometry window, long effectiveHotQps) {
+    log.warn(
+      "rule '{}' promotes at {} accesses per {}ms window (~{} qps): single bursts may flap near threshold",
+      id,
+      hotCount,
+      window.windowMs(),
+      effectiveHotQps
+    );
   }
 }

@@ -345,7 +345,6 @@ class WireCodecTest {
     assertThat(unpacked).containsExactly(f1, f2);
 
     byte[] tenantBytes = WireCodec.encodedNullableString("order");
-    byte[] peerBytes = WireCodec.encodedNullableString("inst-1");
     WireFrame sync = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
     WireFrame foreign = WireCodec.encodeSync("other", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
     WireFrame otherOrigin = WireCodec.encodeSync("order", "inst-9", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
@@ -357,9 +356,9 @@ class WireCodecTest {
 
     assertThat(WireCodec.matchesSyncTenant(sync, tenantBytes)).isTrue();
     assertThat(WireCodec.matchesSyncTenant(foreign, tenantBytes)).isFalse();
-    assertThat(WireCodec.syncOriginInstance(sync, tenantBytes.length, "inst-1", peerBytes)).isSameAs("inst-1");
-    assertThat(WireCodec.syncOriginInstance(otherOrigin, tenantBytes.length, "inst-1", peerBytes)).isEqualTo("inst-9");
-    assertThat(WireCodec.syncOriginInstance(nullOrigin, tenantBytes.length, "inst-1", peerBytes)).isNull();
+    assertThat(WireCodec.syncOriginInstance(sync, tenantBytes.length, "inst-1")).isSameAs("inst-1");
+    assertThat(WireCodec.syncOriginInstance(otherOrigin, tenantBytes.length, "inst-1")).isEqualTo("inst-9");
+    assertThat(WireCodec.syncOriginInstance(nullOrigin, tenantBytes.length, "inst-1")).isNull();
   }
 
   /** Wire operation bytes are explicit and independent of enum declaration order. */

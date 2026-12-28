@@ -66,6 +66,8 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
   /** Prefix identifying DNS discovery in {@code zeta.workers}. */
   static final String URI_SCHEME = "dns://";
 
+  private static final int DEFAULT_NDOTS = 1;
+  private static final int MAX_NDOTS = 15;
   private static final Path RESOLV_CONF = Path.of("/etc/resolv.conf");
   private static final Pattern WHITESPACE = Pattern.compile("\\s+");
   private static final String[] SRV = { "SRV" };
@@ -85,19 +87,33 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
   private final AtomicBoolean failureLogged = new AtomicBoolean();
   private final AddressLookup addressLookup;
   private final List<String> candidates;
+  private final int fallbackPort;
   private final String portName;
   private final String service;
   private final Lookup lookup;
 
   /**
-   * Parses {@code dns://<service>[?port=<portName>]} using JNDI SRV lookup, system A/AAAA fallback,
-   * and {@code /etc/resolv.conf} search-domain expansion.
+   * Parses {@code dns://<service>[?port=<portName>]} using JNDI SRV lookup, system A/AAAA fallback
+   * on {@link TransportProperties#DEFAULT_PORT}, and {@code /etc/resolv.conf} search-domain expansion.
    *
    * @param uri the discovery URI
    * @return the configured discovery
    * @throws IllegalArgumentException when the URI is malformed or carries unsupported parameters
    */
   public static DnsWorkerDiscovery fromUri(String uri) {
+    return fromUri(uri, TransportProperties.DEFAULT_PORT);
+  }
+
+  /**
+   * Parses {@code dns://<service>[?port=<portName>]} using JNDI SRV lookup, system A/AAAA fallback
+   * on {@code fallbackPort}, and {@code /etc/resolv.conf} search-domain expansion.
+   *
+   * @param uri          the discovery URI
+   * @param fallbackPort port used when falling back to A/AAAA lookup in {@code [1, 65535]}
+   * @return the configured discovery
+   * @throws IllegalArgumentException when the URI or port is malformed
+   */
+  public static DnsWorkerDiscovery fromUri(String uri, int fallbackPort) {
     String trimmed = uri == null ? "" : uri.trim();
     URI parsed;
     try {
@@ -126,23 +142,32 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
       throw new IllegalArgumentException("Worker DNS URI must not contain a path, got: " + uri);
     }
     String portName = parsePortQuery(parsed.getRawQuery(), uri);
-    return new DnsWorkerDiscovery(host, portName);
+    return new DnsWorkerDiscovery(host, portName, fallbackPort);
   }
 
   /**
-   * Creates the default discovery using JNDI SRV lookup, A/AAAA fallback, and
-   * {@code /etc/resolv.conf} search domains.
+   * Creates the default discovery using JNDI SRV lookup, A/AAAA fallback on
+   * {@link TransportProperties#DEFAULT_PORT}, and {@code /etc/resolv.conf} search domains.
    *
    * @param service  the Service name, e.g. {@code zeta-worker} or {@code zeta-worker.order.svc.cluster.local}
    * @param portName the Service port name whose SRV records to read, e.g. {@code stream}
    */
   public DnsWorkerDiscovery(String service, String portName) {
+    this(service, portName, TransportProperties.DEFAULT_PORT);
+  }
+
+  /**
+   * Creates the default discovery using JNDI SRV lookup, A/AAAA fallback on {@code fallbackPort},
+   * and {@code /etc/resolv.conf} search domains and {@code ndots}.
+   */
+  public DnsWorkerDiscovery(String service, String portName, int fallbackPort) {
     this(
       service,
       portName,
       DnsWorkerDiscovery::jndiLookup,
       DnsWorkerDiscovery::inetAddressLookup,
-      readSearchDomains(RESOLV_CONF)
+      readResolvConfig(RESOLV_CONF),
+      fallbackPort
     );
   }
 
@@ -154,17 +179,12 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
    * @param lookup  returns the raw SRV records of a query name
    */
   DnsWorkerDiscovery(String service, Lookup lookup) {
-    this(service, DEFAULT_PORT_NAME, lookup, name -> List.of(), List.of());
+    this(service, DEFAULT_PORT_NAME, lookup, name -> List.of(), ResolvConfig.EMPTY, TransportProperties.DEFAULT_PORT);
   }
 
   /**
-   * Creates a discovery over injected SRV lookup, A/AAAA fallback, and search domains.
-   *
-   * @param service       the Service name
-   * @param portName      the Service port name
-   * @param lookup        returns the raw SRV records of a query name
-   * @param addressLookup returns resolved IPv4/IPv6 addresses when SRV records are absent
-   * @param searchDomains search suffixes from {@code /etc/resolv.conf}
+   * Creates a discovery over injected SRV lookup, A/AAAA fallback, and search domains (with default
+   * {@code ndots = 1} and {@link TransportProperties#DEFAULT_PORT}).
    */
   DnsWorkerDiscovery(
     String service,
@@ -173,19 +193,45 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     AddressLookup addressLookup,
     List<String> searchDomains
   ) {
+    this(
+      service,
+      portName,
+      lookup,
+      addressLookup,
+      new ResolvConfig(searchDomains, DEFAULT_NDOTS),
+      TransportProperties.DEFAULT_PORT
+    );
+  }
+
+  /**
+   * Creates a discovery over injected SRV lookup, A/AAAA fallback, {@code resolv.conf} settings,
+   * and fallback port.
+   */
+  DnsWorkerDiscovery(
+    String service,
+    String portName,
+    Lookup lookup,
+    AddressLookup addressLookup,
+    ResolvConfig resolvConfig,
+    int fallbackPort
+  ) {
     if (service == null || service.isBlank()) {
       throw new IllegalArgumentException("service must not be blank");
     }
     if (portName == null || portName.isBlank()) {
       throw new IllegalArgumentException("portName must not be blank");
     }
+    if (fallbackPort < 1 || fallbackPort > 65_535) {
+      throw new IllegalArgumentException("fallbackPort must be in [1, 65535], got: " + fallbackPort);
+    }
     String trimmedService = service.trim();
     boolean rooted = trimmedService.endsWith(".");
     this.service = stripTrailingDot(trimmedService);
     this.portName = portName.trim();
+    this.fallbackPort = fallbackPort;
     this.lookup = lookup;
     this.addressLookup = addressLookup;
-    this.candidates = buildCandidates(this.service, rooted, searchDomains);
+    this.candidates = buildCandidates(this.service, rooted, resolvConfig.searchDomains(), resolvConfig.ndots());
   }
 
   @Override
@@ -213,7 +259,7 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
         List<String> addresses = addressLookup.lookup(candidate);
         for (String address : addresses) {
           if (address != null && !address.isBlank()) {
-            unique.add(new WorkerEndpoint(address.trim(), TransportProperties.DEFAULT_PORT));
+            unique.add(new WorkerEndpoint(address.trim(), fallbackPort));
           }
         }
 
@@ -236,15 +282,29 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     return List.of();
   }
 
+  /** Parsed {@code search}/{@code domain} suffixes and {@code options ndots} from {@code resolv.conf}. */
+  record ResolvConfig(List<String> searchDomains, int ndots) {
+    static final ResolvConfig EMPTY = new ResolvConfig(List.of(), DEFAULT_NDOTS);
+  }
+
   /**
    * Reads {@code search} and {@code domain} entries from a {@code resolv.conf} file, returning an
    * empty list when the file is absent or unreadable.
    */
   static List<String> readSearchDomains(Path resolvConf) {
+    return readResolvConfig(resolvConf).searchDomains();
+  }
+
+  /**
+   * Reads {@code search}, {@code domain}, and {@code options ndots:N} from a {@code resolv.conf}
+   * file, returning defaults when absent or unreadable.
+   */
+  static ResolvConfig readResolvConfig(Path resolvConf) {
     if (!Files.isRegularFile(resolvConf)) {
-      return List.of();
+      return ResolvConfig.EMPTY;
     }
 
+    int ndots = DEFAULT_NDOTS;
     Set<String> domains = new LinkedHashSet<>();
     try {
       for (String rawLine : Files.readAllLines(resolvConf, StandardCharsets.UTF_8)) {
@@ -265,30 +325,58 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
               domains.add(domain);
             }
           }
+        } else if ("options".equals(parts[0])) {
+          for (int i = 1; i < parts.length; i++) {
+            if (parts[i].startsWith("ndots:")) {
+              ndots = parseNdots(parts[i].substring(6), ndots);
+            }
+          }
         }
       }
     } catch (IOException | SecurityException e) {
-      log.debug("Unable to read DNS search domains from {}", resolvConf, e);
-      return List.of();
+      log.debug("Unable to read DNS resolver config from {}", resolvConf, e);
+      return ResolvConfig.EMPTY;
     }
-    return List.copyOf(domains);
+    return new ResolvConfig(List.copyOf(domains), ndots);
   }
 
-  private static List<String> buildCandidates(String service, boolean rooted, List<String> searchDomains) {
-    if (rooted || service.indexOf('.') >= 0 || searchDomains.isEmpty()) {
+  private static int parseNdots(String raw, int fallback) {
+    try {
+      int parsed = Integer.parseInt(raw.trim());
+      return parsed >= 0 ? Math.min(parsed, MAX_NDOTS) : fallback;
+    } catch (NumberFormatException e) {
+      return fallback;
+    }
+  }
+
+  private static List<String> buildCandidates(String service, boolean rooted, List<String> searchDomains, int ndots) {
+    if (rooted || searchDomains.isEmpty()) {
       return List.of(service);
     }
 
+    int dotCount = countDots(service);
     Set<String> ordered = new LinkedHashSet<>(searchDomains.size() + 1);
+    if (dotCount >= ndots) {
+      ordered.add(service);
+    }
     for (String domain : searchDomains) {
       String cleaned = stripTrailingDot(domain.trim());
       if (!cleaned.isEmpty()) {
         ordered.add(service + "." + cleaned);
       }
     }
-
     ordered.add(service);
     return List.copyOf(ordered);
+  }
+
+  private static int countDots(String value) {
+    int count = 0;
+    for (int i = 0; i < value.length(); i++) {
+      if (value.charAt(i) == '.') {
+        count++;
+      }
+    }
+    return count;
   }
 
   private static String parsePortQuery(@Nullable String rawQuery, String uri) {

@@ -172,6 +172,16 @@ public class HotKeyCache {
     this.warmScheduler = warmScheduler;
   }
 
+  /** Returns cumulative request-level cache hits. */
+  public long hitCount() {
+    return requestHits.sum();
+  }
+
+  /** Returns cumulative request-level cache misses. */
+  public long missCount() {
+    return requestMisses.sum();
+  }
+
   /**
    * Returns request-level hit/miss statistics together with Caffeine eviction count and estimated
    * entry count.

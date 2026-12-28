@@ -63,18 +63,22 @@ public final class WaveCounters {
   }
 
   static long mergedTotal(List<Map<String, Long>> batches) {
-    return batches
-      .stream()
-      .flatMap(m -> m.values().stream())
-      .mapToLong(Long::longValue)
-      .sum();
+    synchronized (batches) {
+      return batches
+        .stream()
+        .flatMap(m -> m.values().stream())
+        .mapToLong(Long::longValue)
+        .sum();
+    }
   }
 
   static Map<String, Long> mergedMap(List<Map<String, Long>> batches) {
     Map<String, Long> merged = new HashMap<>();
-    for (Map<String, Long> batch : batches) {
-      for (Map.Entry<String, Long> entry : batch.entrySet()) {
-        merged.merge(entry.getKey(), entry.getValue(), Long::sum);
+    synchronized (batches) {
+      for (Map<String, Long> batch : batches) {
+        for (Map.Entry<String, Long> entry : batch.entrySet()) {
+          merged.merge(entry.getKey(), entry.getValue(), Long::sum);
+        }
       }
     }
     return merged;

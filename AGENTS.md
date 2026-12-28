@@ -79,7 +79,9 @@ JSpecify mode.
 
 | Document                                        | Answers                                                                                                                                                                                                                                                                                |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `README.md` / `README.zh.md`                    | how to use it: dependencies, configuration, API, annotations                                                                                                                                                                                                                           |
+| `README.md` / `README.zh.md`                    | project overview, benchmarks, Quick Start routing, and documentation/community index                                                                                                                                                                                                   |
+| `docs/API.md` / `docs/API.zh.md`                | programmatic `Zeta` facade, policy options, `zeta.async()`, loaders, `ZetaKeyPolicyConfigurer`, and declarative annotations (`@ZetaCached` / `@ZetaPut` / `@ZetaInvalidate`)                                                                                                           |
+| `docs/EXTENSIONS.md` / `docs/EXTENSIONS.zh.md`  | `HeatListener`, `SyncListener`, `ZetaErrorListener`, `HeatPolicy`, `SyncPolicy`, `ZetaCacheCustomizer`, `WorkerDiscovery` SPI, and test utilities (`ZetaTestClock` / `ZetaWorkerContainer`)                                                                                            |
 | `CONTEXT.md`                                    | domain glossary — Local-Hot vs Cluster-Hot, HeatLease, dataVersion, Decision Validity, lease                                                                                                                                                                                           |
 | `docs/CONFIG.md` / `docs/CONFIG.zh.md`          | every property, its default and its effect                                                                                                                                                                                                                                             |
 | `docs/MONITOR.md` / `docs/MONITOR.zh.md`        | unified `/actuator/zeta` endpoints (App & Worker) and normalized Micrometer meters                                                                                                                                                                                                     |
@@ -125,11 +127,13 @@ JSpecify mode.
     (`python3 -m unittest discover -s scripts -p "test_*.py" -v`, plus `verify_release.py`,
     `ci_summary.py`, `worker_smoke.py`, or `run_jol_audit.py` when applicable).
 7.  **Doc sync on every code change.** Skim the _Documentation map_ for affected references.
-    `CONFIG.md`, `MONITOR.md`, `DEPLOY.md` and `README.md` each have a `*.zh.md` counterpart — update it in the
+    `README.md`, `API.md`, `EXTENSIONS.md`, `CONFIG.md`, `MONITOR.md` and `DEPLOY.md` each have a `*.zh.md` counterpart — update it in the
     same change, with matching semantics. A `@ConfigurationProperties` change also updates that
     module's `META-INF/additional-spring-configuration-metadata.json` and both `CONFIG` files.
 8.  **Code-taste pass.** Re-read the touched methods: drop dead checks and unused parameters, merge
-    repeated passes, extract duplicated logic, flatten branches. Re-run the affected tests.
+    repeated passes, extract duplicated logic, flatten branches. Separate logically distinct
+    blocks inside a method with a blank line so the code breathes instead of reading as one solid
+    wall. Re-run the affected tests.
 9.  **Validation lives at the boundary; internal APIs assume validated input.** A key, option or
     argument check belongs to the public entry point that owns the contract (`DefaultZeta`,
     `CacheKeysPolicy`, `SyncEvent` / `WireCodec` on the wire) — never repeated inside `HotKeyCache`,

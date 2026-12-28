@@ -1,14 +1,22 @@
 name: zeta-worker
 
-# One Worker by default; add `--profile cluster` for a second replica (worker-2 on host port 9091).
+# One Worker by default (host port 9090); add `--profile cluster` for a second replica (worker-2 on host port 9091).
+# 默认启动单个 Worker（宿主机 9090 端口）；附加 `--profile cluster` 可启动第二个副本 worker-2（宿主机 9091 端口）。
 # Local build overlay: docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build
+# 本地构建覆盖启动：docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build
 # Set ZETA_APP_NAME to match the App's zeta.app-name; override the image tag with ZETA_WORKER_TAG.
+# 将 ZETA_APP_NAME 设为与 App 的 zeta.app-name 一致；可通过 ZETA_WORKER_TAG 覆盖镜像标签。
 
+# Shared hardened container defaults reused by all Worker replicas.
+# 所有 Worker 副本复用的容器安全加固与运行默认配置。
 x-worker: &worker
   image: ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}
   restart: unless-stopped
   # Spring lifecycle shutdown phase is 15s; Docker's 10s default kills the Worker mid-drain.
+  # Spring 生命周期停机阶段超时为 15s，Docker 默认 10s 宽限期会在 gRPC 流排空中途强制终止 Worker。
   stop_grace_period: 30s
+  # Read-only rootfs with writable /tmp, all capabilities dropped, and no privilege escalation.
+  # 启用只读根文件系统并挂载可写 /tmp 内存盘，移除全部 Linux Capabilities 并禁止进程提权。
   read_only: true
   tmpfs:
     - /tmp
@@ -17,7 +25,11 @@ x-worker: &worker
   security_opt:
     - no-new-privileges:true
   environment:
+    # Must match every App's zeta.app-name (leaving "default" logs a startup warning).
+    # 须与所有 App 的 zeta.app-name 保持一致（保持 "default" 时启动会输出告警）。
     ZETA_APP_NAME: ${ZETA_APP_NAME:-default}
+  # Bounded JSON log rotation (3 x 10MB) to prevent disk exhaustion.
+  # 限制 JSON 日志轮转上限（3 个文件，每个 10MB），防止容器日志占满磁盘。
   logging:
     driver: json-file
     options:
@@ -25,6 +37,8 @@ x-worker: &worker
       max-file: "3"
 
 services:
+  # Primary Worker replica; fixed hostname stabilizes zeta.worker.node-id across restarts.
+  # 主 Worker 副本；固定 hostname 使 zeta.worker.node-id 在重启前后保持稳定。
   worker:
     <<: *worker
     hostname: worker-1
@@ -33,6 +47,8 @@ services:
     volumes:
       - worker_epoch:/var/lib/zeta
 
+  # Optional second replica enabled with `--profile cluster` for HA and consistent-hash sharding tests.
+  # 可选的第二副本，附加 `--profile cluster` 启用，用于高可用与一致性哈希分片验证。
   worker-2:
     <<: *worker
     hostname: worker-2
@@ -42,6 +58,8 @@ services:
     volumes:
       - worker_epoch_2:/var/lib/zeta
 
+# Per-replica named volumes persisting /var/lib/zeta/epoch monotonically across restarts.
+# 每个副本独占的命名数据卷，用于持久化 /var/lib/zeta/epoch，确保重启后 epoch 严格单调递增。
 volumes:
   worker_epoch:
   worker_epoch_2:

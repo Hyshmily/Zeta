@@ -69,7 +69,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
 
   /**
    * Parses {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>]} and binds it to
-   * {@code client}.
+   * {@code client}, using {@link #DEFAULT_PORT} when {@code ?default-port=} is omitted.
    *
    * @param rawUri the discovery URI
    * @param client the Spring Cloud discovery client
@@ -77,6 +77,14 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
    * @throws IllegalArgumentException when the URI is malformed or carries unsupported parameters
    */
   public static DiscoveryClientWorkerDiscovery fromUri(String rawUri, DiscoveryClient client) {
+    return fromUri(rawUri, client, DEFAULT_PORT);
+  }
+
+  /**
+   * Parses {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>]} and binds it to
+   * {@code client}, falling back to {@code fallbackPort} when {@code ?default-port=} is omitted.
+   */
+  public static DiscoveryClientWorkerDiscovery fromUri(String rawUri, DiscoveryClient client, int fallbackPort) {
     Objects.requireNonNull(client, "client must not be null");
     String trimmed = rawUri == null ? "" : rawUri.trim();
     URI parsed;
@@ -108,7 +116,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     if (path != null && !path.isEmpty() && !"/".equals(path)) {
       throw new IllegalArgumentException("Worker discovery URI must not contain a path, got: " + rawUri);
     }
-    QueryOptions options = parseQuery(parsed.getRawQuery(), rawUri);
+    QueryOptions options = parseQuery(parsed.getRawQuery(), rawUri, fallbackPort);
     return new DiscoveryClientWorkerDiscovery(host, options.portMetaKey(), options.defaultPort(), client);
   }
 
@@ -231,9 +239,9 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     }
   }
 
-  private static QueryOptions parseQuery(@Nullable String rawQuery, String uri) {
+  private static QueryOptions parseQuery(@Nullable String rawQuery, String uri, int fallbackPort) {
     if (rawQuery == null || rawQuery.isEmpty()) {
-      return new QueryOptions(DEFAULT_PORT_META, DEFAULT_PORT);
+      return new QueryOptions(DEFAULT_PORT_META, fallbackPort);
     }
     String portMetaKey = null;
     int defaultPort = -1;
@@ -270,7 +278,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     }
     return new QueryOptions(
       portMetaKey == null ? DEFAULT_PORT_META : portMetaKey,
-      defaultPort == -1 ? DEFAULT_PORT : defaultPort
+      defaultPort == -1 ? fallbackPort : defaultPort
     );
   }
 

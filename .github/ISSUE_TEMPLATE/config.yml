@@ -5,4 +5,4 @@ contact_links:
     about: Report security vulnerabilities privately instead of opening a public issue.
   - name: Documentation
     url: https://github.com/Hyshmily/Zeta/tree/master/docs
-    about: Configuration, monitoring, deployment, and testing guides.
+    about: API, extensions, configuration, monitoring, deployment, and testing guides.

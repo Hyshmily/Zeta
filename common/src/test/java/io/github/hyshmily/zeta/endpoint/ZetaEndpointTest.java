@@ -25,9 +25,11 @@ import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import io.github.hyshmily.zeta.ZetaCacheStats;
 import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.AccessCounter;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -267,5 +269,27 @@ class ZetaEndpointTest {
     when(ring.locateNode("k")).thenReturn("w1");
     assertThat(snapshotOnly.info("k")).containsEntry("ringOwner", "w1");
     verify(ring, never()).rebuildIfPossible(any());
+  }
+
+  @Test
+  void summaryPrefersHotKeyCacheRequestStatsOverRawCaffeineStats() {
+    // Pollute Caffeine stats with internal misses that do not represent application requests.
+    assertThat(caffeineCache.getIfPresent("internal-probe-1")).isNull();
+    assertThat(caffeineCache.getIfPresent("internal-probe-2")).isNull();
+    HotKeyCache hotKeyCache = mock(HotKeyCache.class);
+    when(hotKeyCache.stats()).thenReturn(new ZetaCacheStats(9L, 1L, 0L, 4L));
+
+    ZetaEndpoint endpoint = ZetaEndpoint.builder()
+      .identity(NodeIdentity.resolve("inst", 1))
+      .hotKeyCache(hotKeyCache)
+      .caffeineCache(caffeineCache)
+      .build();
+
+    Map<String, Object> local = (Map<String, Object>) endpoint.info(null).get("local");
+    assertThat(local)
+      .containsEntry("cacheSize", 4L)
+      .containsEntry("cacheHits", 9L)
+      .containsEntry("cacheMisses", 1L)
+      .containsEntry("cacheHitRate", 0.9d);
   }
 }

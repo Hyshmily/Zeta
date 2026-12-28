@@ -1,4 +1,4 @@
-[← 返回首页](../README.zh.md) · [配置参考](CONFIG.zh.md) · [监控指南](MONITOR.zh.md)
+[← 返回首页](../README.zh.md) · [English](DEPLOY.md) · [API](API.zh.md) · [扩展点](EXTENSIONS.zh.md) · [配置](CONFIG.zh.md) · [监控](MONITOR.zh.md)
 
 # Zeta 部署指南
 
@@ -47,7 +47,7 @@ docker run -d --name zeta-worker \
   ghcr.io/hyshmily/zeta-worker:2.0.0
 ```
 
-如需覆写 JVM 参数，可通过 `JAVA_OPTS` 传入（例如 `-e JAVA_OPTS="-XX:MaxRAMPercentage=60"`）；如需外置规则文件，将包含 `application.yml` 的目录只读挂载至 `/etc/zeta`。
+如需覆盖 JVM 参数，可通过 `JAVA_OPTS` 传入（例如 `-e JAVA_OPTS="-XX:MaxRAMPercentage=60"`）；如需外置规则文件，请将包含 `application.yml` 的**目录**只读挂载至 `/etc/zeta`（例如 `-v ./config:/etc/zeta:ro`）。若依赖 `WorkerConfigReloader` 实时热更新，切勿使用单文件绑定挂载（例如 `./rules.yml:/etc/zeta/application.yml:ro`）：Docker 会将单文件挂载固定到原始 inode，宿主机上的原子重命名保存无法同步至容器内。
 
 ### Docker Compose
 
@@ -77,6 +77,21 @@ zeta:
     - worker-2:9090
 ```
 
+如需端到端可运行的本地集群演示（2 个 App + 2 个 Worker + 自动化脚本 `demo.py`，验证 `HOT` → 对等节点预热 → Keep-Warm → 跨节点失效 → `COOL`），参见 [examples/cluster-compose/](../examples/cluster-compose/README.zh.md)。
+
+### 物理机 / VM 可执行 JAR
+
+```bash
+# 在仓库根目录构建（也可直接从 GitHub Releases 下载 zeta-worker-2.0.0-exec.jar）
+mvn clean package -pl worker -am -DskipTests
+
+ZETA_APP_NAME=order-service \
+  ZETA_WORKER_NODE_ID=worker-1 \
+  ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
+  java -jar worker/target/zeta-worker-2.0.0-exec.jar \
+  --spring.config.additional-location=optional:file:/etc/zeta/
+```
+
 ---
 
 ## 3. Kubernetes StatefulSet
@@ -89,7 +104,7 @@ zeta:
 - `/tmp` 挂载独立 `emptyDir`，`/etc/zeta` 只读挂载 ConfigMap，`/var/lib/zeta` 挂载持久化 PVC
 - `persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }`
 - 配置 `terminationGracePeriodSeconds: 45`、`lifecycle.preStop` `sleep 5`、`readinessProbe.periodSeconds: 5` 与 `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"`，使 `WorkerGracefulShutdown` 在排空 gRPC 前先置 `REFUSING_TRAFFIC`、立即广播 draining 心跳标记（`draining=true`，App 哈希环将新上报切离正在退出的 Worker，既有 `HeatLease` 保持有效）并等待 CoreDNS / EndpointSlices 摘除 Pod
-- `startupProbe`、`livenessProbe` 与 `readinessProbe` 均配置 `timeoutSeconds: 3`
+- `startupProbe`、`livenessProbe` 与 `readinessProbe` 均配置 `timeoutSeconds: 3`（详见 [MONITOR §1](MONITOR.zh.md#1-端点暴露与健康探针)）
 - Headless Service 同时暴露 `stream`（`9090`）与 `management`（`8080`），并附带 Prometheus 抓取注解
 - `NetworkPolicy` 默认允许同命名空间 Pod（`podSelector: {}`）访问 `9090`，以及 `monitoring` 命名空间访问 `8080`
 
@@ -112,7 +127,7 @@ zeta:
 
 跨命名空间访问时使用 `dns://zeta-worker.orders.svc.cluster.local?port=stream`，并相应放宽 `NetworkPolicy` 的 `ingress.from` 选择器。Spring Cloud（`discovery://`）、Nacos、Consul、Eureka、自定义 `WorkerDiscovery` 以及在自有 Spring Boot 服务中嵌入 `io.github.hyshmily:zeta-worker` 的方案见 [§4 注册中心接入与自定义 Worker 打包](#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)。
 
-与上述 PSS `restricted` 默认值一致的 Helm Chart 位于 `deploy/helm/zeta-worker/`（支持 `tenants`、支持映射或列表的 `rules`、`auth.existingSecret`、用于双活令牌轮换的 `auth.secondarySecretKey`、`tls` 下用于 mTLS CA 根证书的 `trustCertKey` 或与 PEM 文件互斥的 Spring Boot SSL Bundle `bundle`、`podAnnotations`、`nodeSelector`、`tolerations`、`terminationGracePeriodSeconds`、`preStopSleepSeconds`、`pdb`、含 `appNamespaceSelector` 的 `networkPolicy` 与可选 Prometheus Operator `serviceMonitor`）；可直接导入的 Prometheus 告警规则与 Grafana 仪表盘位于 `deploy/observability/`（`prometheus-alerts.yaml`、`grafana-dashboard.json`）。StatefulSet 模板刻意省略 `checksum/config`，以便 `WorkerConfigReloader` 直接热更新 ConfigMap 而不触发 Pod 重启：
+与上述 PSS `restricted` 默认值一致的 Helm Chart 位于 `deploy/helm/zeta-worker/`（支持 `tenants`、支持映射或列表的 `rules`、`auth.existingSecret`、用于双活令牌轮换的 `auth.secondarySecretKey`、`tls` 下用于 mTLS CA 根证书的 `trustCertKey`、用于 mTLS 客户端 SAN/CN 身份白名单的 `allowedClientIdentities` 或与 PEM 文件互斥的 Spring Boot SSL Bundle `bundle`、`podAnnotations`、`nodeSelector`、`tolerations`、`terminationGracePeriodSeconds`、`preStopSleepSeconds`、`pdb`、含 `appNamespaceSelector` 的 `networkPolicy` 与可选 Prometheus Operator `serviceMonitor`；并在 CI 中通过 `scripts/verify_helm.py` 执行 `helm lint --strict` 与 `kubeconform` 校验）；可直接导入的 Prometheus 告警规则与 Grafana 仪表盘位于 `deploy/observability/`（`prometheus-alerts.yaml`、`grafana-dashboard.json`）。StatefulSet 模板刻意省略 `checksum/config`，以便 `WorkerConfigReloader` 直接热更新 ConfigMap 而不触发 Pod 重启：
 
 ```bash
 helm install zeta-worker deploy/helm/zeta-worker -n orders --set appName=order-service
@@ -160,10 +175,14 @@ public class CustomWorkerApplication {
 
 #### Nacos
 
+最小可运行的 `io.github.hyshmily:zeta-worker:2.0.0` + Nacos Discovery 工程参见 [examples/worker-nacos/](../examples/worker-nacos/README.zh.md)。
+
 ```yaml
 spring:
   application:
     name: zeta-worker
+  lifecycle:
+    timeout-per-shutdown-phase: 15s
   cloud:
     nacos:
       discovery:
@@ -183,6 +202,11 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        liveness:
+          include: [livenessState, ping]
+        readiness:
+          include: [readinessState]
 
 zeta:
   app-name: order-service
@@ -190,10 +214,12 @@ zeta:
     port: 9090
   worker:
     enabled: true
-    node-id: ${HOSTNAME:worker-1}
+    node-id: ${ZETA_WORKER_NODE_ID:} # 未显式指定时保持留空，让 Zeta 按 INSTANCE_ID -> 非临时 HOSTNAME 规则自动跳过 12 位十六进制 Docker 容器 ID
     epoch-file: /var/lib/zeta/epoch
     shutdown-drain-delay: 3s
 ```
+
+在只读根文件系统容器（Kubernetes `readOnlyRootFilesystem: true` 或 Compose 带 `/tmp` tmpfs 的 `read_only: true`）中运行自定义 Nacos Worker 时，请在 `JAVA_OPTS` 中传入 `-DJM.LOG.PATH=/tmp/nacos/logs -DJM.SNAPSHOT.PATH=/tmp/nacos/snapshot`，使 `nacos-client` 将日志与服务快照写入 `/tmp`。
 
 #### Consul
 
@@ -201,6 +227,8 @@ zeta:
 spring:
   application:
     name: zeta-worker
+  lifecycle:
+    timeout-per-shutdown-phase: 15s
   cloud:
     consul:
       host: 127.0.0.1
@@ -225,6 +253,11 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        liveness:
+          include: [livenessState, ping]
+        readiness:
+          include: [readinessState]
 
 zeta:
   app-name: order-service
@@ -232,7 +265,7 @@ zeta:
     port: 9090
   worker:
     enabled: true
-    node-id: ${HOSTNAME:worker-1}
+    node-id: ${ZETA_WORKER_NODE_ID:} # 未显式指定时保持留空，让 Zeta 按 INSTANCE_ID -> 非临时 HOSTNAME 规则自动跳过 12 位十六进制 Docker 容器 ID
     epoch-file: /var/lib/zeta/epoch
     shutdown-drain-delay: 3s
 ```
@@ -243,6 +276,8 @@ zeta:
 spring:
   application:
     name: zeta-worker
+  lifecycle:
+    timeout-per-shutdown-phase: 15s
 
 eureka:
   client:
@@ -265,6 +300,11 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        liveness:
+          include: [livenessState, ping]
+        readiness:
+          include: [readinessState]
 
 zeta:
   app-name: order-service
@@ -272,7 +312,7 @@ zeta:
     port: 9090
   worker:
     enabled: true
-    node-id: ${HOSTNAME:worker-1}
+    node-id: ${ZETA_WORKER_NODE_ID:} # 未显式指定时保持留空，让 Zeta 按 INSTANCE_ID -> 非临时 HOSTNAME 规则自动跳过 12 位十六进制 Docker 容器 ID
     epoch-file: /var/lib/zeta/epoch
     shutdown-drain-delay: 3s
 ```
@@ -300,7 +340,7 @@ zeta:
 
 `DiscoveryClientWorkerDiscovery` 读取 `port-meta` 元数据键（默认 `zeta.grpc.port`，缺失时回退 `default-port=9090`），自动监听 Spring Cloud `HeartbeatEvent` 与 `InstanceRegisteredEvent` 触发推送刷新，并保留 `zeta.transport.discovery-refresh`（默认 `30s`）作为轮询兜底。空列表或查询异常不会断开已有活跃连接。
 
-**自定义 `WorkerDiscovery` SPI（非 Spring Cloud 场景）**：接入原生 Nacos `NamingService`、Consul 客户端或 Kubernetes EndpointSlice Watch 时，注册 `@Bean WorkerDiscovery` 即可自动激活集群模式，无需配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）：
+**自定义 `WorkerDiscovery` SPI（非 Spring Cloud 场景）**：接入原生 Nacos `NamingService`、Consul 客户端或 Kubernetes EndpointSlice Watch 时，注册 `@Bean WorkerDiscovery`（完整契约见 [EXTENSIONS §6](EXTENSIONS.zh.md#6-自定义-worker-服务发现workerdiscovery-spi)）即可自动激活集群模式，无需配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）：
 
 ```java
 @Bean
@@ -365,7 +405,7 @@ zeta:
 
 无损轮换步骤：
 
-1. 先在所有 Worker 上并存新旧密钥（`auth-tokens: [new, old]`），可通过 ConfigMap 热更新或滚动发布生效；Worker 原子切换验收列表，不断开现有长连接。
+1. 先在所有 Worker 上将新密钥添加到现有密钥前或后（`auth-tokens: [new, old]`），可通过 ConfigMap 热更新或滚动发布生效；Worker 原子切换验收列表，不断开现有长连接。
 2. 滚动发布所有 App 为 `auth-tokens: [new, old]`，使新调用改用 `new`。
 3. 从 Worker 移除 `old`（`auth-tokens: [new]`）。规则文件热更新若未声明 `zeta.transport.auth-tokens`，会保留当前活跃令牌不变；日志永不打印令牌明文。
 
@@ -418,6 +458,33 @@ zeta:
       bundle: zeta-grpc
 ```
 
+> [!WARNING]
+> **多租户 mTLS 共享 CA 安全边界**：当 `zeta.worker.tenants` 下的多个租户共享同一套 mTLS CA 且未配置各自独立的 `auth-tokens` 时，持有该 CA 签发的租户 A 证书的客户端可伪造 `x-zeta-app-name-bin` 请求头连接租户 B，除非按租户配置 `allowed-client-identities` 和/或各自独立的 `auth-tokens`。Worker 启动时会针对未受保护的多租户 mTLS 租户打印 `WARN`，并在未启用 mTLS（未配置 `trust-cert` 或 SSL Bundle truststore）却声明 `allowed-client-identities` 时快速失败。
+
+可通过 `zeta.transport.tls.allowed-client-identities`（单租户默认值，Helm 中对应 `tls.allowedClientIdentities`）或按租户配置的 `zeta.worker.tenants.<app>.allowed-client-identities`（省略时继承顶层列表，显式设为 `[]` 关闭继承）限定允许接入各租户的客户端证书。规则支持 `uri:<spiffe-or-uri>`、`dns:<pattern>`（支持前导单级 `*.` 通配符）、`cn:<value>` 或无前缀 SAN（匹配 DNS/URI/email/IP SAN，仅在证书不含任何 DNS 或 URI SAN 时按 RFC 6125 回退校验 Subject CN），并支持经 `WorkerConfigReloader` 热更新：
+
+```yaml
+zeta:
+  app-name: default
+  transport:
+    tls:
+      enabled: true
+      cert-chain: /etc/zeta/tls/tls.crt
+      private-key: /etc/zeta/tls/tls.key
+      trust-cert: /etc/zeta/tls/ca.crt
+  worker:
+    enabled: true
+    tenants:
+      orders:
+        allowed-client-identities:
+          - "uri:spiffe://cluster.local/ns/orders/sa/order-service"
+          - "dns:*.orders.svc.cluster.local"
+      billing:
+        allowed-client-identities:
+          - "cn:billing-app"
+          - "billing.internal.example.com" # 无前缀 SAN（证书不含 DNS/URI SAN 时按 RFC 6125 回退校验 CN）
+```
+
 漏洞上报 SLA 与管理端口加固建议见 [SECURITY.md](../SECURITY.md)。
 
 ---
@@ -450,7 +517,7 @@ zeta:
         cool-after: 10m
 ```
 
-`WorkerConfigReloader` 自动监听 `zeta.worker.rules-file`（留空时取 `spring.config.additional-location` / `SPRING_CONFIG_ADDITIONAL_LOCATION` 中首个存在的 `file:` 路径，目录按 `application.yml` → `application.yaml` 探测）。编辑 ConfigMap 后无需重启即可热更新规则（及 YAML 中声明的 `zeta.transport.auth-tokens`）—— kubelet 刷新 `..data` 软链后原子切换 `RuleResolver.reload`，保留活跃 `HOT` 租约与规则计数，解析或校验失败时保留上一份有效快照：
+`WorkerConfigReloader` 自动监听 `zeta.worker.rules-file`（留空时取 `spring.config.additional-location` / `SPRING_CONFIG_ADDITIONAL_LOCATION` 中首个存在的 `file:` 路径，目录按 `application.yml` → `application.yaml` 探测）。当显式配置了 `zeta.worker.rules-file`（或多租户 `zeta.worker.tenants.<app>.rules-file`）且文件在启动时存在，Zeta 会立即加载其中的初始规则、`zeta.transport.auth-tokens` 与 `zeta.transport.tls.allowed-client-identities`（YAML 或配置非法时启动期快速失败），无需重复配置 `spring.config.additional-location`（文件暂不存在时打印 `WARN` 并暂用内联/默认配置直至文件出现）。编辑 ConfigMap 后无需重启即可热更新规则（及 YAML 中声明的 `zeta.transport.auth-tokens` 与 `zeta.transport.tls.allowed-client-identities`；若文件中省略 `zeta.worker.defaults` 或 `zeta.worker.rules`，例如仅轮换凭据或 `{}`，则保留内联/继承的启动基线，显式写 `rules: []` 会清空规则）—— kubelet 刷新 `..data` 软链后原子切换 `RuleResolver.reload`，保留活跃 `HOT` 租约与规则计数，解析或校验失败时保留上一份有效快照（在 Docker/Compose 中请挂载目录如 `./config:/etc/zeta:ro` 而非单文件，以免原子重命名更换 inode 后无法观察到更新）：
 
 ```bash
 kubectl -n orders edit configmap zeta-worker-config
@@ -459,7 +526,7 @@ kubectl -n orders edit configmap zeta-worker-config
 也可通过 Actuator 同步触发热更新（需暴露 `zeta` 端点）：
 
 ```bash
-# 立即触发同步热更新（多租户模式下补充 "app":"<tenant>"）
+# 立即触发同步热更新（仅 auth-tokens 为空时可省略 token；多租户模式下补充 "app":"<tenant>"）
 kubectl -n orders exec zeta-worker-0 -- \
   curl -fsS -X POST -H "Content-Type: application/json" \
   -d '{"token":"<active-auth-token>"}' http://localhost:8080/actuator/zeta | jq
@@ -467,7 +534,7 @@ kubectl -n orders exec zeta-worker-0 -- \
 
 仅修改不可热更新项（如 `zeta.worker.window`、`zeta.transport.port` 或 `reload: false` 下的 TLS 文件）时才需重启 StatefulSet。
 
-核对所有副本的 `rulesHash` 是否一致（需在 `management.endpoints.web.exposure.include` 中暴露 `zeta`）：
+核对所有副本的 `rulesHash` 是否一致（需在 `management.endpoints.web.exposure.include` 中暴露 `zeta`；字段说明见 [MONITOR §3](MONITOR.zh.md#3-worker-诊断actuatorzeta)）：
 
 ```bash
 for pod in zeta-worker-0 zeta-worker-1; do

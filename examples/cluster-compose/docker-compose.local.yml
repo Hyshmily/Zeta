@@ -1,0 +1,14 @@
+# Local source-build overlay: builds worker-1 and worker-2 from ../../worker instead of pulling GHCR.
+# 本地源码构建覆盖文件：从 ../../worker 本地构建 worker-1 与 worker-2 镜像，而非拉取 GHCR 预构建镜像。
+# Prerequisite: run `mvn clean install -pl worker -am -DskipTests` from the repository root first, then:
+# 前置步骤：先在仓库根目录执行 `mvn clean install -pl worker -am -DskipTests` 构建依赖与 exec JAR，再执行：
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+services:
+  worker-1:
+    image: zeta-worker:local
+    build:
+      context: ../../worker
+  worker-2:
+    image: zeta-worker:local
+    build:
+      context: ../../worker

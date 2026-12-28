@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.autoconfigure;
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -66,10 +67,34 @@ public class ZetaMicrometerAutoConfiguration {
   @Bean
   @ConditionalOnMissingBean(name = "zetaCacheMetrics")
   public MeterBinder zetaCacheMetrics(
-    @Qualifier("zetaCache") ObjectProvider<Cache<String, CacheEntry>> zetaCacheProvider
+    @Qualifier("zetaCache") ObjectProvider<Cache<String, CacheEntry>> zetaCacheProvider,
+    ObjectProvider<HotKeyCache> hotKeyCacheProvider
   ) {
-    return registry ->
-      zetaCacheProvider.ifAvailable(cache -> {
+    return registry -> {
+      HotKeyCache hotKeyCache = hotKeyCacheProvider.getIfAvailable();
+      Cache<String, CacheEntry> cache = zetaCacheProvider.getIfAvailable();
+      if (hotKeyCache != null) {
+        counter(
+          registry,
+          "zeta.cache.requests",
+          "L1 cache request lookups",
+          "requests",
+          hotKeyCache,
+          HotKeyCache::hitCount,
+          "result",
+          "hit"
+        );
+        counter(
+          registry,
+          "zeta.cache.requests",
+          "L1 cache request lookups",
+          "requests",
+          hotKeyCache,
+          HotKeyCache::missCount,
+          "result",
+          "miss"
+        );
+      } else if (cache != null) {
         counter(
           registry,
           "zeta.cache.requests",
@@ -90,6 +115,8 @@ public class ZetaMicrometerAutoConfiguration {
           "result",
           "miss"
         );
+      }
+      if (cache != null) {
         gauge(registry, "zeta.cache.size", "Estimated L1 cache entries", "entries", cache, Cache::estimatedSize);
         cache
           .policy()
@@ -104,7 +131,8 @@ public class ZetaMicrometerAutoConfiguration {
         counter(registry, "zeta.cache.evictions", "L1 cache evictions", "evictions", cache, c ->
           c.stats().evictionCount()
         );
-      });
+      }
+    };
   }
 
   @Bean
@@ -284,13 +312,15 @@ public class ZetaMicrometerAutoConfiguration {
   }
 
   private static void registerReporterMeters(KeyReporter reporter, MeterRegistry registry) {
-    Gauge.builder("zeta.reporter.queue.depth", reporter, r -> {
-      KeyReporter.DispatcherStats stats = r.dispatcherStats();
-      return stats == null ? Double.NaN : (double) stats.depth();
-    })
-      .description("Queued reporter shard batches (NaN before start)")
-      .baseUnit("batches")
-      .register(registry);
+    if (registry.find("zeta.reporter.queue.depth").meter() == null) {
+      Gauge.builder("zeta.reporter.queue.depth", reporter, r -> {
+        KeyReporter.DispatcherStats stats = r.dispatcherStats();
+        return stats == null ? Double.NaN : (double) stats.depth();
+      })
+        .description("Queued reporter shard batches (NaN before start)")
+        .baseUnit("batches")
+        .register(registry);
+    }
     counter(registry, "zeta.reporter.dropped", "Reporter batches dropped", "batches", reporter, r ->
       dispatcherStat(r, KeyReporter.DispatcherStats::dropped)
     );
@@ -337,6 +367,9 @@ public class ZetaMicrometerAutoConfiguration {
     T target,
     ToLongFunction<T> value
   ) {
+    if (registry.find(name).meter() != null) {
+      return;
+    }
     Gauge.builder(name, target, t -> (double) value.applyAsLong(t))
       .description(description)
       .baseUnit(baseUnit)
@@ -351,6 +384,9 @@ public class ZetaMicrometerAutoConfiguration {
     T target,
     ToLongFunction<T> value
   ) {
+    if (registry.find(name).meter() != null) {
+      return;
+    }
     FunctionCounter.builder(name, target, t -> (double) value.applyAsLong(t))
       .description(description)
       .baseUnit(baseUnit)
@@ -367,6 +403,9 @@ public class ZetaMicrometerAutoConfiguration {
     String tagKey,
     String tagValue
   ) {
+    if (registry.find(name).tag(tagKey, tagValue).meter() != null) {
+      return;
+    }
     FunctionCounter.builder(name, target, t -> (double) value.applyAsLong(t))
       .description(description)
       .baseUnit(baseUnit)

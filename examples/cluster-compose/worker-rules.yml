@@ -1,0 +1,31 @@
+# External Worker rules mounted read-only at /etc/zeta/application.yml for the local demo.
+# For live hot-reload across atomic editor saves or Kubernetes ConfigMap swaps, mount the parent directory at /etc/zeta:ro (see examples/worker-nacos).
+# 外部 Worker 规则配置，以只读方式挂载至容器内 /etc/zeta/application.yml 供本地演示使用。
+# 若需在编辑器原子保存或 Kubernetes ConfigMap 切换时实时热加载，请将父目录挂载至 /etc/zeta:ro（参见 examples/worker-nacos）。
+management:
+  endpoints:
+    web:
+      exposure:
+        # Expose zeta alongside health and prometheus for interactive Worker inspection inside the Compose network
+        # (e.g., `docker compose exec worker-1 curl -s http://localhost:8080/actuator/zeta`); omit zeta on untrusted networks.
+        # 在 health 与 prometheus 基础上额外暴露 zeta，便于在 Compose 网络内交互式查看 Worker 状态
+        #（例如 `docker compose exec worker-1 curl -s http://localhost:8080/actuator/zeta`）；在非可信网络中请勿开启 zeta。
+        include: health,prometheus,zeta
+
+zeta:
+  worker:
+    # Lowered default thresholds tuned for fast local HOT/COOL transitions during the demo.
+    # 调低的默认热点/冷却阈值，便于在本地演示中快速触发 HOT 晋升与 COOL 降级状态转换。
+    defaults:
+      hot-qps: 20
+      cool-qps: 5
+      cool-for: 10s
+    # Explicit prefix rule for `items:*` keys (priority 10) exercised by the demo workload.
+    # 针对演示流量中 `items:*` 前缀 key 的显式检测规则（优先级 10）。
+    rules:
+      - id: items-prefix
+        match: "items:*"
+        priority: 10
+        hot-qps: 20
+        cool-qps: 5
+        cool-for: 10s

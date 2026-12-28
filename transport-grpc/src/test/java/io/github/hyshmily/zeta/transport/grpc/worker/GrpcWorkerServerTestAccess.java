@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.grpc.ServerBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -46,12 +47,16 @@ public final class GrpcWorkerServerTestAccess {
     @Nullable ExecutorService callExecutor,
     @Nullable ExecutorService drainExecutor
   ) {
+    Map<String, GrpcWorkerServer.TenantAccess> access = new LinkedHashMap<>(tenantAuthTokens.size());
+    for (Map.Entry<String, List<String>> entry : tenantAuthTokens.entrySet()) {
+      access.put(entry.getKey(), new GrpcWorkerServer.TenantAccess(entry.getValue(), List.of()));
+    }
     return new GrpcWorkerServer(
       tuning,
-      tenantAuthTokens,
       () -> InProcessServerBuilder.forName(serverName),
       callExecutor,
-      drainExecutor
+      drainExecutor,
+      access
     );
   }
 

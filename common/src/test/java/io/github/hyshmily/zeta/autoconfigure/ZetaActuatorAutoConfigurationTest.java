@@ -75,6 +75,7 @@ class ZetaActuatorAutoConfigurationTest {
     ZetaActuatorAutoConfiguration config = new ZetaActuatorAutoConfiguration();
     ZetaEndpoint full = config.zetaEndpoint(
       topKProvider,
+      mock(ObjectProvider.class),
       cacheProvider,
       mock(ObjectProvider.class),
       reporterProvider,
@@ -94,6 +95,7 @@ class ZetaActuatorAutoConfigurationTest {
     assertThat(full).isNotNull();
 
     ZetaEndpoint minimal = config.zetaEndpoint(
+      mock(ObjectProvider.class),
       mock(ObjectProvider.class),
       mock(ObjectProvider.class),
       mock(ObjectProvider.class),

@@ -1,3 +1,7 @@
+# Prometheus Operator PrometheusRule covering Zeta App and Worker health, capacity, backpressure, and breaker alerts.
+# 适用于 Prometheus Operator 的 Zeta 告警规则，覆盖 App 与 Worker 集群健康、容量饱和、背压丢帧与熔断器状态。
+# Apply to your monitoring namespace: kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
+# 部署至监控命名空间：kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -6,8 +10,12 @@ metadata:
     app.kubernetes.io/name: zeta
 spec:
   groups:
+    # Core operational alerts mapped directly to Zeta's registered Micrometer meters.
+    # 核心运维告警规则组，直接关联 Zeta 已注册的 Micrometer 指标。
     - name: zeta.rules
       rules:
+        # App cannot reach enough healthy Workers; cluster prewarm and leases degrade while local TopK KeepWarm continues.
+        # App 无法连接足够的健康 Worker；集群预热与租约将自动降级，同时本地 TopK 驱动的 KeepWarm 仍继续运行。
         - alert: ZetaClusterUnhealthy
           expr: zeta_cluster_healthy_state == 0
           for: 1m
@@ -16,6 +24,8 @@ spec:
           annotations:
             summary: "Zeta App cannot reach enough healthy Workers"
             description: "zeta_cluster_healthy_state has remained 0 for over 1m on {{ $labels.instance }}."
+        # Worker sliding window reached max-tracked-keys and is rejecting new keys; inspect cardinality or raise the cap.
+        # Worker 滑动窗口已达 max-tracked-keys 上限并持续拒绝新 key；请排查 key 基数膨胀或适当调高容量上限。
         - alert: ZetaWorkerWindowCapacityRejecting
           expr: rate(zeta_worker_window_capacity_rejections_admissions_total[5m]) > 10
           for: 2m
@@ -24,6 +34,8 @@ spec:
           annotations:
             summary: "Zeta Worker sliding window is rejecting new keys"
             description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is rejecting more than 10 admissions/s at the max-tracked-keys cap."
+        # Active HOT keys exceed 90% of configured max-hot-keys seats; new hot keys risk eviction or promotion throttling.
+        # 活跃 HOT key 占用已超过 max-hot-keys 配置席位的 90%；新热点可能面临淘汰或晋升受限。
         - alert: ZetaWorkerHotSeatsSaturated
           expr: zeta_worker_hot_active_keys / clamp_min(zeta_worker_hot_capacity_seats, 1) > 0.9
           for: 2m
@@ -32,6 +44,8 @@ spec:
           annotations:
             summary: "Zeta Worker HOT seat capacity exceeds 90%"
             description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is using more than 90% of configured max-hot-keys seats."
+        # Worker outbound session queues are full or closed and dropping frames; check slow Apps or network congestion.
+        # Worker 出站会话队列满载或已关闭导致丢帧；请排查消费缓慢/停滞的 App 实例或网络拥塞。
         - alert: ZetaWorkerSessionsDropping
           expr: rate(zeta_worker_sessions_dropped_frames_total[5m]) > 0
           for: 1m
@@ -40,6 +54,8 @@ spec:
           annotations:
             summary: "Zeta Worker is dropping outbound session frames"
             description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is dropping frames due to full or closed session outbound queues."
+        # App dropped outbound REFRESH sync messages; peer caches may observe brief staleness until entry TTL expires.
+        # App 丢弃了出站 REFRESH 同步消息；对端节点缓存可能在条目 TTL 过期前出现短暂数据陈旧。
         - alert: ZetaSyncRefreshDropped
           expr: increase(zeta_sync_refresh_dropped_messages_total[5m]) > 0
           for: 1m
@@ -48,6 +64,8 @@ spec:
           annotations:
             summary: "Zeta App dropped outbound REFRESH sync messages"
             description: "App {{ $labels.instance }} dropped one or more REFRESH sync messages in the last 5m."
+        # One or more App loader circuit-breaker shards are OPEN due to repeated upstream data-source failures.
+        # App 一个或多个加载器熔断分片因下游数据源连续失败处于 OPEN 状态，请检查下游数据源可用性。
         - alert: ZetaCircuitBreakerOpen
           expr: zeta_circuitbreaker_open_shards > 0
           for: 1m
@@ -56,6 +74,8 @@ spec:
           annotations:
             summary: "Zeta App has open circuit-breaker shards"
             description: "App {{ $labels.instance }} has {{ $value }} circuit-breaker shard(s) in OPEN state."
+        # Worker dropped HOT/COOL decisions on publish failure, saturation, or shutdown; check transport health and backlog.
+        # Worker 因发布失败、队列饱和或停机丢弃了 HOT/COOL 决策；请检查传输链路健康与发送积压情况。
         - alert: ZetaWorkerDecisionsDropped
           expr: rate(zeta_worker_decisions_total{outcome="dropped"}[5m]) > 0
           for: 1m

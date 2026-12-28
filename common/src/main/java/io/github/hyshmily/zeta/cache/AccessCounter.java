@@ -315,7 +315,7 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    */
   private void notifyReadObserver(TideSnapshot reported, TideSnapshot localOnly) {
     ReadObserver observer = readObserver;
-    if (observer == ReadObserver.NONE) {
+    if (observer == ReadObserver.NONE || (reported.isEmpty() && localOnly.isEmpty())) {
       return;
     }
     long now = TimeSource.monotonicMillis();

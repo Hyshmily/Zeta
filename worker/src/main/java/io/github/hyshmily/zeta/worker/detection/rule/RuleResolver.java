@@ -423,6 +423,11 @@ public class RuleResolver {
       return exactRules != null && exactRules.containsKey(key);
     }
 
+    /** Returns the indexed effective {@code EXACT} binding for {@code key}, or {@code null} if none. */
+    public @Nullable RuleBinding exactRule(String key) {
+      return exactRules == null ? null : exactRules.get(key);
+    }
+
     /** Resolves the governing binding for {@code key} via exact index, match cache, or scan. */
     public RuleBinding resolveBinding(String key) {
       if (exactRules != null) {
@@ -440,14 +445,20 @@ public class RuleResolver {
       if (windowSum < globalFloor) {
         return null;
       }
-      if (exactRules != null) {
-        RuleBinding exact = exactRules.get(key);
-        if (exact != null) {
-          return eligible(exact, windowSum);
-        }
-        if (windowSum < minHotCount) {
-          return null;
-        }
+      return resolveIfEligible(key, windowSum, exactRule(key));
+    }
+
+    /**
+     * Resolves the governing binding using static {@code hotCount} eligibility with a pre-fetched
+     * {@link #exactRule(String)} lookup and counts a match when eligible.
+     */
+    @Nullable
+    public RuleBinding resolveIfEligible(String key, long windowSum, @Nullable RuleBinding exact) {
+      if (exact != null) {
+        return eligible(exact, windowSum);
+      }
+      if (windowSum < minHotCount) {
+        return null;
       }
       RuleBinding binding = matchCache == null ? defaultBinding : matchCache.get(key, scanLoader);
       return eligible(binding, windowSum);

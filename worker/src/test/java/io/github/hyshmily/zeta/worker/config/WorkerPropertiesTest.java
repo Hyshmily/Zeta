@@ -94,6 +94,35 @@ class WorkerPropertiesTest {
   }
 
   @Test
+  void bindsAndValidatesTenantAllowedClientIdentities() {
+    WorkerProperties bound = bind(
+      Map.of(
+        "zeta.worker.tenants.orders.allowed-client-identities[0]",
+        "dns:*.orders.svc.cluster.local",
+        "zeta.worker.tenants.orders.allowed-client-identities[1]",
+        "cn:zeta-test-app"
+      )
+    );
+    assertThat(bound.getTenants().get("orders").getAllowedClientIdentities()).containsExactly(
+      "dns:*.orders.svc.cluster.local",
+      "cn:zeta-test-app"
+    );
+    assertThat(bound.isTenantsValid()).isTrue();
+
+    WorkerProperties invalid = new WorkerProperties();
+    WorkerProperties.TenantSpec bad = new WorkerProperties.TenantSpec();
+    bad.setAllowedClientIdentities(List.of("foo*.orders.svc"));
+    invalid.getTenants().put("orders", bad);
+    assertThat(invalid.isTenantsValid()).isFalse();
+
+    WorkerProperties invalidToken = new WorkerProperties();
+    WorkerProperties.TenantSpec blankToken = new WorkerProperties.TenantSpec();
+    blankToken.setAuthTokens(List.of("ok", "   "));
+    invalidToken.getTenants().put("orders", blankToken);
+    assertThat(invalidToken.isTenantsValid()).isFalse();
+  }
+
+  @Test
   void rejectsIntervalsBelow100msAndEmptyNestedBlocks() throws Exception {
     WorkerProperties properties = new WorkerProperties();
     properties.setWindow(Duration.ofMillis(99));

@@ -21,7 +21,7 @@
     {
       "name": "zeta.worker.rules-file",
       "type": "java.lang.String",
-      "description": "Path to a reloadable YAML rules file. Empty falls back to the first existing file: entry in spring.config.additional-location.",
+      "description": "Path to a reloadable YAML rules file. When set explicitly and present at startup, its rules, auth-tokens, and allowed-client-identities are loaded immediately (failing fast on invalid files) and watched for live reloads. Empty falls back to the first existing file: entry in spring.config.additional-location.",
       "defaultValue": ""
     },
     {
@@ -109,7 +109,7 @@
     },
     {
       "name": "zeta.worker.tenants",
-      "description": "Optional per-tenant override blocks keyed by zeta.app-name. When non-empty, top-level zeta.app-name must remain default and unset fields inherit from top-level zeta.worker.* and zeta.transport.auth-tokens.",
+      "description": "Optional per-tenant override blocks keyed by zeta.app-name. When non-empty, top-level zeta.app-name must remain default and unset fields inherit from top-level zeta.worker.*, zeta.transport.auth-tokens, and zeta.transport.tls.allowed-client-identities. Per-tenant rules-file paths are loaded at startup when present and watched for live reloads.",
       "defaultValue": {}
     }
   ]

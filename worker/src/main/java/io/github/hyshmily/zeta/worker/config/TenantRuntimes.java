@@ -30,7 +30,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -55,19 +54,92 @@ public final class TenantRuntimes implements AutoCloseable {
   }
 
   /**
-   * Resolves the {@code tenant -> effectiveAuthTokens} map and fails fast if top-level
-   * {@code zeta.app-name} is customized alongside {@code zeta.worker.tenants}.
+   * Resolved startup snapshot shared between {@link GrpcWorkerServer} and {@link TenantRuntimes} so
+   * every explicit {@code rules-file} is read, parsed, and validated once with zero TOCTOU drift.
    */
-  public static Map<String, List<String>> resolveTenantAuthTokens(
+  @Internal
+  public static final class StartupPlan {
+
+    private final Map<String, GrpcWorkerServer.TenantAccess> tenantAccess;
+    private final Map<String, TenantPlan> tenants;
+    private final boolean multiTenant;
+
+    private StartupPlan(
+      Map<String, TenantPlan> tenants,
+      Map<String, GrpcWorkerServer.TenantAccess> tenantAccess,
+      boolean multiTenant
+    ) {
+      this.tenants = Collections.unmodifiableMap(tenants);
+      this.tenantAccess = Collections.unmodifiableMap(tenantAccess);
+      this.multiTenant = multiTenant;
+    }
+
+    /** Returns the resolved {@code tenant -> TenantAccess} map for {@link GrpcWorkerServer}. */
+    public Map<String, GrpcWorkerServer.TenantAccess> tenantAccess() {
+      return tenantAccess;
+    }
+
+    boolean multiTenant() {
+      return multiTenant;
+    }
+
+    Collection<TenantPlan> tenants() {
+      return tenants.values();
+    }
+  }
+
+  record TenantPlan(
+    String tenant,
+    DetectionSettings settings,
+    GrpcWorkerServer.TenantAccess access,
+    WorkerProperties.RuleDefaults baseDefaults,
+    List<WorkerProperties.RuleSpec> baseRules,
+    @Nullable Path rulesPath,
+    boolean seeded,
+    byte@Nullable [] initialFingerprint
+  ) {}
+
+  /**
+   * Resolves every tenant's effective startup settings, access policy, and watched-file fingerprint
+   * in one pass, failing fast if top-level {@code zeta.app-name} is customized alongside
+   * {@code zeta.worker.tenants} or any explicit {@code rules-file} is invalid.
+   */
+  public static StartupPlan resolveStartup(
     WorkerProperties properties,
     ZetaAppProperties appProperties,
-    TransportProperties transportProperties
+    TransportProperties transportProperties,
+    @Nullable Environment environment
   ) {
-    List<String> inheritedTokens = transportProperties.normalizedAuthTokens();
+    List<String> inheritedTokens = TransportProperties.requireNormalizedAuthTokens(
+      "zeta.transport.auth-tokens",
+      transportProperties.getAuthTokens()
+    );
+    List<String> inheritedIdentities = TransportProperties.requireNormalizedClientIdentities(
+      "zeta.transport.tls.allowed-client-identities",
+      transportProperties.getTls().getAllowedClientIdentities()
+    );
+
     Map<String, WorkerProperties.TenantSpec> configured = properties.getTenants();
     if (configured.isEmpty()) {
-      return Map.of(appProperties.getAppName(), inheritedTokens);
+      String tenant = appProperties.getAppName();
+      Path explicitPath = WorkerConfigReloader.normalizeExplicitRulesPath(properties.getRulesFile());
+      Path rulesPath =
+        explicitPath != null
+          ? explicitPath
+          : (environment != null ? WorkerConfigReloader.resolveRulesPath(properties, environment) : null);
+      TenantPlan plan = resolveTenantPlan(
+        tenant,
+        DetectionSettings.of(properties, false),
+        DetectionSettings.effectiveDefaults(properties, null),
+        DetectionSettings.effectiveRules(properties, null),
+        inheritedTokens,
+        inheritedIdentities,
+        explicitPath,
+        rulesPath
+      );
+      return new StartupPlan(Map.of(tenant, plan), Map.of(tenant, plan.access()), false);
     }
+
     if (!appProperties.isDefaultAppName()) {
       throw new IllegalStateException(
         "zeta.app-name must remain '" +
@@ -77,7 +149,9 @@ public final class TenantRuntimes implements AutoCloseable {
           "'"
       );
     }
-    Map<String, List<String>> tokensByTenant = new LinkedHashMap<>(configured.size());
+
+    Map<String, TenantPlan> plans = new LinkedHashMap<>(configured.size());
+    Map<String, GrpcWorkerServer.TenantAccess> accessByTenant = new LinkedHashMap<>(configured.size());
     for (Map.Entry<String, WorkerProperties.TenantSpec> entry : configured.entrySet()) {
       String tenant = entry.getKey();
       WorkerProperties.TenantSpec spec = entry.getValue();
@@ -85,6 +159,7 @@ public final class TenantRuntimes implements AutoCloseable {
       if (spec == null) {
         throw new IllegalStateException("zeta.worker.tenants." + tenant + " must not be null");
       }
+
       List<String> tokens =
         spec.getAuthTokens() != null
           ? TransportProperties.requireNormalizedAuthTokens(
@@ -92,9 +167,93 @@ public final class TenantRuntimes implements AutoCloseable {
               spec.getAuthTokens()
             )
           : inheritedTokens;
-      tokensByTenant.put(tenant, tokens);
+      List<String> identities =
+        spec.getAllowedClientIdentities() != null
+          ? TransportProperties.requireNormalizedClientIdentities(
+              "zeta.worker.tenants." + tenant + ".allowed-client-identities",
+              spec.getAllowedClientIdentities()
+            )
+          : inheritedIdentities;
+      Path explicitPath = WorkerConfigReloader.normalizeExplicitRulesPath(spec.getRulesFile());
+
+      TenantPlan plan = resolveTenantPlan(
+        tenant,
+        DetectionSettings.ofTenant(tenant, properties, spec, false),
+        DetectionSettings.effectiveDefaults(properties, spec),
+        DetectionSettings.effectiveRules(properties, spec),
+        tokens,
+        identities,
+        explicitPath,
+        explicitPath
+      );
+      plans.put(tenant, plan);
+      accessByTenant.put(tenant, plan.access());
     }
-    return Collections.unmodifiableMap(tokensByTenant);
+    return new StartupPlan(plans, accessByTenant, true);
+  }
+
+  private static TenantPlan resolveTenantPlan(
+    String tenant,
+    DetectionSettings baseSettings,
+    WorkerProperties.RuleDefaults baseDefaults,
+    List<WorkerProperties.RuleSpec> baseRules,
+    List<String> baseTokens,
+    List<String> baseIdentities,
+    @Nullable Path explicitPath,
+    @Nullable Path rulesPath
+  ) {
+    DetectionSettings settings = baseSettings;
+    List<String> tokens = baseTokens;
+    List<String> identities = baseIdentities;
+    byte[] initialFingerprint = null;
+
+    if (explicitPath != null) {
+      WorkerConfigReloader.LoadedConfig loaded = WorkerConfigReloader.loadStartupConfig(
+        explicitPath,
+        baseSettings.window(),
+        tenant,
+        baseDefaults,
+        baseRules
+      );
+      if (loaded != null) {
+        settings = baseSettings.withRuleSet(loaded.ruleSet());
+        initialFingerprint = loaded.fingerprint();
+        if (loaded.authTokens() != null) {
+          tokens = loaded.authTokens();
+        }
+        if (loaded.allowedClientIdentities() != null) {
+          identities = loaded.allowedClientIdentities();
+        }
+      }
+    }
+
+    // Emit low-threshold and capacity/hysteresis warnings once against the effective startup RuleSet.
+    settings.warnLowThresholds();
+    settings.warn();
+
+    return new TenantPlan(
+      tenant,
+      settings,
+      new GrpcWorkerServer.TenantAccess(tokens, identities),
+      baseDefaults,
+      baseRules,
+      rulesPath,
+      explicitPath != null,
+      initialFingerprint
+    );
+  }
+
+  /**
+   * Resolves the {@code tenant -> TenantAccess} map (including startup overrides from any existing
+   * explicit {@code rules-file}) and fails fast if top-level {@code zeta.app-name} is customized
+   * alongside {@code zeta.worker.tenants}.
+   */
+  public static Map<String, GrpcWorkerServer.TenantAccess> resolveTenantAccess(
+    WorkerProperties properties,
+    ZetaAppProperties appProperties,
+    TransportProperties transportProperties
+  ) {
+    return resolveStartup(properties, appProperties, transportProperties, null).tenantAccess();
   }
 
   /** Creates every {@link TenantRuntime} using one unified path for single- and multi-tenant modes. */
@@ -109,43 +268,40 @@ public final class TenantRuntimes implements AutoCloseable {
     CoolingWheels wheels,
     @Nullable MeterRegistry meterRegistry
   ) {
-    Map<String, List<String>> tenantTokens = resolveTenantAuthTokens(properties, appProperties, transportProperties);
-    Map<String, WorkerProperties.TenantSpec> configured = properties.getTenants();
-    boolean multiTenant = !configured.isEmpty();
-    if (multiTenant && customFrameSender != null) {
+    return create(
+      resolveStartup(properties, appProperties, transportProperties, environment),
+      transportProperties,
+      identity,
+      server,
+      customFrameSender,
+      wheels,
+      meterRegistry
+    );
+  }
+
+  /** Creates every {@link TenantRuntime} from a pre-resolved {@link StartupPlan}. */
+  public static TenantRuntimes create(
+    StartupPlan plan,
+    TransportProperties transportProperties,
+    WorkerIdentity identity,
+    GrpcWorkerServer server,
+    @Nullable FrameSender customFrameSender,
+    CoolingWheels wheels,
+    @Nullable MeterRegistry meterRegistry
+  ) {
+    if (plan.multiTenant() && customFrameSender != null) {
       throw new IllegalStateException("Custom FrameSender override is not supported in multi-tenant mode");
     }
+
     int maxFrameBytes = transportProperties.maxFrameBytes();
-    Map<String, TenantRuntime> runtimes = new LinkedHashMap<>(tenantTokens.size());
+    Map<String, TenantRuntime> runtimes = new LinkedHashMap<>(plan.tenants().size());
     try {
-      for (Map.Entry<String, List<String>> entry : tenantTokens.entrySet()) {
-        String tenant = entry.getKey();
-        DetectionSettings settings;
-        Path rulesPath;
-        if (multiTenant) {
-          // resolveTenantAuthTokens already rejected null entries for every key in configured.
-          WorkerProperties.TenantSpec spec = Objects.requireNonNull(configured.get(tenant));
-          settings = DetectionSettings.ofTenant(tenant, properties, spec);
-          rulesPath = resolveTenantRulesPath(spec);
-        } else {
-          settings = DetectionSettings.of(properties);
-          rulesPath = WorkerConfigReloader.resolveRulesPath(properties, environment);
-        }
+      for (TenantPlan tenantPlan : plan.tenants()) {
+        String tenant = tenantPlan.tenant();
         FrameSender sender = customFrameSender != null ? customFrameSender : frame -> server.broadcast(tenant, frame);
         runtimes.put(
           tenant,
-          TenantRuntime.create(
-            tenant,
-            settings,
-            entry.getValue(),
-            rulesPath,
-            maxFrameBytes,
-            identity,
-            server,
-            sender,
-            wheels,
-            meterRegistry
-          )
+          TenantRuntime.create(tenantPlan, maxFrameBytes, identity, server, sender, wheels, meterRegistry)
         );
       }
       return new TenantRuntimes(runtimes);
@@ -157,17 +313,13 @@ public final class TenantRuntimes implements AutoCloseable {
     }
   }
 
-  private static @Nullable Path resolveTenantRulesPath(WorkerProperties.TenantSpec spec) {
-    String explicit = spec.getRulesFile();
-    return explicit == null || explicit.isBlank() ? null : Path.of(explicit.trim()).toAbsolutePath().normalize();
-  }
-
   private static void closeQuietly(TenantRuntime runtime) {
     try {
       runtime.reloader().close();
     } catch (RuntimeException e) {
       log.debug("Failed closing reloader for tenant '{}'", runtime.appName(), e);
     }
+
     try {
       runtime.dispatcher().shutdown();
     } catch (RuntimeException e) {

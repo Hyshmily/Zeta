@@ -1,3 +1,5 @@
+[← Home](README.md) · [Contributing](CONTRIBUTING.md) · [Deploy Security §5](docs/DEPLOY.md#5-security-auth-token-and-tls--mtls) · [Monitor §1](docs/MONITOR.md#1-endpoint-exposure-and-health-probes)
+
 # Security Policy
 
 ## Supported Versions
@@ -28,7 +30,7 @@ Include affected versions, reproduction steps or proof-of-concept details, and p
 
 ## Security Boundaries and Deployment Guidance
 
-- **Cluster transport authentication & encryption**: Configure `zeta.transport.auth-tokens` (dual-active list for zero-downtime rotation, sent via the `x-zeta-auth` header, constant-time verified, failing with `UNAUTHENTICATED`) and PEM-based TLS / optional mTLS or Spring Boot `SslBundles` (`zeta.transport.tls.{enabled,bundle,cert-chain,private-key,trust-cert,reload}`) whenever App and Worker traffic crosses untrusted networks.
-- **Diagnostic endpoint protection**: `zeta.monitor.redact-keys` defaults to `true`, rendering business keys as process-local HMAC tokens on Actuator endpoints. Redaction does not replace access control: bind management ports internally (`management.server.port`), enforce Kubernetes `NetworkPolicy`, or protect `/actuator/zeta` with Spring Security.
-- **Expression evaluation**: `@ZetaCached`, `@ZetaPut`, and `@ZetaInvalidate` evaluate developer-authored SpEL expressions. Never construct annotation expressions from untrusted runtime input.
+- **Cluster transport authentication & encryption**: Configure `zeta.transport.auth-tokens` (dual-active list for zero-downtime rotation, sent via the `x-zeta-auth` header, constant-time verified, failing with `UNAUTHENTICATED`) and PEM-based TLS / optional mTLS or Spring Boot `SslBundles` (`zeta.transport.tls.{enabled,bundle,cert-chain,private-key,trust-cert,reload}`) whenever App and Worker traffic crosses untrusted networks. In multi-tenant mTLS deployments sharing one CA, configure per-tenant `allowed-client-identities` and/or distinct `auth-tokens` (see [DEPLOY §5](docs/DEPLOY.md#5-security-auth-token-and-tls--mtls)).
+- **Diagnostic endpoint protection**: `zeta.monitor.redact-keys` defaults to `true`, rendering business keys as process-local HMAC tokens on Actuator endpoints. Redaction does not replace access control: bind management ports internally (`management.server.port`), enforce Kubernetes `NetworkPolicy`, or protect `/actuator/zeta` with Spring Security (see [MONITOR §1](docs/MONITOR.md#1-endpoint-exposure-and-health-probes)).
+- **Expression evaluation**: `@ZetaCached`, `@ZetaPut`, and `@ZetaInvalidate` evaluate developer-authored SpEL expressions (see [API §5](docs/API.md#5-declarative-annotations)). Never construct annotation expressions from untrusted runtime input.
 - **Deserialization & wire safety**: Control-plane frames use Zeta's bounded binary `WireCodec` (capped by `zeta.transport.max-frame-size`, hard codec limit 64 MiB) rather than Java serialization.

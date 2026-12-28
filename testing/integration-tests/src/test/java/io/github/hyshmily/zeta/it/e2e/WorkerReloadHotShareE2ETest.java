@@ -185,7 +185,7 @@ class WorkerReloadHotShareE2ETest {
         write(rulesFile, RELOADED_RULES);
         reloader.reload();
         assertThat(resolver.hash()).isNotEqualTo(initialHash);
-        assertThat(resolver.reloadCount()).isGreaterThanOrEqualTo(2L);
+        assertThat(resolver.reloadCount()).isEqualTo(1L);
         assertThat(resolver.ruleCount()).isEqualTo(2);
         assertThat(resolver.resolveRule("vip:1").id()).isEqualTo("vip");
         assertThat(registry.isHot("item:low-hot")).isTrue();

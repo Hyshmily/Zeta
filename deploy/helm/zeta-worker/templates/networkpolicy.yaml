@@ -1,3 +1,7 @@
+{{- /*
+Ingress NetworkPolicy restricting gRPC port 9090 to App pods and management port 8080 to the monitoring namespace.
+入站 NetworkPolicy：限制 gRPC 9090 端口仅允许业务 App Pod 访问，管理 8080 端口仅允许监控命名空间采集。
+*/}}
 {{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -12,6 +16,8 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    {{- /* Allow gRPC stream traffic (9090) from same-namespace Apps and optional cross-namespace appNamespaceSelector. */}}
+    {{- /* 放行同命名空间 App 及可选跨命名空间 appNamespaceSelector 匹配来源对 gRPC 9090 端口的流连接。 */}}
     - from:
         - podSelector: {}
         {{- with .Values.networkPolicy.appNamespaceSelector }}
@@ -21,10 +27,12 @@ spec:
       ports:
         - protocol: TCP
           port: 9090
+    {{- /* Allow Actuator health/Prometheus scrapes (8080) from the configured monitoringNamespace only. */}}
+    {{- /* 仅允许指定的 monitoringNamespace 命名空间访问 8080 端口执行健康检查与 Prometheus 指标抓取。 */}}
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.monitoringNamespace }}
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.monitoringNamespace | quote }}
       ports:
         - protocol: TCP
           port: 8080

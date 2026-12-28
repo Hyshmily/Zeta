@@ -39,8 +39,6 @@ import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.nio.file.Path;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -108,10 +106,7 @@ public final class TenantRuntime {
   }
 
   static TenantRuntime create(
-    String appName,
-    DetectionSettings settings,
-    List<String> initialAuthTokens,
-    @Nullable Path rulesPath,
+    TenantRuntimes.TenantPlan plan,
     int maxFrameBytes,
     WorkerIdentity identity,
     GrpcWorkerServer server,
@@ -119,6 +114,8 @@ public final class TenantRuntime {
     CoolingWheels wheels,
     @Nullable MeterRegistry meterRegistry
   ) {
+    String appName = plan.tenant();
+    DetectionSettings settings = plan.settings();
     RuleSet ruleSet = settings.ruleSet();
     WindowGeometry window = settings.window();
     log.info(
@@ -159,6 +156,7 @@ public final class TenantRuntime {
       detector::windowSumAt,
       wheels
     );
+
     int queueCapacity = Math.max(DetectionSettings.MIN_QUEUE_CAPACITY, settings.maxHotKeys());
     long liveCapacity = (long) settings.maxHotKeys() + 2L * queueCapacity;
     long maxAcceptedEntries = Math.max(65_536L, 4L * liveCapacity);
@@ -170,6 +168,7 @@ public final class TenantRuntime {
       DetectionSettings.MAX_DECISION_AGE_MS,
       maxAcceptedEntries
     );
+
     DecisionDispatcher dispatcher = new DecisionDispatcher(
       queueCapacity,
       queueCapacity,
@@ -183,6 +182,7 @@ public final class TenantRuntime {
       registry::abort,
       registry::isCurrent
     );
+
     rules.attachCoolingTarget(new CoolingTarget(registry, dispatcher));
 
     SliceTotalWindow trafficWindow = new SliceTotalWindow(window);
@@ -198,11 +198,17 @@ public final class TenantRuntime {
     WorkerHeartbeatProducer heartbeat = new WorkerHeartbeatProducer(sender, identity, appName);
     HotSnapshotPublisher snapshots = new HotSnapshotPublisher(registry, broadcaster, identity, appName, maxFrameBytes);
     WorkerConfigReloader reloader = new WorkerConfigReloader(
-      rulesPath,
+      plan.rulesPath(),
       window,
       rules,
+      plan.baseDefaults(),
+      plan.baseRules(),
       tokens -> server.updateAuthTokens(appName, tokens),
-      initialAuthTokens
+      plan.access().authTokens(),
+      identities -> server.updateAllowedClientIdentities(appName, identities),
+      plan.access().allowedClientIdentities(),
+      plan.seeded(),
+      plan.initialFingerprint()
     );
 
     metrics.bindMeters(

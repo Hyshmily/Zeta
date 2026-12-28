@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.transport.grpc.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.transport.ClientIdentityMatcher;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.ReloadableTls;
@@ -27,6 +28,7 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.grpc.Context;
 import io.grpc.Contexts;
+import io.grpc.Grpc;
 import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
@@ -43,6 +45,8 @@ import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.cert.Certificate;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -59,6 +63,8 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLSession;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.boot.ssl.SslBundles;
@@ -126,6 +132,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
   private static final int UPLINK_REFILL = 2;
 
   private static final Status SHUTTING_DOWN = Status.UNAVAILABLE.withDescription("worker is shutting down");
+  private static final Status CLIENT_CERT_REQUIRED = Status.UNAUTHENTICATED.withDescription(
+    "mTLS client certificate required"
+  );
+  private static final String CLIENT_IDENTITY_REQUIRES_MTLS =
+    "allowed-client-identities requires mTLS (configure zeta.transport.tls.trust-cert or an SSL bundle truststore)";
 
   /** One handler per plane tag, indexed by the tag itself; registered before {@link #start()}. */
   @SuppressWarnings("unchecked")
@@ -245,32 +256,39 @@ public final class GrpcWorkerServer implements AutoCloseable {
     TransportProperties.@Nullable Tls tls,
     @Nullable SslBundles sslBundles
   ) {
-    this(port, tuning, singleTenantMap(appName, authTokens), tls, sslBundles);
+    this(port, tuning, tls, sslBundles, singleTenantMap(appName, authTokens));
   }
 
   /**
-   * Creates a multi-tenant server serving every tenant in {@code tenantAuthTokens}, each with its
-   * own accepted {@code x-zeta-auth} tokens and isolated {@link SessionRegistry}.
+   * Creates a multi-tenant server serving every tenant in {@code tenantAccess}, each with its own
+   * accepted {@code x-zeta-auth} tokens, mTLS client identity allowlist, and isolated
+   * {@link SessionRegistry}.
    *
-   * @param port             the TCP port to bind, {@code 0} for an ephemeral port
-   * @param tuning           the resolved stream tuning
-   * @param tenantAuthTokens non-empty map from non-blank tenant name to accepted auth tokens
-   * @param tls              optional TLS/mTLS settings; plaintext when {@code null} or disabled
-   * @param sslBundles       optional Spring Boot SSL bundle registry when {@code tls.bundle} is set
+   * @param port         the TCP port to bind, {@code 0} for an ephemeral port
+   * @param tuning       the resolved stream tuning
+   * @param tls          optional TLS/mTLS settings; plaintext when {@code null} or disabled
+   * @param sslBundles   optional Spring Boot SSL bundle registry when {@code tls.bundle} is set
+   * @param tenantAccess non-empty map from non-blank tenant name to credential policy
+   * @throws IllegalStateException when any tenant sets {@code allowedClientIdentities} without mTLS
    */
   public GrpcWorkerServer(
     int port,
     TransportTuning tuning,
-    Map<String, List<String>> tenantAuthTokens,
     TransportProperties.@Nullable Tls tls,
-    @Nullable SslBundles sslBundles
+    @Nullable SslBundles sslBundles,
+    Map<String, TenantAccess> tenantAccess
   ) {
-    this(
-      tuning,
-      buildTenants(tenantAuthTokens, tuning),
-      tls != null && tls.isEnabled() ? ReloadableTls.forServer(tls, sslBundles) : null,
-      port
-    );
+    this(tuning, buildTenants(tenantAccess, tuning), tls, sslBundles, port);
+  }
+
+  private GrpcWorkerServer(
+    TransportTuning tuning,
+    Map<String, TenantEndpoint> tenants,
+    TransportProperties.@Nullable Tls tls,
+    @Nullable SslBundles sslBundles,
+    int port
+  ) {
+    this(tuning, tenants, openServerTls(tenants, tls, sslBundles), port);
   }
 
   private GrpcWorkerServer(
@@ -313,20 +331,21 @@ public final class GrpcWorkerServer implements AutoCloseable {
     @Nullable ExecutorService drainExecutor,
     List<String> authTokens
   ) {
-    this(tuning, singleTenantMap(appName, authTokens), serverBuilderFactory, callExecutor, drainExecutor);
+    this(tuning, serverBuilderFactory, callExecutor, drainExecutor, singleTenantMap(appName, authTokens));
   }
 
   /**
-   * Creates a multi-tenant server over an alternate gRPC server builder and executors.
+   * Creates a multi-tenant server with identity allowlists over an alternate gRPC server builder
+   * and executors.
    */
   GrpcWorkerServer(
     TransportTuning tuning,
-    Map<String, List<String>> tenantAuthTokens,
     Supplier<ServerBuilder<?>> serverBuilderFactory,
     @Nullable ExecutorService callExecutor,
-    @Nullable ExecutorService drainExecutor
+    @Nullable ExecutorService drainExecutor,
+    Map<String, TenantAccess> tenantAccess
   ) {
-    this(tuning, buildTenants(tenantAuthTokens, tuning), serverBuilderFactory, callExecutor, drainExecutor, null);
+    this(tuning, buildTenants(tenantAccess, tuning), serverBuilderFactory, callExecutor, drainExecutor, null);
   }
 
   private GrpcWorkerServer(
@@ -337,6 +356,9 @@ public final class GrpcWorkerServer implements AutoCloseable {
     @Nullable ExecutorService drainExecutor,
     @Nullable ReloadableTls reloadableTls
   ) {
+    if (reloadableTls == null && hasClientIdentityPolicy(tenants)) {
+      throw new IllegalStateException(CLIENT_IDENTITY_REQUIRES_MTLS);
+    }
     this.tuning = tuning;
     this.tenants = tenants;
     this.soleTenant = tenants.size() == 1 ? tenants.values().iterator().next() : null;
@@ -348,34 +370,65 @@ public final class GrpcWorkerServer implements AutoCloseable {
     this.drainExecutor = drainExecutor;
   }
 
-  private static Map<String, List<String>> singleTenantMap(String appName, List<String> authTokens) {
+  private static Map<String, TenantAccess> singleTenantMap(String appName, List<String> authTokens) {
     if (appName == null || appName.isBlank()) {
       throw new IllegalArgumentException("appName must not be blank");
     }
-    Objects.requireNonNull(authTokens, "authTokens must not be null");
-    return Map.of(appName, authTokens);
+    return Map.of(appName, new TenantAccess(authTokens, List.of()));
   }
 
   private static Map<String, TenantEndpoint> buildTenants(
-    Map<String, List<String>> tenantAuthTokens,
+    Map<String, TenantAccess> tenantAccess,
     TransportTuning tuning
   ) {
-    if (tenantAuthTokens == null || tenantAuthTokens.isEmpty()) {
-      throw new IllegalArgumentException("tenantAuthTokens must not be empty");
+    if (tenantAccess == null || tenantAccess.isEmpty()) {
+      throw new IllegalArgumentException("tenantAccess must not be empty");
     }
     int shards = defaultFanoutShards();
     int maxBatchBytes = Math.min(MAX_FANOUT_BATCH_BYTES, tuning.maxInboundMessageBytes());
-    Map<String, TenantEndpoint> built = new HashMap<>();
-    for (Map.Entry<String, List<String>> entry : tenantAuthTokens.entrySet()) {
+    Map<String, TenantEndpoint> built = new HashMap<>(tenantAccess.size());
+    for (Map.Entry<String, TenantAccess> entry : tenantAccess.entrySet()) {
       String tenant = entry.getKey();
-      List<String> tokens = entry.getValue();
+      TenantAccess access = entry.getValue();
       if (tenant == null || tenant.isBlank()) {
         throw new IllegalArgumentException("tenant appName must not be blank");
       }
-      Objects.requireNonNull(tokens, () -> "authTokens must not be null for tenant '" + tenant + "'");
-      built.put(tenant, new TenantEndpoint(tokens, shards, maxBatchBytes));
+      Objects.requireNonNull(access, () -> "tenantAccess must not be null for tenant '" + tenant + "'");
+      built.put(
+        tenant,
+        new TenantEndpoint(access.authTokens(), access.allowedClientIdentities(), shards, maxBatchBytes)
+      );
     }
     return Map.copyOf(built);
+  }
+
+  private static @Nullable ReloadableTls openServerTls(
+    Map<String, TenantEndpoint> tenants,
+    TransportProperties.@Nullable Tls tls,
+    @Nullable SslBundles sslBundles
+  ) {
+    boolean policyConfigured = hasClientIdentityPolicy(tenants);
+    if (tls == null || !tls.isEnabled()) {
+      if (policyConfigured) {
+        throw new IllegalStateException(CLIENT_IDENTITY_REQUIRES_MTLS);
+      }
+      return null;
+    }
+    ReloadableTls reloadable = ReloadableTls.forServer(tls, sslBundles);
+    if (policyConfigured && !reloadable.requiresClientAuth()) {
+      reloadable.close();
+      throw new IllegalStateException(CLIENT_IDENTITY_REQUIRES_MTLS);
+    }
+    return reloadable;
+  }
+
+  private static boolean hasClientIdentityPolicy(Map<String, TenantEndpoint> tenants) {
+    for (TenantEndpoint endpoint : tenants.values()) {
+      if (!endpoint.clientIdentityMatcher().isEmpty()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static int defaultFanoutShards() {
@@ -389,22 +442,29 @@ public final class GrpcWorkerServer implements AutoCloseable {
     return () -> NettyServerBuilder.forPort(port).sslContext(tls.sslContext());
   }
 
-  private static List<byte[]> normalizeTokens(@Nullable List<String> tokens) {
-    if (tokens == null || tokens.isEmpty()) {
+  private static List<byte[]> encodeTokens(List<String> validatedTokens) {
+    if (validatedTokens.isEmpty()) {
       return List.of();
     }
-    List<byte[]> encoded = new ArrayList<>(tokens.size());
-    for (String token : tokens) {
-      if (token != null && !token.isBlank()) {
-        encoded.add(token.trim().getBytes(StandardCharsets.UTF_8));
-      }
+    List<byte[]> encoded = new ArrayList<>(validatedTokens.size());
+    for (String token : validatedTokens) {
+      encoded.add(token.getBytes(StandardCharsets.UTF_8));
     }
     return List.copyOf(encoded);
+  }
+
+  private static List<byte[]> normalizeTokens(@Nullable List<String> tokens) {
+    return encodeTokens(TransportProperties.requireNormalizedAuthTokens("zeta.transport.auth-tokens", tokens));
   }
 
   /** Returns the immutable set of configured tenant names. */
   public Set<String> tenants() {
     return tenants.keySet();
+  }
+
+  /** Returns whether this server requires trusted mTLS client certificates on new handshakes. */
+  public boolean requiresClientAuth() {
+    return reloadableTls != null && reloadableTls.requiresClientAuth();
   }
 
   /** Atomically replaces the sole tenant's accepted {@code x-zeta-auth} tokens without closing live streams. */
@@ -415,6 +475,37 @@ public final class GrpcWorkerServer implements AutoCloseable {
   /** Atomically replaces one tenant's accepted {@code x-zeta-auth} tokens without closing live streams. */
   public void updateAuthTokens(String tenant, List<String> tokens) {
     requireTenant(tenant).updateAuthTokens(tokens);
+  }
+
+  /**
+   * Atomically replaces the sole tenant's mTLS client certificate identity allowlist without
+   * closing live streams.
+   *
+   * @throws IllegalStateException when {@code identities} is invalid or non-empty without mTLS
+   */
+  public void updateAllowedClientIdentities(List<String> identities) {
+    updateAllowedClientIdentities(requireSoleTenant(), identities);
+  }
+
+  /**
+   * Atomically replaces one tenant's mTLS client certificate identity allowlist without closing live
+   * streams.
+   *
+   * @throws IllegalStateException when {@code identities} is invalid or non-empty without mTLS
+   */
+  public void updateAllowedClientIdentities(String tenant, List<String> identities) {
+    updateAllowedClientIdentities(requireTenant(tenant), identities);
+  }
+
+  private void updateAllowedClientIdentities(TenantEndpoint endpoint, List<String> identities) {
+    List<String> normalized = TransportProperties.requireNormalizedClientIdentities(
+      "zeta.transport.tls.allowed-client-identities",
+      identities
+    );
+    if (!normalized.isEmpty() && !requiresClientAuth()) {
+      throw new IllegalStateException(CLIENT_IDENTITY_REQUIRES_MTLS);
+    }
+    endpoint.updateAllowedClientIdentities(normalized);
   }
 
   /**
@@ -431,6 +522,22 @@ public final class GrpcWorkerServer implements AutoCloseable {
    */
   public boolean verifyAuthToken(String tenant, @Nullable String token) {
     return requireTenant(tenant).verifyAuthToken(token);
+  }
+
+  /**
+   * Verifies a client certificate against the sole tenant's identity allowlist. Returns
+   * {@code true} when no allowlist is configured for that tenant.
+   */
+  public boolean verifyClientCertificate(@Nullable X509Certificate certificate) {
+    return requireSoleTenant().verifyClientCertificate(certificate);
+  }
+
+  /**
+   * Verifies a client certificate against one tenant's identity allowlist. Returns {@code true}
+   * when no allowlist is configured for that tenant.
+   */
+  public boolean verifyClientCertificate(String tenant, @Nullable X509Certificate certificate) {
+    return requireTenant(tenant).verifyClientCertificate(certificate);
   }
 
   /**
@@ -999,19 +1106,49 @@ public final class GrpcWorkerServer implements AutoCloseable {
     // The stream stays open until the client cancels; the session's cancel handler deregisters it.
   }
 
-  /** Per-tenant authentication tokens and isolated fan-out session index. */
+  /** Per-tenant credential policy pairing validated bearer tokens with mTLS client identity rules. */
+  public record TenantAccess(List<String> authTokens, List<String> allowedClientIdentities) {
+    public TenantAccess {
+      authTokens = TransportProperties.requireNormalizedAuthTokens("zeta.transport.auth-tokens", authTokens);
+      allowedClientIdentities = TransportProperties.requireNormalizedClientIdentities(
+        "zeta.transport.tls.allowed-client-identities",
+        allowedClientIdentities
+      );
+    }
+  }
+
+  /** Per-tenant authentication tokens, client identity allowlist, and isolated fan-out session index. */
   private static final class TenantEndpoint {
 
     private final SessionRegistry sessions;
     private final AtomicReference<List<byte[]>> acceptedTokens;
+    private final AtomicReference<ClientIdentityMatcher> allowedIdentities;
 
-    private TenantEndpoint(List<String> authTokens, int fanoutShards, int maxBatchBytes) {
-      this.acceptedTokens = new AtomicReference<>(normalizeTokens(authTokens));
+    private TenantEndpoint(
+      List<String> authTokens,
+      List<String> allowedClientIdentities,
+      int fanoutShards,
+      int maxBatchBytes
+    ) {
+      this.acceptedTokens = new AtomicReference<>(encodeTokens(authTokens));
+      this.allowedIdentities = new AtomicReference<>(ClientIdentityMatcher.compile(allowedClientIdentities));
       this.sessions = new SessionRegistry(fanoutShards, maxBatchBytes);
     }
 
     private void updateAuthTokens(List<String> tokens) {
       acceptedTokens.set(normalizeTokens(tokens));
+    }
+
+    private void updateAllowedClientIdentities(List<String> identities) {
+      allowedIdentities.set(ClientIdentityMatcher.compile(identities));
+    }
+
+    private ClientIdentityMatcher clientIdentityMatcher() {
+      return allowedIdentities.get();
+    }
+
+    private boolean verifyClientCertificate(@Nullable X509Certificate certificate) {
+      return allowedIdentities.get().matches(certificate);
     }
 
     private boolean verifyAuthToken(@Nullable String token) {
@@ -1137,16 +1274,44 @@ public final class GrpcWorkerServer implements AutoCloseable {
         } else if (!endpoint.verifyAuthToken(headers.get(TransportMethods.AUTH_TOKEN))) {
           refusal = Status.UNAUTHENTICATED.withDescription("invalid or missing auth token");
         } else {
-          Context context = Context.current()
-            .withValue(TransportMethods.PEER_APP_NAME, tenant)
-            .withValue(TransportMethods.PEER_INSTANCE_ID, instance);
-          return Contexts.interceptCall(context, call, headers, next);
+          refusal = verifyPeerIdentity(call, tenant, endpoint);
+          if (refusal == null) {
+            Context context = Context.current()
+              .withValue(TransportMethods.PEER_APP_NAME, tenant)
+              .withValue(TransportMethods.PEER_INSTANCE_ID, instance);
+            return Contexts.interceptCall(context, call, headers, next);
+          }
         }
       }
 
       call.close(refusal, new Metadata());
       log.warn("Rejected {} handshake: {}", call.getMethodDescriptor().getBareMethodName(), refusal.getDescription());
       return new ServerCall.Listener<>() {};
+    }
+
+    private static @Nullable Status verifyPeerIdentity(ServerCall<?, ?> call, String tenant, TenantEndpoint endpoint) {
+      ClientIdentityMatcher matcher = endpoint.clientIdentityMatcher();
+      if (matcher.isEmpty()) {
+        return null;
+      }
+      SSLSession sslSession = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
+      if (sslSession == null) {
+        return CLIENT_CERT_REQUIRED;
+      }
+      Certificate[] certificates;
+      try {
+        certificates = sslSession.getPeerCertificates();
+      } catch (SSLPeerUnverifiedException e) {
+        return CLIENT_CERT_REQUIRED;
+      }
+      if (certificates.length == 0 || !(certificates[0] instanceof X509Certificate leaf)) {
+        return CLIENT_CERT_REQUIRED;
+      }
+      return matcher.matches(leaf)
+        ? null
+        : Status.PERMISSION_DENIED.withDescription(
+            "client certificate identity is not authorized for tenant '" + tenant + "'"
+          );
     }
   }
 }

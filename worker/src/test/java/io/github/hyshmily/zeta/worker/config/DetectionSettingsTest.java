@@ -38,6 +38,8 @@ class DetectionSettingsTest {
 
     assertThat(settings.enabled()).isTrue();
     assertThat(settings.window().alignedSlices()).isEqualTo(DetectionSettings.INTERNAL_SLICES);
+    assertThat(settings.window().windowMs()).isEqualTo(1_000L);
+    assertThat(settings.window().exact()).isTrue();
     assertThat(settings.retentionMs()).isEqualTo(15_000L);
     assertThat(settings.sweepIntervalMs()).isEqualTo(15_000L);
     assertThat(settings.maxHotKeys()).isEqualTo(10_000);

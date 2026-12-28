@@ -57,7 +57,20 @@ jobs:
       - name: Verify release artifacts
         run: python3 scripts/verify_release.py
       - name: Smoke test Worker Docker image
-        run: python3 scripts/worker_smoke.py --mode docker --remove-image
+        run: python3 scripts/worker_smoke.py --mode docker --image zeta-worker:trivy-scan
+      - name: Scan Worker image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: zeta-worker:trivy-scan
+          format: table
+          vuln-type: os,library
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+      - name: Remove Trivy scan image
+        if: always()
+        run: docker rmi -f zeta-worker:trivy-scan || true
 
   publish:
     name: Publish Release

@@ -66,6 +66,7 @@ import org.springframework.boot.ssl.pem.PemSslStoreDetails;
 public final class ReloadableTls implements AutoCloseable {
 
   private final String role;
+  private final boolean server;
   private final boolean reload;
   private final SslContext sslContext;
   private final @Nullable Path keyPath;
@@ -88,6 +89,7 @@ public final class ReloadableTls implements AutoCloseable {
   private @Nullable FileWatcher watcher;
 
   private ReloadableTls(
+    boolean server,
     String role,
     boolean reload,
     SslContext sslContext,
@@ -100,6 +102,7 @@ public final class ReloadableTls implements AutoCloseable {
     @Nullable DelegatingKeyManager keyManager,
     @Nullable DelegatingTrustManager trustManager
   ) {
+    this.server = server;
     this.role = role;
     this.reload = reload;
     this.sslContext = sslContext;
@@ -192,6 +195,7 @@ public final class ReloadableTls implements AutoCloseable {
     DelegatingTrustManager trustManager = initialTm != null ? new DelegatingTrustManager(initialTm) : null;
     SslContext sslContext = buildSslContext(server, keyManager, trustManager);
     return new ReloadableTls(
+      server,
       role,
       tls.isReload(),
       sslContext,
@@ -209,6 +213,11 @@ public final class ReloadableTls implements AutoCloseable {
   /** Returns the shared Netty {@link SslContext} wired to the live delegating managers. */
   public SslContext sslContext() {
     return sslContext;
+  }
+
+  /** Returns whether new server handshakes require a trusted client certificate (mTLS). */
+  public boolean requiresClientAuth() {
+    return server && trustManager != null;
   }
 
   /**

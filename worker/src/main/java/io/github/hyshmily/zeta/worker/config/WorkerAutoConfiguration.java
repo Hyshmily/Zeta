@@ -42,6 +42,8 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -116,13 +118,23 @@ public class WorkerAutoConfiguration {
     return new CoolingScheduler(wheels);
   }
 
+  /** Single-pass startup resolution shared by {@link GrpcWorkerServer} and {@link TenantRuntimes}. */
+  @Bean
+  @ConditionalOnMissingBean
+  public TenantRuntimes.StartupPlan workerStartupPlan(
+    ZetaAppProperties appProperties,
+    TransportProperties transportProperties,
+    Environment environment
+  ) {
+    return TenantRuntimes.resolveStartup(properties, appProperties, transportProperties, environment);
+  }
+
   /** Unified per-tenant runtimes for both single-tenant and multi-tenant deployments. */
   @Bean(destroyMethod = "close")
   @ConditionalOnMissingBean
   public TenantRuntimes tenantRuntimes(
-    ZetaAppProperties appProperties,
+    TenantRuntimes.StartupPlan startupPlan,
     TransportProperties transportProperties,
-    Environment environment,
     WorkerIdentity identity,
     GrpcWorkerServer server,
     ObjectProvider<FrameSender> frameSenderProvider,
@@ -132,10 +144,8 @@ public class WorkerAutoConfiguration {
     FrameSender provided = frameSenderProvider.getIfAvailable();
     FrameSender customSender = provided instanceof ServerFrameSender ? null : provided;
     return TenantRuntimes.create(
-      properties,
-      appProperties,
+      startupPlan,
       transportProperties,
-      environment,
       identity,
       server,
       customSender,
@@ -467,16 +477,13 @@ public class WorkerAutoConfiguration {
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean
     public GrpcWorkerServer grpcWorkerServer(
+      TenantRuntimes.StartupPlan startupPlan,
       WorkerProperties properties,
       TransportProperties transport,
       ZetaAppProperties appProperties,
       ObjectProvider<SslBundles> sslBundles
     ) {
-      Map<String, List<String>> tenantTokens = TenantRuntimes.resolveTenantAuthTokens(
-        properties,
-        appProperties,
-        transport
-      );
+      Map<String, GrpcWorkerServer.TenantAccess> tenantAccess = startupPlan.tenantAccess();
       if (properties.getTenants().isEmpty() && appProperties.isDefaultAppName()) {
         log.warn(
           "zeta.app-name is the shared default '{}': every application using it is one tenant. " +
@@ -484,13 +491,58 @@ public class WorkerAutoConfiguration {
           ZetaAppProperties.DEFAULT_APP_NAME
         );
       }
-      return new GrpcWorkerServer(
+      GrpcWorkerServer server = new GrpcWorkerServer(
         transport.getPort(),
         TransportTuning.of(transport),
-        tenantTokens,
         transport.getTls(),
-        sslBundles.getIfAvailable()
+        sslBundles.getIfAvailable(),
+        tenantAccess
       );
+      warnUnprotectedMultiTenantMtls(tenantAccess, server.requiresClientAuth());
+      return server;
+    }
+
+    static void warnUnprotectedMultiTenantMtls(
+      Map<String, GrpcWorkerServer.TenantAccess> tenantAccess,
+      boolean requiresClientAuth
+    ) {
+      if (tenantAccess.size() <= 1 || !requiresClientAuth) {
+        return;
+      }
+      Map<String, Integer> tokenTenantCounts = new HashMap<>();
+      for (GrpcWorkerServer.TenantAccess access : tenantAccess.values()) {
+        for (String token : new HashSet<>(access.authTokens())) {
+          tokenTenantCounts.merge(token, 1, Integer::sum);
+        }
+      }
+      List<String> unprotected = new ArrayList<>();
+      for (Map.Entry<String, GrpcWorkerServer.TenantAccess> entry : tenantAccess.entrySet()) {
+        GrpcWorkerServer.TenantAccess access = entry.getValue();
+        if (!access.allowedClientIdentities().isEmpty()) {
+          continue;
+        }
+        List<String> tokens = access.authTokens();
+        if (tokens.isEmpty() || sharesToken(tokens, tokenTenantCounts)) {
+          unprotected.add(entry.getKey());
+        }
+      }
+      if (!unprotected.isEmpty()) {
+        log.warn(
+          "Multi-tenant mTLS allows any certificate from the shared CA for tenant(s) {} without distinct " +
+            "auth-tokens. Configure zeta.worker.tenants.<app>.allowed-client-identities and/or distinct " +
+            "per-tenant auth-tokens to prevent cross-tenant spoofing.",
+          unprotected
+        );
+      }
+    }
+
+    private static boolean sharesToken(List<String> tokens, Map<String, Integer> tokenTenantCounts) {
+      for (String token : tokens) {
+        if (tokenTenantCounts.getOrDefault(token, 0) > 1) {
+          return true;
+        }
+      }
+      return false;
     }
 
     @Bean
@@ -561,12 +613,7 @@ public class WorkerAutoConfiguration {
               }
               return;
             }
-            String origin = WireCodec.syncOriginInstance(
-              frame,
-              tenantField.length,
-              server.currentPeerInstanceId(),
-              null
-            );
+            String origin = WireCodec.syncOriginInstance(frame, tenantField.length, server.currentPeerInstanceId());
             server.broadcast(tenant, frame, origin);
           });
           for (TenantRuntime runtime : runtimes.all()) {

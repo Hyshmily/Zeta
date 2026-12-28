@@ -1,0 +1,81 @@
+# Local stack pairing standalone Nacos 3.x with a custom Nacos-registered Zeta Worker
+# so Apps can discover live Worker replicas via `discovery://zeta-worker`.
+# 本地演示编排：启动单机版 Nacos 3.x 与自定义 Nacos 注册版 Zeta Worker，
+# 供业务 App 通过 `discovery://zeta-worker` 自动发现全部在线 Worker 实例。
+name: zeta-worker-nacos
+
+services:
+  # Standalone Nacos 3.x registry (8848 HTTP API, 9848 gRPC, 8880 console).
+  # 单机版 Nacos 3.x 注册中心（8848 为 HTTP 接口端口，9848 为 gRPC 端口，8880 为控制台端口）。
+  nacos:
+    image: nacos/nacos-server:v3.0.3
+    restart: unless-stopped
+    environment:
+      MODE: standalone
+      # Local development only; enable NACOS_AUTH_ENABLE=true and supply strong secrets in production.
+      # 仅限本地开发测试；生产环境请开启 NACOS_AUTH_ENABLE=true 并提供高强度鉴权密钥。
+      NACOS_AUTH_ENABLE: "false"
+      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:-emV0YS1sb2NhbC1kZXYtbmFjb3MtYXV0aC10b2tlbi0xMjM0NTY=}
+      NACOS_AUTH_IDENTITY_KEY: ${NACOS_AUTH_IDENTITY_KEY:-zeta-dev-key}
+      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-zeta-dev-value}
+    ports:
+      - "8848:8848"
+      - "9848:9848"
+      - "8880:8080"
+    # Wait for Nacos v3 readiness API before starting the Worker container.
+    # 轮询 Nacos v3 就绪状态接口，确保注册中心就绪后再启动 Worker 容器。
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'curl -fsS http://localhost:8848/nacos/v3/admin/core/state/readiness | grep -Eq ''"data"[[:space:]]*:[[:space:]]*"ok"|"code"[[:space:]]*:[[:space:]]*0''',
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+
+  # Hardened custom Worker container registering its gRPC port (9090) in Nacos metadata,
+  # mounting ./config read-only at /etc/zeta for live rule reload, and persisting /var/lib/zeta/epoch.
+  # 容器加固后的自定义 Worker：向 Nacos 元数据注册 gRPC 端口（9090），将 ./config 只读挂载至 /etc/zeta 以支持规则热加载，
+  # 并通过独立持久卷保存 /var/lib/zeta/epoch。
+  worker-nacos:
+    image: zeta-example-worker-nacos:local
+    build: .
+    hostname: worker-1
+    restart: unless-stopped
+    # Exceeds Spring's 15s shutdown phase so gRPC streams drain cleanly on SIGTERM.
+    # 大于 Spring 15s 停机阶段超时，确保收到 SIGTERM 后 gRPC 流完整排空。
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      nacos:
+        condition: service_healthy
+    environment:
+      NACOS_ADDR: nacos:8848
+      ZETA_APP_NAME: ${ZETA_APP_NAME:-order-service}
+      ZETA_WORKER_NODE_ID: ${ZETA_WORKER_NODE_ID:-worker-1}
+      MANAGEMENT_EXPOSURE: ${MANAGEMENT_EXPOSURE:-health,prometheus}
+    ports:
+      - "${WORKER_MGMT_PORT:-8080}:8080"
+      - "${WORKER_GRPC_PORT:-9090}:9090"
+    volumes:
+      - ./config:/etc/zeta:ro
+      - worker_nacos_epoch:/var/lib/zeta
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+# Named volume persisting /var/lib/zeta/epoch monotonically across container restarts.
+# 命名持久化卷，用于保存 /var/lib/zeta/epoch，确保容器重启后 epoch 严格单调递增。
+volumes:
+  worker_nacos_epoch:

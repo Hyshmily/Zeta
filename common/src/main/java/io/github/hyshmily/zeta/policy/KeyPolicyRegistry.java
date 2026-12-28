@@ -70,7 +70,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <pre>{@code
  * registry.pattern("users:*", rule -> rule
- *   .ttl(Ttl.of(Duration.ofMinutes(5), Duration.ofMinutes(1))) // hard=5m, soft=1m
+ *   .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1)) // hard=5m, soft=1m
  *   .warm(HeatTrigger.ANY)
  *   .suffixLoader(userId -> userRepo.findById(userId)));
  *
@@ -79,8 +79,7 @@ import org.jspecify.annotations.Nullable;
  *   .disableSoftTtl()); // hard=30m, soft disabled; inherits loader & triggers
  *
  * registry.pattern("home_banner", rule -> rule
- *   .hardTtlPermanent()
- *   .softTtl(Duration.ofSeconds(30))
+ *   .ttlPermanent(Duration.ofSeconds(30))
  *   .prewarm(HeatTrigger.CLUSTER)
  *   .keepWarm(HeatTrigger.LOCAL)
  *   .loader(CacheLoader.supplying(bannerRepo::load, Banner::isPublished)));
@@ -194,9 +193,10 @@ public interface KeyPolicyRegistry {
     }
 
     /**
-     * Declares both hard and soft lifetimes from {@code ttl} ({@code !hasSoftTtl()} disables soft).
-     * Replaces a full TTL declaration: hard and soft are both owned by this call, so a later
-     * {@link #hardTtl(Duration)} or {@link #softTtl(Duration)} on the same builder is rejected.
+     * Declares the complete hard and soft lifetime baseline from {@code ttl} ({@code !hasSoftTtl()}
+     * disables soft instead of inheriting it). Hard and soft are both owned by this call, so
+     * combining it with {@link #hardTtl(Duration)}, {@link #hardTtlPermanent()},
+     * {@link #softTtl(Duration)}, or {@link #disableSoftTtl()} on the same builder is rejected.
      *
      * @param ttl the resolved lifetime baseline (never {@code null})
      * @return this builder
@@ -205,6 +205,71 @@ public interface KeyPolicyRegistry {
      *                               or its scope is closed
      */
     KeyRegistration ttl(Ttl ttl);
+
+    /**
+     * Declares the complete lifetime baseline with an explicit hard TTL and soft expiry disabled,
+     * equivalent to {@code ttl(Ttl.of(hardTtl))}. Unlike {@link #hardTtl(Duration)}, this disables
+     * the soft window rather than inheriting it from a wider prefix.
+     *
+     * @param hardTtl the pattern's hard lifetime, at least 1 millisecond
+     * @return this builder
+     * @throws NullPointerException     when {@code hardTtl} is {@code null}
+     * @throws IllegalArgumentException when {@code hardTtl} is below 1 millisecond, not
+     *                                  representable as a {@code long} millisecond count, or above
+     *                                  the packed maximum
+     * @throws IllegalStateException    when the hard or soft TTL is already declared on this
+     *                                  builder, or its scope is closed
+     */
+    default KeyRegistration ttl(Duration hardTtl) {
+      return ttl(Ttl.of(hardTtl));
+    }
+
+    /**
+     * Declares the complete lifetime baseline with an explicit hard TTL and an optional soft window
+     * ({@code null} disables soft expiry), equivalent to {@code ttl(Ttl.of(hardTtl, softTtl))}.
+     *
+     * @param hardTtl the pattern's hard lifetime, at least 1 millisecond
+     * @param softTtl the pattern's soft window, or {@code null} to disable it
+     * @return this builder
+     * @throws NullPointerException     when {@code hardTtl} is {@code null}
+     * @throws IllegalArgumentException when {@code hardTtl} or a non-null {@code softTtl} is below
+     *                                  1 millisecond, not representable as a {@code long}
+     *                                  millisecond count, or above the packed maximum
+     * @throws IllegalStateException    when the hard or soft TTL is already declared on this
+     *                                  builder, or its scope is closed
+     */
+    default KeyRegistration ttl(Duration hardTtl, @Nullable Duration softTtl) {
+      return ttl(Ttl.of(hardTtl, softTtl));
+    }
+
+    /**
+     * Declares a permanent hard lifetime with soft expiry disabled, equivalent to
+     * {@code ttl(Ttl.permanent())}. Unlike {@link #hardTtlPermanent()}, this disables the soft
+     * window rather than inheriting it from a wider prefix.
+     *
+     * @return this builder
+     * @throws IllegalStateException when the hard or soft TTL is already declared on this builder,
+     *                               or its scope is closed
+     */
+    default KeyRegistration ttlPermanent() {
+      return ttl(Ttl.permanent());
+    }
+
+    /**
+     * Declares a permanent hard lifetime with an optional soft refresh window ({@code null}
+     * disables soft expiry), equivalent to {@code ttl(Ttl.permanent(softTtl))}.
+     *
+     * @param softTtl the pattern's soft window, or {@code null} to disable it
+     * @return this builder
+     * @throws IllegalArgumentException when a non-null {@code softTtl} is below 1 millisecond, not
+     *                                  representable as a {@code long} millisecond count, or above
+     *                                  the packed maximum
+     * @throws IllegalStateException    when the hard or soft TTL is already declared on this
+     *                                  builder, or its scope is closed
+     */
+    default KeyRegistration ttlPermanent(@Nullable Duration softTtl) {
+      return ttl(Ttl.permanent(softTtl));
+    }
 
     /**
      * Declares only the hard lifetime, allowing the soft window to be inherited from the nearest

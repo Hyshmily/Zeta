@@ -1,8 +1,14 @@
 # Namespace-agnostic Zeta Worker deployment (StatefulSet + headless Service + ConfigMap + PDB + NetworkPolicy).
+# 无命名空间绑定的 Zeta Worker 部署清单（StatefulSet + 无头 Service + ConfigMap + PDB + NetworkPolicy）。
 # Deploy into any namespace: kubectl -n <ns> apply -f worker/kubernetes.yaml
-# Set ZETA_APP_NAME to match every App's zeta.app-name.
-# App discovery: zeta.workers: ["dns://zeta-worker"] (auto-expands search domain to <ns>.svc.cluster.local).
+# 部署到任意命名空间：kubectl -n <ns> apply -f worker/kubernetes.yaml
+# Set ZETA_APP_NAME to match every App's zeta.app-name; Apps discover via zeta.workers: ["dns://zeta-worker"]
+# (auto-expands the cluster search domain to <ns>.svc.cluster.local).
+# 将 ZETA_APP_NAME 设为与所有 App 的 zeta.app-name 一致；App 配置 zeta.workers: ["dns://zeta-worker"] 即可自动发现
+# （自动展开集群搜索域为 <ns>.svc.cluster.local）。
 
+# External Worker rule overrides mounted at /etc/zeta/ and hot-reloaded automatically on ConfigMap refresh.
+# 外部 Worker 规则覆盖配置，挂载至 /etc/zeta/，在 ConfigMap 刷新后自动热加载，无需重启 Pod。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,7 +18,9 @@ metadata:
 data:
   application.yml: |
     # Optional rule overrides loaded via SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/etc/zeta/.
-    # Edits are hot-reloaded automatically once kubelet refreshes the ConfigMap; no rollout restart is needed.
+    # Edits hot-reload automatically once kubelet refreshes the ConfigMap; no rollout restart is needed.
+    # 可选规则覆盖配置，通过 SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/etc/zeta/ 加载。
+    # 修改在 kubelet 刷新 ConfigMap 后自动热加载，无需执行滚动重启。
     # zeta:
     #   worker:
     #     defaults:
@@ -37,6 +45,8 @@ data:
     {}
 
 ---
+# Headless Service returning per-pod DNS records so every App connects directly to every Worker (N×M mesh).
+# 无头 Service，返回各 Pod 的 DNS 记录，使每个 App 直接与全部 Worker 建立 N×M gRPC 连接。
 apiVersion: v1
 kind: Service
 metadata:
@@ -48,6 +58,8 @@ spec:
   selector:
     app: zeta-worker
   ports:
+    # stream (9090): App-Worker gRPC streams; management (8080): Actuator probes and Prometheus metrics.
+    # stream（9090）：App-Worker gRPC 流通道；management（8080）：Actuator 探针与 Prometheus 指标。
     - name: stream
       port: 9090
       targetPort: stream
@@ -56,6 +68,8 @@ spec:
       targetPort: management
 
 ---
+# StatefulSet providing stable pod identities, parallel startup, PSS restricted hardening, and persistent epoch storage.
+# StatefulSet 提供稳定 Pod 标识、并行启停、PSS restricted 安全基线与持久化 epoch 存储。
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -66,6 +80,8 @@ spec:
   serviceName: zeta-worker
   replicas: 2
   podManagementPolicy: Parallel
+  # Retain epoch PVCs across scale-down and deletion so Worker epoch stays strictly monotonic across restarts.
+  # 缩容或删除时保留 epoch PVC，确保 Worker 重启后 epoch 严格单调递增。
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
     whenScaled: Retain
@@ -76,13 +92,19 @@ spec:
     metadata:
       labels:
         app: zeta-worker
+      # Prometheus scrape annotations targeting the management port (8080).
+      # Prometheus 抓取注解，指向管理端口 8080。
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: /actuator/prometheus
         prometheus.io/port: "8080"
     spec:
+      # Disable Kubernetes API token mount; 45s grace window covers preStop (5s) + drain (3s) + Spring shutdown (15s).
+      # 禁用 K8s API Token 挂载；45s 宽限期覆盖 preStop（5s）+ 引流延迟（3s）+ Spring 停机超时（15s）。
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
+      # Pod Security Standards (restricted): non-root UID/GID 10001 and RuntimeDefault seccomp profile.
+      # 符合 Pod Security Standards（restricted）：非 root UID/GID 10001 与默认 seccomp 配置。
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -90,6 +112,8 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
+      # Spread Worker replicas across nodes to limit single-node failure impact.
+      # 优先将 Worker 副本分散到不同节点，降低单节点故障影响。
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -103,6 +127,8 @@ spec:
         - name: worker
           image: ghcr.io/hyshmily/zeta-worker:2.0.0
           imagePullPolicy: IfNotPresent
+          # Read-only root filesystem, no privilege escalation, and all Linux capabilities dropped.
+          # 只读根文件系统、禁止提权并移除全部 Linux Capabilities。
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -114,15 +140,21 @@ spec:
               containerPort: 9090
             - name: management
               containerPort: 8080
+          # Delay SIGTERM by 5s so CoreDNS/EndpointSlices drop the pod before gRPC streams begin draining.
+          # 延迟 5s 再触发停机，给 CoreDNS/EndpointSlices 摘除端点留出传播时间。
           lifecycle:
             preStop:
               exec:
                 command: ["sh", "-c", "sleep 5"]
+          # ZETA_APP_NAME must match Apps' zeta.app-name; drain delay broadcasts draining heartbeat before stream close.
+          # ZETA_APP_NAME 须与 App 的 zeta.app-name 一致；引流延迟会在关闭流前广播 draining 心跳。
           env:
             - name: ZETA_APP_NAME
               value: default
             - name: ZETA_WORKER_SHUTDOWN_DRAIN_DELAY
               value: "3s"
+          # /var/lib/zeta persists epoch; /etc/zeta mounts rules read-only; /tmp backs the read-only rootfs.
+          # /var/lib/zeta 持久化 epoch，/etc/zeta 只读挂载规则，/tmp 供只读根文件系统写临时文件。
           volumeMounts:
             - name: epoch
               mountPath: /var/lib/zeta
@@ -131,6 +163,8 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+          # Startup allows up to 120s for cold boot; readiness flips to REFUSING_TRAFFIC during graceful shutdown.
+          # 启动探针最多等待 120s；优雅停机期间就绪探针会切为 REFUSING_TRAFFIC。
           startupProbe:
             httpGet:
               path: /actuator/health/readiness
@@ -164,6 +198,8 @@ spec:
             name: zeta-worker-config
         - name: tmp
           emptyDir: {}
+  # Dedicated 1Gi PVC per replica storing /var/lib/zeta/epoch across restarts.
+  # 每个副本独占 1Gi PVC，用于在 Pod 重启期间持久化存储 /var/lib/zeta/epoch。
   volumeClaimTemplates:
     - metadata:
         name: epoch
@@ -175,6 +211,8 @@ spec:
             storage: 1Gi
 
 ---
+# Keep at least one Worker replica available during voluntary node drains and rolling updates.
+# 在主动节点驱逐或滚动升级期间至少保持 1 个可用 Worker 副本。
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -188,6 +226,8 @@ spec:
       app: zeta-worker
 
 ---
+# Restrict ingress: gRPC port 9090 from same-namespace Apps; management port 8080 from monitoring namespace only.
+# 限制入站流量：9090 仅允许同命名空间 App 访问，8080 仅允许 monitoring 命名空间采集。
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

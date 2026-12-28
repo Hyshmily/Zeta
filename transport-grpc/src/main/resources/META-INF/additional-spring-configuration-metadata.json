@@ -71,6 +71,12 @@
       "type": "java.lang.String",
       "description": "Path to the PEM trusted CA certificate (optional on the App to trust a private CA; when set on the Worker, enables required mTLS client authentication).",
       "defaultValue": ""
+    },
+    {
+      "name": "zeta.transport.tls.allowed-client-identities",
+      "type": "java.util.List<java.lang.String>",
+      "description": "Optional mTLS client certificate SAN/CN identity allowlist (supports dns:, uri:, cn: prefixes and leading single-label *. DNS wildcards). Fails fast at startup if set without mTLS.",
+      "defaultValue": []
     }
   ]
 }

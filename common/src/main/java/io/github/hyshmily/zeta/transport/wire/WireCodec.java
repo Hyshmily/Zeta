@@ -477,8 +477,7 @@ public final class WireCodec {
     if (count <= 0 || count > MAX_BATCH_FRAMES || count > remaining / 2) {
       throw new IllegalArgumentException("Malformed batch frame count: " + count);
     }
-    int[] offsets = new int[count];
-    int[] lengths = new int[count];
+    long[] spans = new long[count];
     for (int i = 0; i < count; i++) {
       long lenState = readBatchVarInt(bytes, pos);
       pos = (int) (lenState >>> 32);
@@ -489,16 +488,17 @@ public final class WireCodec {
       if (bytes[pos] == WireFrame.TAG_BATCH) {
         throw new IllegalArgumentException("Nested TAG_BATCH frame is forbidden");
       }
-      offsets[i] = pos;
-      lengths[i] = len;
+      spans[i] = ((long) pos << 32) | (len & 0xFFFFFFFFL);
       pos += len;
     }
     if (pos != bytes.length) {
       throw new IllegalArgumentException("Trailing bytes in batch frame");
     }
     for (int i = 0; i < count; i++) {
-      int start = offsets[i];
-      consumer.accept(new WireFrame(Arrays.copyOfRange(bytes, start, start + lengths[i])));
+      long span = spans[i];
+      int start = (int) (span >>> 32);
+      int len = (int) span;
+      consumer.accept(new WireFrame(Arrays.copyOfRange(bytes, start, start + len)));
     }
   }
 
@@ -682,19 +682,17 @@ public final class WireCodec {
 
   /**
    * Reads a sync frame's origin instance after a matched tenant field, returning
-   * {@code peerInstanceId} without allocation when the wire bytes match {@code peerInstanceField}.
+   * {@code peerInstanceId} without allocation when the wire bytes match its ASCII encoding.
    *
    * @param frame             the sync frame whose tenant field already matched
    * @param tenantFieldLength byte length of the pre-encoded tenant field
    * @param peerInstanceId    expected peer instance id from call metadata, or {@code null}
-   * @param peerInstanceField pre-encoded wire bytes for {@code peerInstanceId}, or {@code null}
    * @return the origin instance id, or {@code null} when the frame carries none
    */
   public static @Nullable String syncOriginInstance(
     WireFrame frame,
     int tenantFieldLength,
-    @Nullable String peerInstanceId,
-    byte@Nullable [] peerInstanceField
+    @Nullable String peerInstanceId
   ) {
     byte[] bytes = frame.bytes();
     int originStart = 1 + tenantFieldLength;
@@ -704,18 +702,8 @@ public final class WireCodec {
     if (bytes[originStart] == 0) {
       return null;
     }
-    if (peerInstanceId != null) {
-      if (peerInstanceField != null) {
-        int originEnd = originStart + peerInstanceField.length;
-        if (
-          originEnd <= bytes.length &&
-          Arrays.equals(bytes, originStart, originEnd, peerInstanceField, 0, peerInstanceField.length)
-        ) {
-          return peerInstanceId;
-        }
-      } else if (matchesAsciiNullableString(bytes, originStart, peerInstanceId)) {
-        return peerInstanceId;
-      }
+    if (peerInstanceId != null && matchesAsciiNullableString(bytes, originStart, peerInstanceId)) {
+      return peerInstanceId;
     }
     return new ByteReader(bytes, originStart).readNullableString();
   }

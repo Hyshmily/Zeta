@@ -44,6 +44,13 @@ class FixedWorkerDiscoveryTest implements WorkerDiscoveryContract {
       new WorkerEndpoint("::1", 9090),
       new WorkerEndpoint("::1", 9091)
     );
+
+    FixedWorkerDiscovery customPort = new FixedWorkerDiscovery(List.of("worker-a", "[::1]", "worker-b:9099"), 19090);
+    assertThat(customPort.resolve()).containsExactly(
+      new WorkerEndpoint("worker-a", 19090),
+      new WorkerEndpoint("::1", 19090),
+      new WorkerEndpoint("worker-b", 9099)
+    );
   }
 
   @Test

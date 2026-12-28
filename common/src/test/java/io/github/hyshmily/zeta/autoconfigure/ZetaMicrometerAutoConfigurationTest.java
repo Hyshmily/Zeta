@@ -141,13 +141,16 @@ class ZetaMicrometerAutoConfigurationTest {
   }
 
   @Test
-  void cacheMeterBinderRegistersNormalizedZetaCacheMeters() {
+  void cacheMeterBinderRegistersNormalizedZetaCacheMetersAndSkipsDuplicateRegistration() {
     Cache<String, CacheEntry> cache = Caffeine.newBuilder().recordStats().build();
     cache.put("a", plainEntry("v"));
     assertThat(cache.getIfPresent("a")).isNotNull();
     assertThat(cache.getIfPresent("missing")).isNull();
 
-    config.zetaCacheMetrics(cacheProvider(cache)).bindTo(registry);
+    MeterBinder binder = config.zetaCacheMetrics(cacheProvider(cache), empty(HotKeyCache.class));
+    binder.bindTo(registry);
+    // Re-binding the same registry (as zetaLateMetrics does after MeterRegistryPostProcessor) is a silent no-op.
+    binder.bindTo(registry);
 
     assertThat(registry.find("zeta.cache.requests").tag("result", "hit").functionCounter().count()).isEqualTo(1.0d);
     assertThat(registry.find("zeta.cache.requests").tag("result", "miss").functionCounter().count()).isEqualTo(1.0d);
@@ -158,6 +161,52 @@ class ZetaMicrometerAutoConfigurationTest {
       assertThat(meter.getId().getDescription()).isNotBlank();
       assertThat(meter.getId().getBaseUnit()).isNotBlank();
     });
+  }
+
+  @Test
+  void cacheMeterBinderPrefersHotKeyCacheRequestStatsOverRawCaffeineStats() {
+    ZetaCacheProperties props = new ZetaCacheProperties();
+    ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
+    HeavyKeeper keeper = new HeavyKeeper(16, 64, 2, 0.92d, 1, 8, 2, true);
+    HotKeyDetector detector = new HotKeyDetector(keeper);
+    Cache<String, CacheEntry> cache = Caffeine.newBuilder().recordStats().build();
+    EntryLifecycle lifecycle = new EntryLifecycle(cache, props);
+    KeyPolicyStore policies = new KeyPolicyStore(props, new ZetaWarmProperties());
+    CircuitBreakerRegistry breakers = new CircuitBreakerRegistry(new ZetaCircuitBreakerProperties(), 4, policies);
+    SingleFlight singleFlight = new SingleFlight(16, 5000, 3000, Runnable::run, Runnable::run, breakers);
+    BackgroundReloader reloader = new BackgroundReloader(Runnable::run, Runnable::run, 1_000L, breakers);
+    BackgroundRefresher refresher = new DefaultBackgroundRefresher(cache, reloader, lifecycle, 4);
+    AccessCounter counter = new AccessCounter(detector, null, scheduler, 50L, 500L);
+    BroadcastBuffer buffer = new BroadcastBuffer(scheduler, null, 50L, Runnable::run);
+    HotKeyCache hotKeyCache = new HotKeyCache(
+      cache,
+      singleFlight,
+      lifecycle,
+      refresher,
+      counter,
+      buffer,
+      fixedClock(),
+      policies::resolveTtl
+    );
+    try {
+      // Quiet peek misses touch Caffeine without inflating request-level misses.
+      assertThat(hotKeyCache.<String>peek("quiet-1")).isNull();
+      assertThat(hotKeyCache.<String>peek("quiet-2")).isNull();
+      assertThat(hotKeyCache.<String>getIfPresent("req-miss", false)).isNull();
+      hotKeyCache.put("req-hit", "val", 60_000L, 0L, false, false);
+      assertThat(hotKeyCache.<String>getIfPresent("req-hit", false)).isEqualTo("val");
+
+      config.zetaCacheMetrics(cacheProvider(cache), providerOf(HotKeyCache.class, hotKeyCache)).bindTo(registry);
+
+      assertCounter("zeta.cache.requests", "result", "hit", 1.0d);
+      assertCounter("zeta.cache.requests", "result", "miss", 1.0d);
+    } finally {
+      buffer.destroy();
+      counter.destroy();
+      singleFlight.close();
+      breakers.close();
+      scheduler.shutdownNow();
+    }
   }
 
   @Test
@@ -375,7 +424,7 @@ class ZetaMicrometerAutoConfigurationTest {
     AccessCounter counter = new AccessCounter(detector, null, scheduler, 50L, 500L);
     BroadcastBuffer buffer = new BroadcastBuffer(scheduler, null, 50L, Runnable::run);
 
-    config.zetaCacheMetrics(cacheProvider(cache)).bindTo(registry);
+    config.zetaCacheMetrics(cacheProvider(cache), empty(HotKeyCache.class)).bindTo(registry);
     config
       .zetaCustomMetrics(
         providerOf(TopK.class, keeper),

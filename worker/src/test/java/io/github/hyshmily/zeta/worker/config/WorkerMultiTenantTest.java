@@ -18,6 +18,10 @@ package io.github.hyshmily.zeta.worker.config;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.heat.DecisionKind;
 import io.github.hyshmily.zeta.heat.WorkerDecision;
@@ -44,6 +48,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -119,11 +124,11 @@ class WorkerMultiTenantTest {
       zeta:
         transport:
           auth-tokens:
-            - "orders-rotated"
+            - "orders-tok"
         worker:
           defaults:
-            hot-qps: 20
-            cool-after: 2s
+            hot-qps: 5
+            cool-after: 1s
       """,
       StandardCharsets.UTF_8
     );
@@ -131,11 +136,8 @@ class WorkerMultiTenantTest {
     runner("epoch-mt")
       .withPropertyValues(
         "zeta.app-name=" + ZetaAppProperties.DEFAULT_APP_NAME,
-        "zeta.worker.tenants.orders.auth-tokens[0]=orders-tok",
         "zeta.worker.tenants.orders.rules-file=" + ordersRules,
         "zeta.worker.tenants.orders.max-hot-keys=16",
-        "zeta.worker.tenants.orders.defaults.hot-qps=5",
-        "zeta.worker.tenants.orders.defaults.cool-after=1s",
         "zeta.worker.tenants.cart.defaults.hot-qps=2",
         "zeta.worker.tenants.cart.defaults.cool-qps=1",
         "zeta.worker.tenants.cart.defaults.cool-for=10s"
@@ -147,6 +149,7 @@ class WorkerMultiTenantTest {
         MeterRegistry meters = context.getBean(MeterRegistry.class);
         ZetaWorkerEndpoint endpoint = context.getBean(ZetaWorkerEndpoint.class);
 
+        // Per-tenant rules-file loads initial auth tokens and rules at cold start.
         assertThat(server.tenants()).containsExactlyInAnyOrder("orders", "cart");
         assertThat(server.verifyAuthToken("orders", "orders-tok")).isTrue();
         assertThat(server.verifyAuthToken("orders", "shared-tok")).isFalse();
@@ -159,10 +162,11 @@ class WorkerMultiTenantTest {
         assertThat(orders.reloader().sourcePath()).isEqualTo(ordersRules.toAbsolutePath().normalize());
         assertThat(cart.reloader().sourcePath()).isNull();
 
-        // Verify inherited maxHotKeys and overridden defaults.
+        // Verify inherited maxHotKeys, cold-started file rules (reloadCount == 0), and inline cart overrides.
         assertThat(orders.settings().maxHotKeys()).isEqualTo(16);
         assertThat(cart.settings().maxHotKeys()).isEqualTo(64);
         assertThat(orders.settings().ruleSet().defaultRule().hotCount()).isEqualTo(5L);
+        assertThat(orders.rules().reloadCount()).isZero();
         assertThat(cart.settings().ruleSet().defaultRule().hotCount()).isEqualTo(2L);
 
         // Verify per-tenant app tags across detection and session meters.
@@ -215,8 +219,23 @@ class WorkerMultiTenantTest {
         assertThat(endpoint.info("cart", "shared-key", null)).containsEntry("hot", true);
 
         // Tenant reload updates only orders' rules and auth tokens.
+        Files.writeString(
+          ordersRules,
+          """
+          zeta:
+            transport:
+              auth-tokens:
+                - "orders-rotated"
+            worker:
+              defaults:
+                hot-qps: 20
+                cool-after: 2s
+          """,
+          StandardCharsets.UTF_8
+        );
         Map<String, Object> reloaded = endpoint.reload("orders", "orders-tok");
         assertThat(reloaded).containsEntry("appName", "orders").containsEntry("reloaded", true);
+        assertThat(orders.rules().ruleSet().defaultRule().hotCount()).isEqualTo(20L);
         assertThat(server.verifyAuthToken("orders", "orders-rotated")).isTrue();
         assertThat(server.verifyAuthToken("orders", "orders-tok")).isFalse();
         assertThat(server.verifyAuthToken("cart", "shared-tok")).isTrue();
@@ -224,6 +243,143 @@ class WorkerMultiTenantTest {
           InvalidEndpointRequestException.class
         );
       });
+  }
+
+  @Test
+  void loadsSingleTenantExplicitRulesFileAtStartupAndFailsFastOnInvalidFile() throws IOException {
+    Path validRules = tempDir.resolve("single-rules.yml");
+    Files.writeString(
+      validRules,
+      """
+      zeta:
+        transport:
+          auth-tokens:
+            - "single-file-tok"
+        worker:
+          defaults:
+            hot-qps: 7
+            cool-after: 2s
+          rules:
+            - id: sku
+              match: "sku:*"
+              hot-qps: 3
+              cool-after: 2s
+      """,
+      StandardCharsets.UTF_8
+    );
+
+    runner("epoch-single-file")
+      .withPropertyValues("zeta.app-name=catalog", "zeta.worker.rules-file=" + validRules)
+      .run(context -> {
+        assertThat(context).hasNotFailed();
+        GrpcWorkerServer server = context.getBean(GrpcWorkerServer.class);
+        TenantRuntime runtime = context.getBean(TenantRuntimes.class).sole();
+        ZetaWorkerEndpoint endpoint = context.getBean(ZetaWorkerEndpoint.class);
+
+        assertThat(runtime.settings().ruleSet().defaultRule().hotCount()).isEqualTo(7L);
+        assertThat(runtime.rules().ruleCount()).isEqualTo(1);
+        assertThat(runtime.rules().reloadCount()).isZero();
+        assertThat(server.verifyAuthToken("single-file-tok")).isTrue();
+        assertThat(server.verifyAuthToken("shared-tok")).isFalse();
+        assertThat(endpoint.reload(null, "single-file-tok")).containsEntry("reloaded", false);
+      });
+
+    Path invalidRules = tempDir.resolve("invalid-rules.yml");
+    Files.writeString(invalidRules, "zeta:\n  worker:\n    defaults:\n      hot-qps: 0\n", StandardCharsets.UTF_8);
+    runner("epoch-single-invalid")
+      .withPropertyValues("zeta.app-name=catalog", "zeta.worker.rules-file=" + invalidRules)
+      .run(context -> {
+        assertThat(context).hasFailed();
+        assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(IllegalStateException.class);
+      });
+
+    Path identityWithoutMtls = tempDir.resolve("identity-no-mtls.yml");
+    Files.writeString(
+      identityWithoutMtls,
+      """
+      zeta:
+        transport:
+          tls:
+            allowed-client-identities:
+              - "dns:app.svc"
+      """,
+      StandardCharsets.UTF_8
+    );
+    runner("epoch-single-mtls-fail")
+      .withPropertyValues("zeta.app-name=catalog", "zeta.worker.rules-file=" + identityWithoutMtls)
+      .run(context -> {
+        assertThat(context).hasFailed();
+        assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(IllegalStateException.class);
+      });
+
+    Path missingRules = tempDir.resolve("missing-rules.yml");
+    runner("epoch-single-missing")
+      .withPropertyValues("zeta.app-name=catalog", "zeta.worker.rules-file=" + missingRules)
+      .run(context -> {
+        assertThat(context).hasNotFailed();
+        TenantRuntime runtime = context.getBean(TenantRuntimes.class).sole();
+        assertThat(runtime.settings().ruleSet().defaultRule().hotCount()).isEqualTo(10L);
+        assertThat(runtime.reloader().sourcePath()).isEqualTo(missingRules.toAbsolutePath().normalize());
+      });
+  }
+
+  @Test
+  void warnsOnlyForUnprotectedMultiTenantMtlsTenants() {
+    Logger logger = (Logger) LoggerFactory.getLogger(WorkerAutoConfiguration.class);
+    String ownerThread = Thread.currentThread().getName();
+    List<String> warnings = new CopyOnWriteArrayList<>();
+    AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+      @Override
+      protected void append(ILoggingEvent event) {
+        if (ownerThread.equals(event.getThreadName()) && event.getLevel().isGreaterOrEqual(Level.WARN)) {
+          warnings.add(event.getFormattedMessage());
+        }
+      }
+    };
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      Map<String, GrpcWorkerServer.TenantAccess> sharedTokensNoAllowlist = Map.of(
+        "orders",
+        new GrpcWorkerServer.TenantAccess(List.of("shared"), List.of()),
+        "cart",
+        new GrpcWorkerServer.TenantAccess(List.of("shared"), List.of())
+      );
+      WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.warnUnprotectedMultiTenantMtls(
+        sharedTokensNoAllowlist,
+        true
+      );
+      assertThat(warnings).hasSize(1);
+      assertThat(warnings.get(0)).contains("orders", "cart").contains("allowed-client-identities");
+
+      warnings.clear();
+      WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.warnUnprotectedMultiTenantMtls(
+        sharedTokensNoAllowlist,
+        false
+      );
+      assertThat(warnings).isEmpty();
+
+      Map<String, GrpcWorkerServer.TenantAccess> distinctTokens = Map.of(
+        "orders",
+        new GrpcWorkerServer.TenantAccess(List.of("tok-orders", "tok-orders"), List.of()),
+        "cart",
+        new GrpcWorkerServer.TenantAccess(List.of("tok-cart"), List.of())
+      );
+      WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.warnUnprotectedMultiTenantMtls(distinctTokens, true);
+      assertThat(warnings).isEmpty();
+
+      Map<String, GrpcWorkerServer.TenantAccess> allowlisted = Map.of(
+        "orders",
+        new GrpcWorkerServer.TenantAccess(List.of(), List.of("dns:orders.svc")),
+        "cart",
+        new GrpcWorkerServer.TenantAccess(List.of(), List.of("uri:spiffe://cluster.local/ns/cart/sa/app"))
+      );
+      WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.warnUnprotectedMultiTenantMtls(allowlisted, true);
+      assertThat(warnings).isEmpty();
+    } finally {
+      logger.detachAppender(appender);
+      appender.stop();
+    }
   }
 
   private static final class RecordingObserver extends ServerCallStreamObserver<WireFrame> {

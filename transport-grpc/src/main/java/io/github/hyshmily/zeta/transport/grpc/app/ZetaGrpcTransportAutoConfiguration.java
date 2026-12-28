@@ -90,7 +90,7 @@ public class ZetaGrpcTransportAutoConfiguration {
   /** Creates a discovery resolver from a {@code discovery://} URI without coupling the outer class to Spring Cloud. */
   @FunctionalInterface
   interface DiscoveryClientFactory {
-    WorkerDiscovery create(String uri);
+    WorkerDiscovery create(String uri, int defaultPort);
   }
 
   /** Creates the default discovery resolver from {@code zeta.workers} unless overridden. */
@@ -98,9 +98,11 @@ public class ZetaGrpcTransportAutoConfiguration {
   @ConditionalOnMissingBean(WorkerDiscovery.class)
   public WorkerDiscovery zetaWorkerDiscovery(
     ZetaAppProperties appProperties,
+    TransportProperties transport,
     ObjectProvider<DiscoveryClientFactory> discoveryClientFactories
   ) {
-    return resolveDiscovery(appProperties.getWorkers(), discoveryClientFactories::getIfAvailable);
+    int defaultPort = transport.getPort() > 0 ? transport.getPort() : TransportProperties.DEFAULT_PORT;
+    return resolveDiscovery(appProperties.getWorkers(), defaultPort, discoveryClientFactories::getIfAvailable);
   }
 
   /**
@@ -201,6 +203,7 @@ public class ZetaGrpcTransportAutoConfiguration {
    */
   private static WorkerDiscovery resolveDiscovery(
     List<String> workers,
+    int defaultPort,
     Supplier<@Nullable DiscoveryClientFactory> discoveryClientLookup
   ) {
     if (workers == null || workers.isEmpty()) {
@@ -243,11 +246,11 @@ public class ZetaGrpcTransportAutoConfiguration {
               "' requires org.springframework.cloud:spring-cloud-commons on the classpath and a DiscoveryClient bean."
           );
         }
-        return factory.create(dynamicEntry);
+        return factory.create(dynamicEntry, defaultPort);
       }
-      return DnsWorkerDiscovery.fromUri(dynamicEntry);
+      return DnsWorkerDiscovery.fromUri(dynamicEntry, defaultPort);
     }
-    return new FixedWorkerDiscovery(workers);
+    return new FixedWorkerDiscovery(workers, defaultPort);
   }
 
   private static boolean startsWithScheme(String value, String scheme) {
@@ -266,7 +269,7 @@ public class ZetaGrpcTransportAutoConfiguration {
     DiscoveryClientFactory zetaDiscoveryClientFactory(
       ObjectProvider<org.springframework.cloud.client.discovery.DiscoveryClient> clients
     ) {
-      return uri -> {
+      return (uri, defaultPort) -> {
         org.springframework.cloud.client.discovery.DiscoveryClient client = clients.getIfAvailable();
         if (client == null) {
           throw new IllegalStateException(
@@ -275,7 +278,7 @@ public class ZetaGrpcTransportAutoConfiguration {
               "' requires a Spring Cloud DiscoveryClient bean, but none is registered in the context."
           );
         }
-        return DiscoveryClientWorkerDiscovery.fromUri(uri, client);
+        return DiscoveryClientWorkerDiscovery.fromUri(uri, client, defaultPort);
       };
     }
 

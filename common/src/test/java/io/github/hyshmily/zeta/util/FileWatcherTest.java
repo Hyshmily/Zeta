@@ -195,6 +195,36 @@ class FileWatcherTest {
   }
 
   @Test
+  void seededWatcherFiresImmediatelyForFileCreatedOrEditedBeforeStart() throws Exception {
+    Path missing = dir.resolve("late-rules.yml");
+    Files.writeString(missing, "v1", StandardCharsets.UTF_8);
+    AtomicInteger arrived = new AtomicInteger();
+    try (FileWatcher watcher = FileWatcher.seeded("seeded-missing", List.of(missing), arrived::incrementAndGet, null)) {
+      watcher.start();
+      Await.until(() -> arrived.get() == 1, Duration.ofSeconds(5));
+    }
+
+    Path modified = dir.resolve("edited-rules.yml");
+    byte[] initialBytes = "v1".getBytes(StandardCharsets.UTF_8);
+    byte[] seed = FileWatcher.fingerprint(modified, initialBytes);
+    Files.writeString(modified, "v1", StandardCharsets.UTF_8);
+    AtomicInteger unchanged = new AtomicInteger();
+    try (FileWatcher watcher = FileWatcher.seeded("seeded-same", List.of(modified), unchanged::incrementAndGet, seed)) {
+      watcher.start();
+      assertNoCallbackWithin(unchanged, 0, 250L);
+    }
+
+    Files.writeString(modified, "v2", StandardCharsets.UTF_8);
+    AtomicInteger changed = new AtomicInteger();
+    try (
+      FileWatcher watcher = FileWatcher.seeded("seeded-changed", List.of(modified), changed::incrementAndGet, seed)
+    ) {
+      watcher.start();
+      Await.until(() -> changed.get() == 1, Duration.ofSeconds(5));
+    }
+  }
+
+  @Test
   void closeWithoutStartIsIdempotent() throws IOException {
     Path file = dir.resolve("cert.pem");
     FileWatcher watcher = new FileWatcher("unstarted", List.of(file), () -> {});

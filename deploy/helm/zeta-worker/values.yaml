@@ -1,43 +1,81 @@
+# Default values for the zeta-worker Helm chart; override via `-f` or `--set`.
+# zeta-worker Helm Chart 默认值配置；部署时可通过 `-f` 或 `--set` 覆盖。
+
+# Worker StatefulSet replica count (use >= 2 in production for high availability and PDB tolerance).
+# Worker StatefulSet 副本数（生产环境建议 >= 2，以保障高可用并满足 PodDisruptionBudget 容忍度）。
 replicaCount: 2
 
+# Worker container image repository, pull policy, and tag.
+# Worker 容器镜像仓库地址、拉取策略与标签配置。
 image:
   repository: ghcr.io/hyshmily/zeta-worker
   pullPolicy: IfNotPresent
   # Defaults to .Chart.AppVersion when empty.
+  # 留空时默认使用 Chart.yaml 中的 .Chart.AppVersion。
   tag: ""
 
+# Optional Helm release name overrides (truncates to 63 chars).
+# 可选的 Helm Release 名称覆盖（自动截断至 63 个字符以内）。
 nameOverride: ""
 fullnameOverride: ""
 
+# Single-tenant application name matching every App's zeta.app-name; keep "default" when configuring `tenants`.
+# 单租户模式下的应用名，须与所有 App 的 zeta.app-name 一致；使用 `tenants` 多租户模式时保持 "default"。
 appName: default
+# Wait duration after broadcasting the draining heartbeat before closing gRPC streams on graceful shutdown.
+# 优雅停机广播 draining 心跳后、正式关闭 gRPC 流之前的引流等待时长。
 shutdownDrainDelay: 3s
 
+# Optional shared bearer-token authentication sourced from an existing Kubernetes Secret.
+# 可选的共享鉴权 Token 配置，从已存在的 Kubernetes Secret 中挂载注入。
 auth:
+  # Secret name containing auth token keys (leave empty to disable Secret-based token auth).
+  # 存放鉴权 Token 的 Secret 名称（留空则不从 Secret 注入鉴权 Token）。
   existingSecret: ""
+  # Primary Secret key mounted as ZETA_TRANSPORT_AUTH_TOKENS_0.
+  # 主 Token 键名，挂载为环境变量 ZETA_TRANSPORT_AUTH_TOKENS_0。
   secretKey: auth-token
-  # Optional second secret key mounted as ZETA_TRANSPORT_AUTH_TOKENS_1 for zero-downtime rotation.
+  # Optional second Secret key mounted as ZETA_TRANSPORT_AUTH_TOKENS_1 for zero-downtime dual-active rotation.
+  # 可选的第二个 Secret 键名，挂载为 ZETA_TRANSPORT_AUTH_TOKENS_1，用于双活零停机 Token 轮换。
   secondarySecretKey: ""
 
+# Transport TLS / mTLS settings for the gRPC stream port (9090).
+# gRPC 流端口（9090）的传输层 TLS / mTLS 加密配置。
 tls:
   enabled: false
+  # Existing Kubernetes Secret with tls.crt and tls.key (mounted read-only at /etc/zeta/tls when `bundle` is empty).
+  # 已有 TLS Secret 名称（含 tls.crt 与 tls.key；未设置 `bundle` 时以只读方式挂载至 /etc/zeta/tls）。
   existingSecret: ""
-  # Optional CA bundle key inside existingSecret (mounted as ZETA_TRANSPORT_TLS_TRUST_CERT for mTLS).
+  # Optional CA bundle key inside existingSecret (mounted as ZETA_TRANSPORT_TLS_TRUST_CERT to enforce mTLS).
+  # 可选的 CA 证书包键名（位于 existingSecret 内，挂载为 ZETA_TRANSPORT_TLS_TRUST_CERT 以启用 mTLS 客户端校验证书）。
   trustCertKey: ""
+  # Optional allowed client certificate identities (DNS/URI SAN or CN) for mTLS (inherited by tenants without overrides).
+  # 可选的 mTLS 允许客户端证书身份白名单（DNS/URI SAN 或 CN），未单独覆盖的租户将继承此列表。
+  allowedClientIdentities: []
   # Optional Spring Boot SslBundles name (mutually exclusive with PEM files / existingSecret mount).
+  # 可选的 Spring Boot SslBundles 名称（与 PEM 文件 / existingSecret 挂载方式互斥）。
   bundle: ""
+  # Automatically hot-reload TLS certificates when mounted PEM files or SSL bundles rotate.
+  # 当挂载的 PEM 证书文件或 SSL Bundle 轮换更新时自动热加载 TLS 证书。
   reload: true
 
-# Optional multi-tenant map rendered under zeta.worker.tenants in application.yml.
+# Optional multi-tenant map rendered under zeta.worker.tenants in the ConfigMap application.yml.
+# 可选的多租户配置映射，渲染到 ConfigMap application.yml 的 zeta.worker.tenants 字段下。
 tenants: {}
 
 # Optional single-tenant map rendered under zeta.worker, or list rendered under zeta.worker.rules.
+# 可选的单租户规则配置：传入映射时渲染到 zeta.worker 下，传入列表时渲染到 zeta.worker.rules 下。
 rules: {}
 
+# Per-replica PVC persisting /var/lib/zeta/epoch so Worker epoch stays strictly monotonic across restarts.
+# 每个副本独立的 PVC 持久化配置，用于保存 /var/lib/zeta/epoch，确保 Worker 重启后 epoch 严格单调递增。
 persistence:
   enabled: true
   size: 1Gi
   storageClassName: ""
 
+# Container CPU/memory requests and memory limit (sized for JVM heap 65% + Netty direct memory 256m).
+# 容器 CPU/内存请求与内存上限（按 JVM 堆上限 65% + Netty 直接内存 256m 预留空间）。
 resources:
   requests:
     cpu: 500m
@@ -46,6 +84,7 @@ resources:
     memory: 2Gi
 
 # Pod Security Standards (restricted) defaults matching worker/kubernetes.yaml.
+# 符合 Pod Security Standards（restricted）基线的默认安全上下文，与 worker/kubernetes.yaml 保持一致。
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001
@@ -54,6 +93,8 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
+# Container-level hardening: read-only rootfs, no privilege escalation, and all Linux capabilities dropped.
+# 容器级安全加固：只读根文件系统、禁止提权，并移除全部 Linux Capabilities。
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
@@ -61,29 +102,48 @@ securityContext:
     drop:
       - ALL
 
+# PodDisruptionBudget keeping at least `minAvailable` Workers running during voluntary node drains or upgrades.
+# PodDisruptionBudget 配置，在主动节点驱逐或滚动升级期间至少保留 `minAvailable` 个可用 Worker。
 pdb:
   enabled: true
   minAvailable: 1
 
+# Extra annotations appended to the Worker Pod template metadata.
+# 追加到 Worker Pod 模板 metadata.annotations 的额外注解。
 podAnnotations: {}
 
+# Optional nodeSelector constraints for scheduling Worker Pods.
+# 可选的节点选择器，用于约束 Worker Pod 的调度目标节点。
 nodeSelector: {}
 
+# Optional tolerations for scheduling Worker Pods onto tainted nodes.
+# 可选的污点容忍配置，用于允许 Worker Pod 调度至带污点的节点。
 tolerations: []
 
+# Pod termination grace period (must exceed preStopSleepSeconds + shutdownDrainDelay + 15s Spring shutdown).
+# Pod 终止宽限期（须大于 preStopSleepSeconds + shutdownDrainDelay + Spring 15s 停机阶段超时）。
 terminationGracePeriodSeconds: 45
 
+# preStop hook sleep duration giving CoreDNS/EndpointSlices time to drop the Pod before draining streams.
+# preStop 钩子休眠秒数，在开始排空 gRPC 流之前为 CoreDNS/EndpointSlices 摘除端点留出传播时间。
 preStopSleepSeconds: 5
 
+# Ingress NetworkPolicy restricting gRPC port 9090 to Apps and Actuator port 8080 to the monitoring namespace.
+# 入站 NetworkPolicy 配置：限制 gRPC 9090 端口仅对业务 App 开放，Actuator 8080 端口仅对监控命名空间开放。
 networkPolicy:
   enabled: true
   monitoringNamespace: monitoring
   # Optional namespaceSelector rendered on port 9090 ingress for cross-namespace Apps.
+  # 可选的 namespaceSelector，渲染到 9090 端口入站规则中以放行跨命名空间的 App 访问。
   appNamespaceSelector: {}
 
+# Optional Prometheus Operator ServiceMonitor scraping /actuator/prometheus on management port 8080.
+# 可选的 Prometheus Operator ServiceMonitor，用于采集管理端口 8080 上的 /actuator/prometheus 指标。
 serviceMonitor:
   enabled: false
   interval: 15s
   labels: {}
 
+# Extra environment variables appended verbatim to the Worker container spec.
+# 原样追加到 Worker 容器环境变量列表中的额外配置项。
 extraEnv: []

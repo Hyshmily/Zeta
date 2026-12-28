@@ -63,16 +63,25 @@ class GrpcWorkerServerMultiTenantTest {
 
   @Test
   void rejectsInvalidTenantConfigurationMaps() {
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, Map.of(), null, null)).isInstanceOf(
+    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, null, null, Map.of())).isInstanceOf(
       IllegalArgumentException.class
     );
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, Map.of("  ", List.of("t")), null, null)).isInstanceOf(
-      IllegalArgumentException.class
-    );
-    Map<String, List<String>> nullTokens = new HashMap<>();
-    nullTokens.put("order", null);
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, nullTokens, null, null)).isInstanceOf(
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        0,
+        TUNING,
+        null,
+        null,
+        Map.of("  ", new GrpcWorkerServer.TenantAccess(List.of("t"), List.of()))
+      )
+    ).isInstanceOf(IllegalArgumentException.class);
+    Map<String, GrpcWorkerServer.TenantAccess> nullAccess = new HashMap<>();
+    nullAccess.put("order", null);
+    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, null, null, nullAccess)).isInstanceOf(
       NullPointerException.class
+    );
+    assertThatThrownBy(() -> new GrpcWorkerServer.TenantAccess(null, List.of())).isInstanceOf(
+      IllegalStateException.class
     );
     assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, "   ")).isInstanceOf(IllegalArgumentException.class);
   }
@@ -102,6 +111,10 @@ class GrpcWorkerServerMultiTenantTest {
       );
       assertThatThrownBy(() -> server.updateAuthTokens(List.of("a"))).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() -> server.verifyAuthToken("a")).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() -> server.updateAllowedClientIdentities(List.of("cn:a"))).isInstanceOf(
+        IllegalStateException.class
+      );
+      assertThatThrownBy(() -> server.verifyClientCertificate(null)).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() -> server.sessions("missing")).isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() ->
         server.broadcast("missing", new WireFrame(new byte[] { WireFrame.TAG_DECISION, 1 }))

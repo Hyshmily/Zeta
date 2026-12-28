@@ -1,3 +1,5 @@
+[← Home](README.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Testing](docs/TESTING.md) · [PR Template](.github/PULL_REQUEST_TEMPLATE.md)
+
 # Contributing to Zeta
 
 Thank you for contributing to Zeta. By participating in this project, you agree to abide by the [Code of Conduct](CODE_OF_CONDUCT.md). This guide covers repository layout, environment setup, local verification, coding conventions, and the pull request workflow.
@@ -25,8 +27,9 @@ Thank you for contributing to Zeta. By participating in this project, you agree 
 | `testing/coverage-report`    | Aggregated JaCoCo coverage report (`testing/coverage-report/target/site/jacoco-aggregate/`)   |
 | `benchmark`                  | JMH microbenchmarks, JOL object-layout audit, and 9-scenario offline `DetectionAccuracyAudit` |
 | `deploy/`                    | Helm chart (`deploy/helm/zeta-worker/`) and Prometheus/Grafana observability manifests        |
+| `examples/`                  | Runnable `standalone`, `cluster-compose`, and `worker-nacos` sample applications              |
 | `scripts/`                   | Stdlib-only Python harness scripts and repository-contract tests                              |
-| `docs/`                      | Bilingual configuration, monitoring, deployment, testing, and design documentation            |
+| `docs/`                      | Bilingual API, extensions, config, monitoring, deploy, testing, and design documentation      |
 
 ## Build and Verification
 
@@ -75,7 +78,7 @@ Use AssertJ for assertions, deterministic helpers from `testing/testkit` (`Virtu
 - **Present-tense source comments**: source comments state current contracts and invariants; rationale, failure history, and reversals live in `docs/design/*.md` (indexed by [docs/design-decisions.md](docs/design-decisions.md)).
 - **Concurrency annotations**: guard locked fields with `@GuardedBy("<lock>")`.
 - **Naming**: keep names short, exact, and domain-oriented (avoid `*Manager`, `*Handler`, `*Helper`, `*Util`, and `*Impl` on single implementations).
-- **Documentation & metadata sync**: any change to `@ConfigurationProperties` updates the module's `META-INF/additional-spring-configuration-metadata.json` and both [docs/CONFIG.md](docs/CONFIG.md) and [docs/CONFIG.zh.md](docs/CONFIG.zh.md). Any change to endpoints or Micrometer meters updates both [docs/MONITOR.md](docs/MONITOR.md) and [docs/MONITOR.zh.md](docs/MONITOR.zh.md). Any change to deployment, packaging, or upgrade steps updates both [docs/DEPLOY.md](docs/DEPLOY.md) and [docs/DEPLOY.zh.md](docs/DEPLOY.zh.md). Keep English and Chinese counterparts semantically aligned.
+- **Documentation & metadata sync**: any change to public APIs or annotations updates [docs/API.md](docs/API.md) + [docs/API.zh.md](docs/API.zh.md) (and [docs/EXTENSIONS.md](docs/EXTENSIONS.md) + [docs/EXTENSIONS.zh.md](docs/EXTENSIONS.zh.md) for listeners, policies, customizers, discovery SPI, or test helpers). Any change to `@ConfigurationProperties` updates the module's `META-INF/additional-spring-configuration-metadata.json` and both [docs/CONFIG.md](docs/CONFIG.md) and [docs/CONFIG.zh.md](docs/CONFIG.zh.md). Any change to endpoints or Micrometer meters updates both [docs/MONITOR.md](docs/MONITOR.md) and [docs/MONITOR.zh.md](docs/MONITOR.zh.md). Any change to deployment, packaging, or upgrade steps updates both [docs/DEPLOY.md](docs/DEPLOY.md) and [docs/DEPLOY.zh.md](docs/DEPLOY.zh.md). Keep English and Chinese counterparts semantically aligned.
 - **Domain terms**: update [CONTEXT.md](CONTEXT.md) when introducing or clarifying a domain concept.
 
 ## Pull Request Process
@@ -83,7 +86,7 @@ Use AssertJ for assertions, deterministic helpers from `testing/testkit` (`Virtu
 1. For large public API, configuration, wire protocol (`WireCodec`), or architectural changes, open an issue first to align on design before writing code.
 2. Keep pull requests focused on a single concern; avoid unrelated formatting churn.
 3. Run the narrowest covering Maven tests, `npx prettier --check .`, and `python3 -m unittest discover -s scripts -p "test_*.py" -v` when touching scripts, workflows, POMs, metadata, wire fixtures, packaging, or docs.
-4. Fill out the pull request template with what changed, why, linked issues (`Closes #<id>`), any breaking changes, and the exact verification commands run.
+4. Fill out the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) with what changed, why, linked issues (`Closes #<id>`), any breaking changes, and the exact verification commands run.
 5. For security vulnerabilities, **do not** open a public issue or pull request — follow [SECURITY.md](SECURITY.md).
 
 ## License

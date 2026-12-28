@@ -621,10 +621,11 @@ and `@Valid` on its `dns` block, plus the address and port checks `FixedWorkerDi
 them a port of `0`, an unbracketed IPv6 literal or a blank endpoint survived binding and failed
 later in the transport, or silently used a value the operator never saw accepted. The validation is
 at the configuration boundary, so the transport and tuning code may assume the values are in range.
-Static helpers on `TransportProperties` (`normalizeAuthTokens`, `areAuthTokensValid`,
-`requireNormalizedAuthTokens`) let Worker and transport validators check token lists directly
-without allocating a throwaway `TransportProperties` probe instance.
-Owner: `TransportProperties`.
+Static helpers on `TransportProperties` (`areAuthTokensValid`, `requireNormalizedAuthTokens`,
+`areAllowedClientIdentitiesValid`, `requireNormalizedClientIdentities`) let Worker and transport
+validators check token and client-identity lists directly in a single fail-closed pass without
+allocating a throwaway `TransportProperties` probe instance.
+Owner: `TransportProperties`, `ClientIdentityMatcher`.
 
 **Exception filter class names are resolved at the boundary.** `CircuitBreaker` used to skip an
 unloadable `include-exceptions` / `exclude-exceptions` entry with a WARN; one misspelled class name
@@ -1087,16 +1088,32 @@ collectible. Without it, a queue-depth alert disappears exactly when the process
 pressure and the backlog is most likely. Owner: `WorkerAutoConfiguration.workerDetectionMeterBinder`,
 `WorkerDetectionMetrics.bindMeters`.
 
-**Registration is completed after singleton creation, through the registered binder beans.** A
+**Registration is completed after singleton creation, with per-meter idempotency guards.** A
 `MeterBinder` can be initialized during the early reporter/access-counter cycle, before the cache,
 detector or reporter it reads exists; its `ObjectProvider` checks then register nothing and every
 `zeta.*` series silently disappears. A late `SmartInitializingSingleton` resolves the
 `zetaCacheMetrics` and `zetaCustomMetrics` beans by name and binds those instances again
-after all singletons are ready; Micrometer returns the existing meter for an identical id, so a
-successful early bind is harmless. The previous shape called the `@Bean` factory methods directly
-(bypassing a user override under the same name) and skipped the re-bind whenever any `zeta.*` meter
-already existed, so one early meter — `zeta.cluster.healthy` — silently
-suppressed every late series. Owner: `ZetaMicrometerAutoConfiguration.zetaLateMetrics`.
+after all singletons are ready, while each `gauge`/`counter` helper checks
+`registry.find(name).tags(...).meter() != null` before registering. Concrete failures prevented:
+silent disappearance of late-bound `zeta.*` series when early initialization fires first, and
+startup `FunctionCounter` duplicate-registration `WARN` logs emitted by Micrometer when a binder
+re-registers a meter with a fresh lambda instance on the late pass. Previous shape: `zetaLateMetrics`
+re-ran `FunctionCounter.builder(...)` unconditionally, causing Micrometer to log duplicate
+registration warnings for every already-bound counter on App boot. Owner:
+`ZetaMicrometerAutoConfiguration`.
+
+**App cache statistics prefer `HotKeyCache` request-level counters across all surfaces.**
+`zeta.stats()`, `/actuator/zeta` (`local.cacheHits`/`cacheMisses`/`cacheHitRate`/`cacheSize`), and
+Micrometer `zeta.cache.requests{result=hit|miss}` all read `HotKeyCache`'s request-level counters
+(`hitCount()`, `missCount()`, `stats()`) when `HotKeyCache` is present, falling back to raw
+`caffeineCache.stats()` only when a caller wires a bare Caffeine table without `HotKeyCache`.
+Concrete failure prevented: `/actuator/zeta` and `zeta.cache.requests` contradicting `zeta.stats()`
+(for example reporting non-zero misses or inflated hit counts when internal Caffeine probes,
+SingleFlight coordination, or expiry checks touched the underlying table outside user read calls).
+Previous shape: `ZetaEndpoint.buildLocal()` and `ZetaMicrometerAutoConfiguration.zetaCacheMetrics`
+read `caffeineCache.stats()` directly while `zeta.stats()` reported `HotKeyCache` request counters.
+Owner: `HotKeyCache`, `ZetaEndpoint`, `ZetaActuatorAutoConfiguration`,
+`ZetaMicrometerAutoConfiguration`.
 
 **A per-rule total is a `LongAdder`, and its Micrometer meter is a `FunctionCounter` over that
 adder.** `RuleBinding` holds four adders (`matches`, `promotions`, `cools`, `aborts`) directly; the

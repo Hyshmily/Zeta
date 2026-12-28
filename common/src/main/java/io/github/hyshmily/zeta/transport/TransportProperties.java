@@ -134,31 +134,6 @@ public class TransportProperties {
     return first == null || first.isBlank() ? null : first.trim();
   }
 
-  /** Returns an immutable list of trimmed non-blank auth tokens in declaration order. */
-  public List<String> normalizedAuthTokens() {
-    return normalizeAuthTokens(authTokens);
-  }
-
-  /**
-   * Returns an immutable list of trimmed non-blank entries from {@code tokens} in declaration
-   * order, skipping {@code null} or blank entries.
-   *
-   * @param tokens candidate auth token list, possibly {@code null}
-   * @return immutable list of trimmed non-blank tokens
-   */
-  public static List<String> normalizeAuthTokens(@Nullable List<String> tokens) {
-    if (tokens == null || tokens.isEmpty()) {
-      return List.of();
-    }
-    List<String> normalized = new ArrayList<>(tokens.size());
-    for (String token : tokens) {
-      if (token != null && !token.isBlank()) {
-        normalized.add(token.trim());
-      }
-    }
-    return List.copyOf(normalized);
-  }
-
   /**
    * Returns whether {@code tokens} is non-null and contains no {@code null} or blank entries.
    *
@@ -178,8 +153,8 @@ public class TransportProperties {
   }
 
   /**
-   * Validates and normalizes {@code tokens} without allocating a {@link TransportProperties}
-   * instance.
+   * Validates and normalizes {@code tokens} in a single pass without allocating a
+   * {@link TransportProperties} instance.
    *
    * @param property property name included in the error message
    * @param tokens   candidate auth token list, possibly {@code null}
@@ -187,10 +162,69 @@ public class TransportProperties {
    * @throws IllegalStateException when {@code tokens} is {@code null} or contains blank entries
    */
   public static List<String> requireNormalizedAuthTokens(String property, @Nullable List<String> tokens) {
-    if (!areAuthTokensValid(tokens)) {
+    if (tokens == null) {
       throw new IllegalStateException(property + " must not be null or contain blank entries");
     }
-    return normalizeAuthTokens(tokens);
+    if (tokens.isEmpty()) {
+      return List.of();
+    }
+    List<String> normalized = new ArrayList<>(tokens.size());
+    for (String token : tokens) {
+      if (token == null || token.isBlank()) {
+        throw new IllegalStateException(property + " must not be null or contain blank entries");
+      }
+      normalized.add(token.trim());
+    }
+    return List.copyOf(normalized);
+  }
+
+  /**
+   * Returns whether {@code identities} is non-null and every entry is a valid SAN/CN identity
+   * expression (delegating grammar validation to {@link ClientIdentityMatcher}).
+   *
+   * @param identities candidate identity allowlist, possibly {@code null}
+   * @return {@code true} when every entry is valid
+   */
+  public static boolean areAllowedClientIdentitiesValid(@Nullable List<String> identities) {
+    if (identities == null) {
+      return false;
+    }
+    for (String identity : identities) {
+      if (!ClientIdentityMatcher.isValidPattern(identity)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Validates and normalizes {@code identities} in a single pass without allocating a
+   * {@link TransportProperties} instance.
+   *
+   * @param property   property name included in the error message
+   * @param identities candidate identity allowlist, possibly {@code null}
+   * @return immutable list of trimmed identity entries in declaration order
+   * @throws IllegalStateException when {@code identities} is {@code null} or contains invalid entries
+   */
+  public static List<String> requireNormalizedClientIdentities(String property, @Nullable List<String> identities) {
+    if (identities == null) {
+      throw new IllegalStateException(
+        property + " must not be null, contain blank entries, or use invalid identity patterns"
+      );
+    }
+    if (identities.isEmpty()) {
+      return List.of();
+    }
+    List<String> normalized = new ArrayList<>(identities.size());
+    for (String identity : identities) {
+      if (!ClientIdentityMatcher.isValidPattern(identity)) {
+        throw new IllegalStateException(
+          property + " must not be null, contain blank entries, or use invalid identity patterns"
+        );
+      }
+      normalized.add(identity.trim());
+    }
+    return List.copyOf(normalized);
   }
 
   /** Validates that {@link #maxFrameSize} lies in {@code [1024B, WireFrame.MAX_FRAME_BYTES]}. */
@@ -279,6 +313,22 @@ public class TransportProperties {
     /** Optional path to PEM-encoded CA certificate bundle used to verify peer certificates. */
     @NotNull
     private String trustCert = "";
+
+    /**
+     * Optional client certificate SAN/CN identity allowlist enforced on the Worker after mTLS
+     * handshake verification.
+     */
+    @NotNull
+    private List<String> allowedClientIdentities = new ArrayList<>();
+
+    /** Validates that {@link #allowedClientIdentities} is non-null and contains only valid patterns. */
+    @JsonIgnore
+    @AssertTrue(
+      message = "zeta.transport.tls.allowed-client-identities must not be null, contain blank entries, or use invalid identity patterns"
+    )
+    public boolean isAllowedClientIdentitiesValid() {
+      return areAllowedClientIdentitiesValid(allowedClientIdentities);
+    }
 
     /** Validates that {@link #certChain} and {@link #privateKey} are either both blank or both set. */
     @JsonIgnore

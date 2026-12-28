@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.autoconfigure;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import io.github.hyshmily.zeta.cache.AccessCounter;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -67,6 +68,7 @@ public class ZetaActuatorAutoConfiguration {
   @ConditionalOnAvailableEndpoint(endpoint = ZetaEndpoint.class)
   public ZetaEndpoint zetaEndpoint(
     ObjectProvider<TopK> topKProvider,
+    ObjectProvider<HotKeyCache> hotKeyCacheProvider,
     @Qualifier("zetaCache") ObjectProvider<Cache<String, CacheEntry>> zetaCacheProvider,
     ObjectProvider<EntryLifecycle> entryLifecycleProvider,
     ObjectProvider<KeyReporter> hotKeyReporterProvider,
@@ -89,6 +91,7 @@ public class ZetaActuatorAutoConfiguration {
       .identity(identity)
       .keyRedactor(KeyRedactor.of(!monitor.isRedactKeys()))
       .hotKeyDetector(topKProvider.getIfUnique())
+      .hotKeyCache(hotKeyCacheProvider.getIfAvailable())
       .caffeineCache(zetaCacheProvider.getIfAvailable())
       .ttlPolicy(lifecycle == null ? null : lifecycle.ttlPolicy())
       .hotKeyReporter(hotKeyReporterProvider.getIfAvailable())

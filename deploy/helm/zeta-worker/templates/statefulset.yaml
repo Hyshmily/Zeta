@@ -1,13 +1,36 @@
+{{- /*
+Worker StatefulSet with stable pod identities, PSS restricted defaults, graceful drain shutdown, and epoch PVC.
+Worker StatefulSet：提供稳定 Pod 标识、PSS restricted 安全基线、优雅引流停机流程与持久化 epoch 存储。
+*/ -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: {{ include "zeta-worker.fullname" . }}
   labels:
     {{- include "zeta-worker.labels" . | nindent 4 }}
+{{- if and .Values.tenants (ne .Values.appName "default") }}
+{{- fail "appName must stay \"default\" when tenants are configured" }}
+{{- end }}
+{{- if and (not .Values.tls.enabled) .Values.tls.allowedClientIdentities }}
+{{- fail "tls.allowedClientIdentities requires tls.enabled=true and mTLS" }}
+{{- end }}
+{{- if .Values.tls.enabled }}
+{{- if and (not .Values.tls.bundle) (not .Values.tls.existingSecret) }}
+{{- fail "tls.enabled=true requires either tls.bundle or tls.existingSecret" }}
+{{- end }}
+{{- if and .Values.tls.bundle .Values.tls.existingSecret }}
+{{- fail "tls.bundle and tls.existingSecret are mutually exclusive" }}
+{{- end }}
+{{- if and .Values.tls.allowedClientIdentities .Values.tls.existingSecret (not .Values.tls.bundle) (not .Values.tls.trustCertKey) }}
+{{- fail "tls.allowedClientIdentities requires mTLS (set tls.trustCertKey when using tls.existingSecret)" }}
+{{- end }}
+{{- end }}
 spec:
   serviceName: {{ include "zeta-worker.fullname" . }}
   replicas: {{ .Values.replicaCount }}
   podManagementPolicy: Parallel
+  {{- /* Retain epoch PVCs across scale-down and deletion so Worker epoch stays strictly monotonic across restarts. */}}
+  {{- /* 在缩容或删除时保留 epoch PVC，确保 Worker 重启后 epoch 严格单调递增。 */}}
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
     whenScaled: Retain
@@ -18,17 +41,29 @@ spec:
     metadata:
       labels:
         {{- include "zeta-worker.labels" . | nindent 8 }}
-      # checksum/config is intentionally omitted so WorkerConfigReloader hot-reloads ConfigMap changes without pod restarts.
+      {{- /* checksum/config is intentionally omitted so WorkerConfigReloader hot-reloads ConfigMap changes without pod restarts. */}}
+      {{- /* 刻意省略 checksum/config 注解，使 WorkerConfigReloader 可在不重启 Pod 的情况下热加载 ConfigMap 变更。 */}}
       annotations:
+        {{- $podAnnotations := default dict .Values.podAnnotations }}
+        {{- if not (hasKey $podAnnotations "prometheus.io/scrape") }}
         prometheus.io/scrape: "true"
+        {{- end }}
+        {{- if not (hasKey $podAnnotations "prometheus.io/path") }}
         prometheus.io/path: /actuator/prometheus
+        {{- end }}
+        {{- if not (hasKey $podAnnotations "prometheus.io/port") }}
         prometheus.io/port: "8080"
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- /* Disable Kubernetes API token mount; grace period covers preStop + drain delay + Spring 15s shutdown. */}}
+      {{- /* 禁用 Kubernetes API Token 自动挂载；终止宽限期覆盖 preStop + 引流延迟 + Spring 15s 停机超时。 */}}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- /* Fall back to Pod Security Standards (restricted) defaults when podSecurityContext is unset. */}}
+      {{- /* 当未自定义 podSecurityContext 时回退至 Pod Security Standards（restricted）安全基线默认值。 */}}
       securityContext:
         {{- if .Values.podSecurityContext }}
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
@@ -48,6 +83,8 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- /* Prefer spreading Worker replicas across different nodes to isolate single-node failures. */}}
+      {{- /* 优先将 Worker 副本分散调度到不同节点，降低单节点故障的影响范围。 */}}
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -61,6 +98,8 @@ spec:
         - name: worker
           image: "{{ .Values.image.repository }}:{{ include "zeta-worker.imageTag" . }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- /* Container-level PSS restricted fallback: read-only rootfs, no privilege escalation, drop ALL caps. */}}
+          {{- /* 容器级 PSS restricted 默认回退：只读根文件系统、禁止提权，并移除全部 Linux Capabilities。 */}}
           securityContext:
             {{- if .Values.securityContext }}
             {{- toYaml .Values.securityContext | nindent 12 }}
@@ -76,6 +115,8 @@ spec:
               containerPort: 9090
             - name: management
               containerPort: 8080
+          {{- /* Delay SIGTERM so CoreDNS/EndpointSlices propagate pod removal before gRPC streams begin draining. */}}
+          {{- /* 延迟触发 SIGTERM，为 CoreDNS/EndpointSlices 摘除 Pod 端点留出传播时间，再排空 gRPC 流。 */}}
           {{- if gt (int .Values.preStopSleepSeconds) 0 }}
           lifecycle:
             preStop:
@@ -87,6 +128,8 @@ spec:
               value: {{ .Values.appName | quote }}
             - name: ZETA_WORKER_SHUTDOWN_DRAIN_DELAY
               value: {{ .Values.shutdownDrainDelay | quote }}
+            {{- /* Mount primary and optional secondary Secret keys for zero-downtime dual-active auth token rotation. */}}
+            {{- /* 挂载主 Secret 键及可选备用键（ZETA_TRANSPORT_AUTH_TOKENS_0/1），支持双活零停机 Token 轮换。 */}}
             {{- if .Values.auth.existingSecret }}
             - name: ZETA_TRANSPORT_AUTH_TOKENS_0
               valueFrom:
@@ -101,6 +144,8 @@ spec:
                   key: {{ .Values.auth.secondarySecretKey }}
             {{- end }}
             {{- end }}
+            {{- /* Configure TLS/mTLS via Spring Boot SSL bundle or mounted PEM Secret plus optional client identity allowlist. */}}
+            {{- /* 配置传输层 TLS/mTLS：支持 Spring Boot SSL Bundle 或 PEM Secret 挂载，以及可选的客户端证书身份白名单。 */}}
             {{- if .Values.tls.enabled }}
             - name: ZETA_TRANSPORT_TLS_ENABLED
               value: "true"
@@ -119,6 +164,10 @@ spec:
               value: /etc/zeta/tls/{{ .Values.tls.trustCertKey }}
             {{- end }}
             {{- end }}
+            {{- range $idx, $identity := .Values.tls.allowedClientIdentities }}
+            - name: ZETA_TRANSPORT_TLS_ALLOWED_CLIENT_IDENTITIES_{{ $idx }}
+              value: {{ $identity | quote }}
+            {{- end }}
             {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -136,6 +185,8 @@ spec:
               mountPath: /etc/zeta/tls
               readOnly: true
             {{- end }}
+          {{- /* Actuator health probes: startup allows up to 120s; readiness flips to REFUSING_TRAFFIC on shutdown. */}}
+          {{- /* Actuator 健康探针：启动探针最长等待 120s；优雅停机引流期间就绪探针会切换为 REFUSING_TRAFFIC。 */}}
           startupProbe:
             httpGet:
               path: /actuator/health/readiness
@@ -173,7 +224,10 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.tls.existingSecret }}
+            defaultMode: 0440
         {{- end }}
+  {{- /* Per-replica PVC persisting /var/lib/zeta/epoch; falls back to an ephemeral emptyDir when disabled. */}}
+  {{- /* 每个副本独立的 PVC 卷，用于持久化 /var/lib/zeta/epoch；禁用持久化时自动回退为临时 emptyDir。 */}}
   {{- if .Values.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:

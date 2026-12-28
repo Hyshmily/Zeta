@@ -131,7 +131,14 @@ class WorkerConfigReloaderTest {
     RuleResolver resolver = newResolver();
     try (
       GrpcWorkerServer server = newServer(List.of());
-      WorkerConfigReloader unconfigured = new WorkerConfigReloader((Path) null, WINDOW, resolver, server, List.of())
+      WorkerConfigReloader unconfigured = new WorkerConfigReloader(
+        (Path) null,
+        WINDOW,
+        resolver,
+        server,
+        List.of(),
+        List.of()
+      )
     ) {
       unconfigured.start();
       assertThat(unconfigured.isRunning()).isFalse();
@@ -144,7 +151,14 @@ class WorkerConfigReloaderTest {
     Path missingParent = tempDir.resolve("no-such-dir").resolve("rules.yml");
     try (
       GrpcWorkerServer server = newServer(List.of());
-      WorkerConfigReloader missing = new WorkerConfigReloader(missingParent, WINDOW, resolver, server, List.of())
+      WorkerConfigReloader missing = new WorkerConfigReloader(
+        missingParent,
+        WINDOW,
+        resolver,
+        server,
+        List.of(),
+        List.of()
+      )
     ) {
       missing.start();
       assertThat(missing.isRunning()).isFalse();
@@ -177,7 +191,14 @@ class WorkerConfigReloaderTest {
     RuleResolver resolver = newResolver();
     try (
       GrpcWorkerServer server = newServer(List.of("tok-1"));
-      WorkerConfigReloader reloader = new WorkerConfigReloader(rulesFile, WINDOW, resolver, server, List.of("tok-1"))
+      WorkerConfigReloader reloader = new WorkerConfigReloader(
+        rulesFile,
+        WINDOW,
+        resolver,
+        server,
+        List.of("tok-1"),
+        List.of()
+      )
     ) {
       reloader.start();
       assertThat(reloader.isRunning()).isTrue();
@@ -251,7 +272,14 @@ class WorkerConfigReloaderTest {
     RuleResolver resolver = newResolver();
     try (
       GrpcWorkerServer server = newServer(List.of("tok-old"));
-      WorkerConfigReloader reloader = new WorkerConfigReloader(rulesFile, WINDOW, resolver, server, List.of("tok-old"))
+      WorkerConfigReloader reloader = new WorkerConfigReloader(
+        rulesFile,
+        WINDOW,
+        resolver,
+        server,
+        List.of("tok-old"),
+        List.of()
+      )
     ) {
       reloader.reload();
       String activeHash = resolver.hash();
@@ -329,7 +357,8 @@ class WorkerConfigReloaderTest {
         WINDOW,
         resolver,
         server,
-        List.of("tok-initial")
+        List.of("tok-initial"),
+        List.of()
       )
     ) {
       assertThat(reloader.reload().reloaded()).isTrue();
@@ -369,7 +398,14 @@ class WorkerConfigReloaderTest {
     logger.addAppender(appender);
     try (
       GrpcWorkerServer server = newServer(List.of());
-      WorkerConfigReloader reloader = new WorkerConfigReloader(props, env, WINDOW, resolver, server, List.of())
+      WorkerConfigReloader reloader = new WorkerConfigReloader(
+        WorkerConfigReloader.resolveRulesPath(props, env),
+        WINDOW,
+        resolver,
+        server,
+        List.of(),
+        List.of()
+      )
     ) {
       assertThat(reloader.getPhase()).isEqualTo(WorkerConfigReloader.PHASE);
       assertThat(reloader.reload().reloaded()).isTrue();
@@ -378,13 +414,278 @@ class WorkerConfigReloaderTest {
       reloader.start();
       writeAtomic(rulesFile, "zeta: [unterminated\n");
       Await.until(
-        () -> warnings.stream().anyMatch(msg -> msg.contains("keeping active rules and auth tokens")),
+        () ->
+          warnings.stream().anyMatch(msg -> msg.contains("keeping active rules, auth tokens, and client identities")),
         Duration.ofSeconds(10)
       );
       assertThat(resolver.hash()).isEqualTo(activeHash);
     } finally {
       logger.detachAppender(appender);
       appender.stop();
+    }
+  }
+
+  @Test
+  void reloadsClientIdentitiesKeepsThemWhenOmittedAndRejectsInvalidUpdatesAtomically() throws IOException {
+    Path rulesFile = tempDir.resolve("rules-identities.yml");
+    writeAtomic(
+      rulesFile,
+      """
+      zeta:
+        transport:
+          tls:
+            allowed-client-identities:
+              - "dns:*.orders.svc.cluster.local"
+        worker:
+          defaults:
+            hot-qps: 120
+            cool-qps: 12
+            cool-for: 2s
+      """
+    );
+    RuleResolver resolver = newResolver();
+    List<List<String>> identityUpdates = new CopyOnWriteArrayList<>();
+    try (
+      WorkerConfigReloader reloader = new WorkerConfigReloader(
+        rulesFile,
+        WINDOW,
+        resolver,
+        ignored -> {},
+        List.of("tok-1"),
+        identityUpdates::add,
+        List.of("cn:initial")
+      )
+    ) {
+      reloader.reload();
+      assertThat(identityUpdates).containsExactly(List.of("dns:*.orders.svc.cluster.local"));
+
+      // Omitting allowed-client-identities leaves the active list untouched.
+      writeAtomic(rulesFile, "zeta:\n  worker:\n    defaults:\n      hot-qps: 140\n      cool-qps: 14\n");
+      reloader.reload();
+      assertThat(identityUpdates).hasSize(1);
+
+      // Invalid wildcard rejects the whole reload without mutating rules or identities.
+      String activeHash = resolver.hash();
+      writeAtomic(
+        rulesFile,
+        """
+        zeta:
+          transport:
+            tls:
+              allowed-client-identities:
+                - "uri:*"
+          worker:
+            defaults:
+              hot-qps: 300
+        """
+      );
+      assertThatThrownBy(reloader::reload)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("allowed-client-identities");
+      assertThat(resolver.hash()).isEqualTo(activeHash);
+      assertThat(identityUpdates).hasSize(1);
+
+      // Explicit empty list clears the allowlist.
+      writeAtomic(rulesFile, "zeta:\n  transport:\n    tls:\n      allowed-client-identities: []\n");
+      reloader.reload();
+      assertThat(identityUpdates).containsExactly(List.of("dns:*.orders.svc.cluster.local"), List.of());
+    }
+  }
+
+  @Test
+  void loadStartupConfigLoadsPresentFileWarnsWhenMissingAndFailsFastOnInvalidFile() throws IOException {
+    Path valid = tempDir.resolve("startup-valid.yml");
+    writeAtomic(
+      valid,
+      """
+      zeta:
+        transport:
+          auth-tokens:
+            - "startup-tok"
+          tls:
+            allowed-client-identities:
+              - "cn:app-a"
+        worker:
+          defaults:
+            hot-qps: 40
+            cool-after: 3s
+          rules:
+            - id: hot-prefix
+              match: "hot:*"
+              hot-qps: 15
+              cool-after: 2s
+      """
+    );
+    WorkerProperties.RuleDefaults emptyDefaults = new WorkerProperties.RuleDefaults();
+    WorkerConfigReloader.LoadedConfig loaded = WorkerConfigReloader.loadStartupConfig(
+      valid,
+      WINDOW,
+      "orders",
+      emptyDefaults,
+      List.of()
+    );
+    assertThat(loaded).isNotNull();
+    assertThat(loaded.ruleSet().defaultRule().hotCount()).isEqualTo(40L);
+    assertThat(loaded.ruleSet().rules()).hasSize(1);
+    assertThat(loaded.authTokens()).containsExactly("startup-tok");
+    assertThat(loaded.allowedClientIdentities()).containsExactly("cn:app-a");
+    assertThat(loaded.fingerprint()).hasSize(32);
+
+    Path missing = tempDir.resolve("does-not-exist.yml");
+    Logger logger = (Logger) LoggerFactory.getLogger(WorkerConfigReloader.class);
+    List<String> warnings = new CopyOnWriteArrayList<>();
+    AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+      @Override
+      protected void append(ILoggingEvent event) {
+        warnings.add(event.getFormattedMessage());
+      }
+    };
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      assertThat(WorkerConfigReloader.loadStartupConfig(missing, WINDOW, "orders", emptyDefaults, List.of())).isNull();
+      assertThat(warnings).anyMatch(msg -> msg.contains("does not exist at startup") && msg.contains("orders"));
+    } finally {
+      logger.detachAppender(appender);
+      appender.stop();
+    }
+
+    Path badYaml = tempDir.resolve("startup-bad.yml");
+    writeAtomic(badYaml, "zeta: [unterminated\n");
+    assertThatThrownBy(() ->
+      WorkerConfigReloader.loadStartupConfig(badYaml, WINDOW, "orders", emptyDefaults, List.of())
+    )
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("failed to load rules file");
+  }
+
+  @Test
+  void credentialOnlyReloadPreservesStartupBaselineAndReportsReloadedTrue() throws IOException {
+    WorkerProperties.RuleDefaults baseDefaults = new WorkerProperties.RuleDefaults();
+    baseDefaults.setHotQps(250);
+    baseDefaults.setCoolAfter(Duration.ofSeconds(5));
+    WorkerProperties.RuleSpec baseRule = new WorkerProperties.RuleSpec();
+    baseRule.setId("sku");
+    baseRule.setMatch("sku:*");
+    baseRule.setHotQps(80);
+    baseRule.setCoolAfter(Duration.ofSeconds(5));
+    List<WorkerProperties.RuleSpec> baseRules = List.of(baseRule);
+
+    RuleSet initial = DetectionSettings.resolveRuleSet(WINDOW, baseDefaults, baseRules);
+    RuleResolver resolver = new RuleResolver(initial, 64, new WorkerDetectionMetrics(null), WINDOW, null);
+    Path rulesFile = tempDir.resolve("cred-only.yml");
+    writeAtomic(
+      rulesFile,
+      """
+      zeta:
+        transport:
+          auth-tokens:
+            - "tok-2"
+            - "tok-1"
+      """
+    );
+
+    List<List<String>> tokenUpdates = new CopyOnWriteArrayList<>();
+    List<List<String>> identityUpdates = new CopyOnWriteArrayList<>();
+    try (
+      WorkerConfigReloader reloader = new WorkerConfigReloader(
+        rulesFile,
+        WINDOW,
+        resolver,
+        baseDefaults,
+        baseRules,
+        tokenUpdates::add,
+        List.of("tok-1"),
+        identityUpdates::add,
+        List.of("cn:app-1"),
+        true,
+        null
+      )
+    ) {
+      RuleReloader.ReloadResult tokenOnly = reloader.reload();
+      assertThat(tokenOnly.reloaded()).isTrue();
+      assertThat(tokenOnly.reloads()).isZero();
+      assertThat(resolver.ruleSet().defaultRule().hotCount()).isEqualTo(WINDOW.toWindowCount(250));
+      assertThat(resolver.ruleCount()).isEqualTo(1);
+      assertThat(tokenUpdates).containsExactly(List.of("tok-2", "tok-1"));
+
+      // Re-reading identical credential-only file reports no change.
+      assertThat(reloader.reload().reloaded()).isFalse();
+
+      // Identity-only change also reports reloaded=true while keeping baseline rules intact.
+      writeAtomic(
+        rulesFile,
+        """
+        zeta:
+          transport:
+            tls:
+              allowed-client-identities:
+                - "cn:app-2"
+        """
+      );
+      RuleReloader.ReloadResult identityOnly = reloader.reload();
+      assertThat(identityOnly.reloaded()).isTrue();
+      assertThat(identityOnly.reloads()).isZero();
+      assertThat(identityUpdates).containsExactly(List.of("cn:app-2"));
+      assertThat(resolver.ruleCount()).isEqualTo(1);
+
+      // Explicit rules: [] clears baseline rules; omitting rules ({}) restores startup baseline.
+      writeAtomic(rulesFile, "zeta:\n  worker:\n    rules: []\n");
+      RuleReloader.ReloadResult cleared = reloader.reload();
+      assertThat(cleared.reloaded()).isTrue();
+      assertThat(cleared.reloads()).isEqualTo(1L);
+      assertThat(resolver.ruleCount()).isZero();
+      assertThat(resolver.ruleSet().defaultRule().hotCount()).isEqualTo(WINDOW.toWindowCount(250));
+
+      writeAtomic(rulesFile, "{}\n");
+      RuleReloader.ReloadResult reverted = reloader.reload();
+      assertThat(reverted.reloaded()).isTrue();
+      assertThat(reverted.reloads()).isEqualTo(2L);
+      assertThat(resolver.ruleCount()).isEqualTo(1);
+      assertThat(resolver.ruleSet().defaultRule().hotCount()).isEqualTo(WINDOW.toWindowCount(250));
+    }
+  }
+
+  @Test
+  void seededWatcherCatchesEditMadeBetweenStartupParseAndStart() throws IOException {
+    Path rulesFile = tempDir.resolve("seeded-gap.yml");
+    writeAtomic(
+      rulesFile,
+      "zeta:\n  worker:\n    defaults:\n      hot-qps: 100\n      cool-qps: 10\n      cool-for: 2s\n"
+    );
+    WorkerConfigReloader.LoadedConfig startup = WorkerConfigReloader.loadStartupConfig(
+      rulesFile,
+      WINDOW,
+      "order",
+      new WorkerProperties.RuleDefaults(),
+      List.of()
+    );
+    assertThat(startup).isNotNull();
+    RuleResolver resolver = new RuleResolver(startup.ruleSet(), 64, new WorkerDetectionMetrics(null), WINDOW, null);
+
+    // Edit the file BEFORE reloader.start() runs — seeded fingerprint must detect the gap immediately.
+    writeAtomic(
+      rulesFile,
+      "zeta:\n  worker:\n    defaults:\n      hot-qps: 300\n      cool-qps: 30\n      cool-for: 2s\n"
+    );
+    try (
+      WorkerConfigReloader reloader = new WorkerConfigReloader(
+        rulesFile,
+        WINDOW,
+        resolver,
+        new WorkerProperties.RuleDefaults(),
+        List.of(),
+        ignored -> {},
+        List.of(),
+        ignored -> {},
+        List.of(),
+        true,
+        startup.fingerprint()
+      )
+    ) {
+      reloader.start();
+      Await.until(() -> resolver.reloadCount() == 1L, Duration.ofSeconds(5));
+      assertThat(resolver.ruleSet().defaultRule().hotCount()).isEqualTo(WINDOW.toWindowCount(300));
     }
   }
 }

@@ -232,9 +232,12 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
     Files.writeString(
       resolv,
       "# comment\n; semicolon comment\n\nsearch\nsearch order.svc.cluster.local. svc.cluster.local\n" +
-        "nameserver 10.0.0.10\ndomain cluster.local\n",
+        "nameserver 10.0.0.10\ndomain cluster.local\noptions ndots:5 timeout:2\n",
       StandardCharsets.UTF_8
     );
+    DnsWorkerDiscovery.ResolvConfig parsed = DnsWorkerDiscovery.readResolvConfig(resolv);
+    assertThat(parsed.searchDomains()).containsExactly("order.svc.cluster.local", "svc.cluster.local", "cluster.local");
+    assertThat(parsed.ndots()).isEqualTo(5);
     assertThat(DnsWorkerDiscovery.readSearchDomains(resolv)).containsExactly(
       "order.svc.cluster.local",
       "svc.cluster.local",
@@ -273,12 +276,50 @@ class DnsWorkerDiscoveryTest implements WorkerDiscoveryContract {
         name.equals("zeta-worker.order.svc.cluster.local")
           ? Arrays.asList("10.0.0.2", " ", null, "10.0.0.1")
           : List.of(),
-      List.of("order.svc.cluster.local")
+      new DnsWorkerDiscovery.ResolvConfig(List.of("order.svc.cluster.local"), 1),
+      19090
     );
     assertThat(fallback.resolve()).containsExactly(
-      new WorkerEndpoint("10.0.0.1", 9090),
-      new WorkerEndpoint("10.0.0.2", 9090)
+      new WorkerEndpoint("10.0.0.1", 19090),
+      new WorkerEndpoint("10.0.0.2", 19090)
     );
+
+    // Cross-namespace service name (1 dot) expands under K8s ndots:5, while keeping bare service fallback.
+    List<String> crossNsQueries = new ArrayList<>();
+    DnsWorkerDiscovery crossNs = new DnsWorkerDiscovery(
+      "zeta-worker.zeta",
+      "stream",
+      name -> {
+        crossNsQueries.add(name);
+        return name.equals("_stream._tcp.zeta-worker.zeta.svc.cluster.local")
+          ? List.of("0 100 9090 pod-0.zeta-worker.zeta.svc.cluster.local.")
+          : List.of();
+      },
+      name -> List.of(),
+      new DnsWorkerDiscovery.ResolvConfig(List.of("order.svc.cluster.local", "svc.cluster.local"), 5),
+      9090
+    );
+    assertThat(crossNs.resolve()).containsExactly(new WorkerEndpoint("pod-0.zeta-worker.zeta.svc.cluster.local", 9090));
+    assertThat(crossNsQueries).containsExactly(
+      "_stream._tcp.zeta-worker.zeta.order.svc.cluster.local",
+      "_stream._tcp.zeta-worker.zeta.svc.cluster.local"
+    );
+
+    // Un-rooted FQDN with dots >= ndots tries bare name first before search suffixes.
+    List<String> fqdnQueries = new ArrayList<>();
+    DnsWorkerDiscovery fqdn = new DnsWorkerDiscovery(
+      "worker.example.com",
+      "stream",
+      name -> {
+        fqdnQueries.add(name);
+        return name.equals("_stream._tcp.worker.example.com") ? List.of("0 100 9090 worker-0.example.com.") : List.of();
+      },
+      name -> List.of(),
+      new DnsWorkerDiscovery.ResolvConfig(List.of("svc.cluster.local"), 2),
+      9090
+    );
+    assertThat(fqdn.resolve()).containsExactly(new WorkerEndpoint("worker-0.example.com", 9090));
+    assertThat(fqdnQueries).containsExactly("_stream._tcp.worker.example.com");
   }
 
   private static final class ScriptedLookup implements DnsWorkerDiscovery.Lookup {

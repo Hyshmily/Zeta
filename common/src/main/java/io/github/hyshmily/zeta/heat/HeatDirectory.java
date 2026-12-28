@@ -511,8 +511,8 @@ public final class HeatDirectory {
       for (Map.Entry<String, HeatLease> entry : clusterLeases.asMap().entrySet()) {
         HeatLease lease = entry.getValue();
         DecisionStamp stamp = lease.stamp();
-        String nodeId = stamp.nodeId();
-        if (!lease.hot() || nodeId == null || nodeId.isBlank()) {
+        String nodeId = nonBlank(stamp.nodeId());
+        if (!lease.hot() || nodeId == null) {
           continue;
         }
         if (!isCurrentIncarnation(nodeId, stamp.epoch(), now)) {
@@ -545,8 +545,8 @@ public final class HeatDirectory {
    * {@link TrackedWorker#minEpochDuringSweep} so an active sweep never drops a concurrent grant.
    */
   private void trackEpoch(DecisionStamp stamp) {
-    String nodeId = stamp.nodeId();
-    if (nodeId == null || nodeId.isBlank() || healthView == null) {
+    String nodeId = nonBlank(stamp.nodeId());
+    if (nodeId == null || healthView == null) {
       return;
     }
     long epoch = stamp.epoch();
@@ -615,7 +615,12 @@ public final class HeatDirectory {
     // An anonymous decision names no incarnation to check: its liveness cannot be refuted, so it is
     // treated as alive. Treating blank as dead would invert the anonymous-decision rule applied by
     // VersionGuard and let a ghost-COOL guard reject every unlabelled grant.
-    return nodeId == null || nodeId.isBlank() || view.isCurrentIncarnation(nodeId, epoch);
+    String id = nonBlank(nodeId);
+    return id == null || view.isCurrentIncarnation(id, epoch);
+  }
+
+  private static @Nullable String nonBlank(@Nullable String value) {
+    return value == null || value.isBlank() ? null : value;
   }
 
   /** Whether a lease is an active HOT grant owned by {@code (workerId, epoch)} at or below {@code fenceVersion}. */
@@ -647,9 +652,9 @@ public final class HeatDirectory {
     }
 
     HeatLease snapshot = clusterLeases.policy().getIfPresentQuietly(key);
-    String owner = snapshot == null ? null : snapshot.stamp().nodeId();
-    String sender = incoming.nodeId();
-    if (owner == null || owner.isBlank() || sender == null || sender.isBlank()) {
+    String owner = snapshot == null ? null : nonBlank(snapshot.stamp().nodeId());
+    String sender = nonBlank(incoming.nodeId());
+    if (owner == null || sender == null) {
       return;
     }
 
@@ -668,8 +673,8 @@ public final class HeatDirectory {
     }
 
     DecisionStamp owner = lease.stamp();
-    String ownerNode = owner.nodeId();
-    if (ownerNode == null || ownerNode.isBlank() || !incoming.hasNodeId() || owner.sameNodeAs(incoming)) {
+    String ownerNode = nonBlank(owner.nodeId());
+    if (ownerNode == null || !incoming.hasNodeId() || owner.sameNodeAs(incoming)) {
       return false;
     }
 

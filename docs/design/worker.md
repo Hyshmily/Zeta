@@ -51,9 +51,49 @@ reference on `HE`, each tenant attaches its `(HotKeyRegistry, DecisionDispatcher
 expired checks to the owning tenant with **0 bytes added to `HE`** (JOL 0.17 verified:
 `-XX:+UseCompressedOops` 64 B, 0/0 gaps; `-XX:-UseCompressedOops` 80 B, 0/0 gaps).
 When `zeta.worker.tenants` is non-empty, top-level `zeta.app-name` must stay `"default"` to prevent
-ambiguous tenant identity. Failure prevented: duplicated single- vs multi-tenant wiring drift,
-per-tenant wheel thread proliferation, and +4/+8 B per-hot-key heap bloat on `HE`. Owner:
-`TenantRuntime`, `TenantRuntimes`, `CoolingTarget`, `RuleBinding`, `CoolingWheels`.
+ambiguous tenant identity. `TenantRuntimes.resolveTenantAccess` builds per-tenant
+`GrpcWorkerServer.TenantAccess(authTokens, allowedClientIdentities)` (inheriting from top-level
+`zeta.transport.auth-tokens` and `zeta.transport.tls.allowed-client-identities`, with explicit `[]`
+disabling inheritance), `GrpcWorkerServer` fails fast at startup if any tenant declares a non-empty
+identity allowlist without mTLS, and `WorkerAutoConfiguration.warnUnprotectedMultiTenantMtls` logs a
+startup `WARN` for multi-tenant mTLS tenants that lack per-tenant identity allowlists and distinct
+`auth-tokens` (see [Transport, Topology, Health & Reporting](transport-and-reporting.md#discovery-reconnects-and-wire-bounds)).
+Failure prevented: duplicated single- vs multi-tenant wiring drift,
+per-tenant wheel thread proliferation, cross-tenant mTLS spoofing under a shared CA, and +4/+8 B
+per-hot-key heap bloat on `HE`. Owner:
+`TenantRuntime`, `TenantRuntimes`, `WorkerAutoConfiguration`, `CoolingTarget`, `RuleBinding`,
+`CoolingWheels`.
+
+**Explicit `rules-file` paths resolve once at startup with baseline fallback and seeded watching.**
+When `zeta.worker.rules-file` (single-tenant) or `zeta.worker.tenants.<app>.rules-file`
+(multi-tenant) is explicitly configured, `TenantRuntimes.resolveStartup` builds a single shared
+`TenantRuntimes.StartupPlan` bean consumed by both `GrpcWorkerServer` and `TenantRuntimes`: each
+present explicit file is read **once** via `Files.readAllBytes`, parsed from a `ByteArrayResource`
+into `RuleSet` + optional `auth-tokens` / `allowed-client-identities`, and fingerprinted from those
+exact bytes via `FileWatcher.fingerprint(path, rawBytes)`. `DetectionSettings.warnLowThresholds()`
+and `DetectionSettings.warn()` run once against the final effective startup `RuleSet` (not against
+discarded inline defaults). `WorkerConfigReloader` is seeded with a 3-state `FileWatcher` (unseeded
+for `spring.config.additional-location`, seeded-missing `null` for an absent explicit `rules-file`,
+or seeded-loaded with the parsed `initialFingerprint` so edits landing between startup parse and
+`FileWatcher.start()` trigger immediately without spurious boot reloads) and closes the created
+`FileWatcher` if `start()` throws. Omitting `zeta.worker.defaults` or `zeta.worker.rules` in a
+watched file (e.g., a credential-only file or empty `{}`) falls back to the startup baseline
+(`baseDefaults`/`baseRules` captured from inline/inherited `WorkerProperties`), while explicit
+`rules: []` clears rules; `ReloadResult.reloaded()` reports
+`rulesReloaded || tokensUpdated || identitiesUpdated` while `reloads` counts rule-set reloads only.
+An invalid existing file throws `IllegalStateException` and fails startup fast; a missing file logs
+a `WARN` and keeps inline/default settings active until it appears. Concrete failures prevented:
+startup double-parse TOCTOU drift between `GrpcWorkerServer` and `WorkerConfigReloader.lastApplied*`,
+lost edits between startup parse and watcher start, unwarned hazardous `rules-file` rules (and false
+warnings on discarded inline rules), credential-only `rules-file` reloads silently resetting inline
+rules to 1000 QPS / `[]`, `POST /actuator/zeta` reporting `reloaded: false` on credential-only
+rotations, `WatchService` FD leaks on failed watcher start, and multi-tenant Workers starting on
+default rules instead of per-tenant files. Previous shape: `TenantRuntimes.resolveTenantAccess` and
+`TenantRuntimes.create` parsed explicit `rules-file` paths twice at separate times, ran
+`DetectionSettings.warn()` before applying file rules, fell back to hardcoded 1000 QPS / `[]` when
+`defaults`/`rules` were omitted, left `FileWatcher` unseeded, and reported `reloaded` from rule
+changes alone. Owner: `WorkerConfigReloader`, `TenantRuntimes`, `DetectionSettings`,
+`WorkerAutoConfiguration`, `FileWatcher`.
 
 **Live window observability, `approachingHot`, and `WorkerRuntimeHints`.** Diagnosing near-miss
 rules during capacity planning previously required raising log verbosity or guessing thresholds.
@@ -395,20 +435,27 @@ and `pattern` already determine, so equality allocates no canonical string. The 
 `definition()` remains the fingerprint's canonical text: a delimiter inside an operator-supplied id
 or pattern cannot make two different rules collide. Owner: `HotKeyRule`, `RuleSet`.
 
-**The tracked-key cap is priced at startup.** A tracked window costs a window object, a map node and
-the key string, plus — for a key whose traffic spans slices — a doubled ring of
-`2 × alignedSlices` longs (roughly 350–400 B at the default 16 slices). `DetectionSettings.warn`
-multiplies the configured cap by `2 × alignedSlices × 8 + 96` bytes, the worst case in which every
-key expands, and logs a WARN when that exceeds half the max heap. The failure
-it prevents is a 1M default on a 512 MB container entering a GC death spiral before the hard cap ever
-rejects a key: the cap is a bound, not proof that the deployment fits. Owner:
-`DetectionSettings`, `docs/CONFIG.md`.
+**The tracked-key cap is priced at startup, and the default window uses 8 power-of-two slices.** A
+tracked window costs a window object, a map node and the key string, plus — for a key whose traffic
+spans slices — a doubled ring of `2 × alignedSlices` longs (144 B array, ~224 B total overhead at
+the default `INTERNAL_SLICES = 8`). `DetectionSettings.INTERNAL_SLICES` is `8` — the largest
+power-of-two divisor of the default `1000ms` window (`125ms × 8 = 1000ms` exact, and also exact for
+`2s`, `3s`, `5s`, `10s`, `30s`, `60s`), keeping power-of-two ring masking while eliminating the
+previous `16`-slice startup `WARN` (`1000ms -> 992ms/16`), eliminating `effectiveHotQps` rounding
+drift (`100 -> 101`), and cutting inflated window ring heap by ~35% with `0.0000%` false-HOT across
+all 9 measured scenarios below. `DetectionSettings.warn` multiplies the configured cap by
+`2 × alignedSlices × 8 + 96` bytes, the worst case in which every key expands, and logs a WARN when
+that exceeds half the max heap. Failures prevented: noisy startup alignment warnings and QPS
+rounding drift on the default `1s` window, excessive per-window ring heap, and a 1M default on a
+512 MB container entering a GC death spiral before the hard cap ever rejects a key. Previous shape:
+`INTERNAL_SLICES = 16`, which rounded `1000ms` down to `992ms` (`62ms` slices) and allocated 272 B
+rings. Owner: `DetectionSettings`, `WindowGeometry`, `docs/CONFIG.md`.
 
 **A window holds one packed word until it spans slices, and reuses it after expiry.** A tracked
 `KeyWindow` starts as a single packed `volatile long` — the absolute slice's low 32 bits and a
 saturating count (32 B total, O(1) add via one CAS, O(1) sum) — and only allocates the doubled
-`long[]` ring (`2 * windowSize` slots; 272 B at 16 slices, 1,040 B at 64) when a write lands in a
-_different slice that is still inside_ the window. Two writes in the same slice accumulate with one
+`long[]` ring (`2 * windowSize` slots; 144 B at 8 slices, 272 B at 16 slices, 1,040 B at 64) when a
+write lands in a _different slice that is still inside_ the window. Two writes in the same slice accumulate with one
 CAS; a write whose resident slice has already slid out re-tags the word instead of expanding, so
 long-tail or sparsely touched keys never fill the heap with empty rings. Inflation is a one-shot
 `synchronized` block per window (never covering a map operation): it freezes the slot with
@@ -422,7 +469,7 @@ Owner: `SlidingWindowDetector.KeyWindow`, `SlidingWindowDetector.inflate`.
 **A write the window has already left behind is dropped, not migrated.** The single-slot add answers
 a write whose slot tag is newer than the caller's slice against the 64-bit last write: inside the
 window, the two slices coexist and the ring is needed; already behind it, the write cannot be summed
-by anyone, and taking the expansion for it allocates the 272-byte ring and enters the monitor only for
+by anyone, and taking the expansion for it allocates the ring array and enters the monitor only for
 the slot add to reject the word by its tag. The same branch compares the tag difference against
 `-windowSize` rather than negating it: a difference of exactly `Integer.MIN_VALUE` is its own negation,
 so the negated test reads as "inside the window" for a slice `2^31` away and expands where it must
@@ -453,13 +500,18 @@ closes the previous bug where a startup configuration with a zero threshold neve
 gate and later rule reloads could not enable absorption. Owner: `SlidingWindowDetector.AdmissionGate`,
 `SlidingWindowDetector.admitThresholdFor`, `WorkerAutoConfiguration.slidingWindowDetector`.
 
-**Exact-match rules bypass the gate, and threshold calibration ignores their low floors.** An
-exact rule is indexed and checked before promotion, so `DetectionPipeline` passes
-`bypassGate = view.hasExactRule(key)` to `addCountAtSlice`: an exact-rule key always creates its
-window immediately even when its delta would otherwise be absorbed. Conversely, the gate threshold is derived solely from `ruleSet.minHotCount()` — ignoring exact
-rules' potentially lower floors — so a single exact rule with a low threshold can no longer drag the
-global gate calibration down for all prefix rules. Owner: `DetectionPipeline`,
-`RuleResolver.RuleView.hasExactRule`, `WorkerAutoConfiguration`.
+**Exact-match rules bypass the gate without double lookup, and a report batch snapshots one rule view.**
+`ReportConsumer.consume` captures `RuleResolver.View` once per batch via
+`DetectionPipeline.snapshotView()` instead of re-reading the volatile snapshot on every key. On the
+static-threshold path, `DetectionPipeline` fetches `RuleBinding exact = view.exactRule(key)` once,
+passes `exact != null` as `bypassGate` to `addCountAtSlice` (so an exact-rule key always creates its
+window immediately even when its delta would otherwise be absorbed), and passes `exact` straight to
+`view.resolveIfEligible(key, sum, exact)` without a second `exactRules` map lookup; on the
+share/surge path it derives `bypassGate` directly from `binding.rule().type() == MatchType.EXACT`
+because shadowed exact rules are omitted from the index. Conversely, the gate threshold is derived
+solely from `ruleSet.minHotCount()` — ignoring exact rules' potentially lower floors — so a single
+exact rule with a low threshold can no longer drag the global gate calibration down for all prefix
+rules. Owner: `ReportConsumer`, `DetectionPipeline`, `RuleResolver.View`, `TenantRuntime`.
 
 **The absorbed hit belongs to exactly one window.** A report that finds the gate's nibbles already
 set still carries that earlier access into the window it creates, but only the thread that wins the
@@ -579,15 +631,18 @@ missed hot keys off-peak or runaway promotions during traffic surges, and skewed
 that omitted already-hot or gate-absorbed traffic. Owner: `HotKeyRule`, `SliceTotalWindow`,
 `DetectionPipeline`, `RuleBinding`.
 
-**Atomic rule and auth-token hot-reload (`RuleResolver.reload` and `WorkerConfigReloader`).**
+**Atomic rule, auth-token, and client-identity hot-reload (`RuleResolver.reload` and `WorkerConfigReloader`).**
 `WorkerConfigReloader` watches `zeta.worker.rules-file` (or, when blank, the first existing `file:`
 entry from `spring.config.additional-location` / `SPRING_CONFIG_ADDITIONAL_LOCATION`, probing
 `application.yml` then `application.yaml` for directories) via `FileWatcher`, parses through Spring
 Boot's `YamlPropertySourceLoader` + `Binder`, and validates via `DetectionSettings.resolveRuleSet`
 as the single validation boundary (an empty `{}` resets to defaults). When
-`zeta.transport.auth-tokens` is present in the YAML, it validates and calls
-`GrpcWorkerServer.updateAuthTokens(...)` without disconnecting streams; omitting the key leaves
-active tokens untouched, and token values are never logged. `RuleResolver.reload(RuleSet)` swaps an
+`zeta.transport.auth-tokens` or `zeta.transport.tls.allowed-client-identities` are present in the
+YAML, it validates and applies `GrpcWorkerServer.updateAllowedClientIdentities(...)` **before**
+mutating `RuleResolver` or calling `GrpcWorkerServer.updateAuthTokens(...)` — so a non-empty
+identity allowlist on a non-mTLS Worker aborts cleanly without leaving rules or tokens half-applied,
+while live streams stay open on valid updates; omitting either key leaves active credentials
+untouched, and token values are never logged. `RuleResolver.reload(RuleSet)` swaps an
 immutable `RuleResolver.View` atomically, skips no-op hash matches, reuses `RuleBinding.RuleCounters`
 by `rule.id()` (preserving Micrometer monotonicity), reuses `SliceTotalWindow` when
 `(id, type, pattern)` match and both rules enable share mode, unbinds retired rule meters via
@@ -598,7 +653,8 @@ leases in `HotKeyRegistry`. Automatic watcher failures log `WARN` and retain the
 explicit Actuator `POST /actuator/zeta` calls (`ZetaWorkerEndpoint.reload(token)`) verify `token`
 constant-time against active `auth-tokens` and throw `InvalidEndpointRequestException` (HTTP 400)
 when unconfigured, unauthorized, or invalid. Failure prevented: restarting Workers to tune rules or
-rotate tokens (dropping in-memory windows, bumping epochs, and severing App streams), stale
+rotate tokens/client identities (dropping in-memory windows, bumping epochs, and severing App
+streams), half-applied reloads when an identity update fails non-mTLS validation, stale
 admission-gate threshold state after rule reloads, and leaked Micrometer meters for retired rule IDs.
 Owner: `WorkerConfigReloader`, `RuleResolver`, `WorkerDetectionMetrics`, `SlidingWindowDetector`,
 `ZetaWorkerEndpoint`.
@@ -632,21 +688,21 @@ replay against `ExactWindowOracle`):
 
 - **Environment:** Windows 11, 16 CPU cores, `OpenJDK 26` (`26+35-2893`), G1GC, `8032 MiB` max heap,
   seed `20260101`
-- **Geometry & Cadence:** `1000 ms` configured → `992 ms` effective window (`16 × 62 ms` slices),
+- **Geometry & Cadence:** `1000 ms` configured → `1000 ms` effective window (`8 × 125 ms` slices),
   tick `10 ms`, `reportInterval = 50 ms`, `oracleProbe = 100 ms`, fading `500 ms`,
   `maxHotKeys = 10000`, `maxTrackedKeys = 50000`, `coolFor = 3s`
 
 | Scenario             | Dur (s) | Rule (`hot`/`cool`/`coolFor`) | Share | Surge | Precision | Recall |     F1 | TTD P50/P95/P99 (ms) | TTC P50/P95 (ms) | False-HOT (fp/denom) | Peak Windows | Est. Worker Heap |
 | -------------------- | ------: | ----------------------------- | ----: | ----: | --------: | -----: | -----: | -------------------: | ---------------: | -------------------: | -----------: | ---------------: |
-| `zipf-0.8`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9988 | 1.0000 | 0.9994 |      20/40/40 (n=13) |    N/A/N/A (n=0) |     0/9985 (0.0000%) |         9531 |         3.18 MiB |
-| `zipf-1.0`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    1.0000 | 0.9996 | 0.9998 |     20/40/310 (n=24) |    N/A/N/A (n=0) |     0/9976 (0.0000%) |         5109 |         1.76 MiB |
-| `zipf-1.2`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9908 | 1.0000 | 0.9954 |      20/40/40 (n=23) |    N/A/N/A (n=0) |     1/9975 (0.0100%) |         2218 |        858.2 KiB |
-| `zipf-1.4`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9982 | 0.9997 | 0.9989 |     30/40/160 (n=20) |    N/A/N/A (n=0) |     0/9826 (0.0000%) |         1022 |        465.4 KiB |
-| `flash-crowd`        |      30 | `1000/100/3s`                 |  0.00 |   0.0 |    0.9884 | 1.0000 | 0.9942 |      10/30/30 (n=20) |   500/500 (n=10) |      0/500 (0.0000%) |          520 |        300.5 KiB |
-| `cold-key-flood`     |      30 | `1000/100/3s`                 |  0.00 |   0.0 |    1.0000 | 1.0000 | 1.0000 |      40/40/40 (n=50) |    N/A/N/A (n=0) |  0/1500000 (0.0000%) |           50 |        149.1 KiB |
-| `bimodal-drift`      |      45 | `1000/100/3s`                 |  0.00 |   0.0 |    0.9733 | 1.0000 | 0.9865 |      40/40/40 (n=90) |   740/740 (n=60) |      0/200 (0.0000%) |          260 |        218.9 KiB |
-| `prefix-storm-share` |      30 | `storm:* 100/10/3s`           |  0.02 |   0.0 |    1.0000 | 1.0000 | 1.0000 |      40/40/40 (n=20) |    N/A/N/A (n=0) |    0/10000 (0.0000%) |        10020 |         3.34 MiB |
-| `surge-spike`        |      30 | `50/20/3s`                    |  0.00 |   5.0 |    0.9730 | 1.0000 | 0.9863 |      20/40/40 (n=20) |   320/900 (n=20) |      0/250 (0.0000%) |          270 |        218.5 KiB |
+| `zipf-0.8`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9725 | 0.9998 | 0.9860 |    30/110/110 (n=14) |    N/A/N/A (n=0) |     0/9984 (0.0000%) |         9553 |         2.02 MiB |
+| `zipf-1.0`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9988 | 1.0000 | 0.9994 |      20/40/40 (n=23) |    N/A/N/A (n=0) |     0/9974 (0.0000%) |         5128 |         1.14 MiB |
+| `zipf-1.2`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9956 | 1.0000 | 0.9978 |      10/40/40 (n=25) |    N/A/N/A (n=0) |     0/9973 (0.0000%) |         2269 |        591.4 KiB |
+| `zipf-1.4`           |      30 | `500/50/3s`                   |  0.00 |   0.0 |    0.9917 | 1.0000 | 0.9958 |      30/40/90 (n=22) |    N/A/N/A (n=0) |     0/9825 (0.0000%) |         1024 |        338.2 KiB |
+| `flash-crowd`        |      30 | `1000/100/3s`                 |  0.00 |   0.0 |    0.9884 | 1.0000 | 0.9942 |      10/20/20 (n=20) |   500/500 (n=10) |      0/500 (0.0000%) |          520 |        235.5 KiB |
+| `cold-key-flood`     |      30 | `1000/100/3s`                 |  0.00 |   0.0 |    1.0000 | 1.0000 | 1.0000 |      40/40/40 (n=50) |    N/A/N/A (n=0) |  0/1500000 (0.0000%) |           50 |        142.8 KiB |
+| `bimodal-drift`      |      45 | `1000/100/3s`                 |  0.00 |   0.0 |    0.9733 | 1.0000 | 0.9865 |      40/40/40 (n=90) |   700/700 (n=60) |      0/200 (0.0000%) |          260 |        186.4 KiB |
+| `prefix-storm-share` |      30 | `storm:* 100/10/3s`           |  0.02 |   0.0 |    1.0000 | 1.0000 | 1.0000 |      40/40/40 (n=20) |    N/A/N/A (n=0) |    0/10000 (0.0000%) |        10020 |         2.11 MiB |
+| `surge-spike`        |      30 | `50/20/3s`                    |  0.00 |   5.0 |    0.9742 | 1.0000 | 0.9869 |      20/40/40 (n=19) |   300/350 (n=20) |      0/250 (0.0000%) |          270 |        184.7 KiB |
 
 **Rule metadata is not bit-packed, and `HE` is not pooled.** A rule set is an
 operator-authored constant (tens of entries), so packing priority, order, match type and strategy
@@ -710,11 +766,11 @@ called the CAS-based `addToSlot` for the slot its own thread had just created, a
 constructor call now removes that CAS, the 17-slot walk and the two post-publication `lastSlice`
 reads from every new-key install.
 
-| per fresh install (default 16 slices)             | before | after |
-| ------------------------------------------------- | ------ | ----- |
-| first-slot `compareAndExchange`                   | 1      | 0     |
-| post-publication `lastSlice` volatile reads       | 2      | 0     |
-| opaque slot loads (`addToSlot` 1 + `sumRange` 17) | 18     | 0     |
+| per fresh install (16-slice window at measurement time) | before | after |
+| ------------------------------------------------------- | ------ | ----- |
+| first-slot `compareAndExchange`                         | 1      | 0     |
+| post-publication `lastSlice` volatile reads             | 2      | 0     |
+| opaque slot loads (`addToSlot` 1 + `sumRange` 17)       | 18     | 0     |
 
 The shape was checked with a Python differential model across `windowSize` 1, 2, 16 and 64, 20,000
 random steps per size (negative, zero and positive slices, late writes, `Integer.MAX_VALUE`

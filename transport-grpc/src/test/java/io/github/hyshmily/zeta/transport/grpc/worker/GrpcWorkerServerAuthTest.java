@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
+import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -34,7 +35,9 @@ import io.grpc.stub.ClientCalls;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -192,6 +195,57 @@ class GrpcWorkerServerAuthTest {
       drains.shutdownNow();
       calls.awaitTermination(2, TimeUnit.SECONDS);
       drains.awaitTermination(2, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void rejectsBlankOrNullAuthTokensInsteadOfFailingOpen() {
+    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, "order", List.of("   "), null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("auth-tokens");
+    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, "order", Arrays.asList("ok", null), null))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("auth-tokens");
+
+    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of("tok-1"), null)) {
+      assertThatThrownBy(() -> server.updateAuthTokens(List.of("   ")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("auth-tokens");
+      assertThatThrownBy(() -> server.updateAuthTokens(null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("auth-tokens");
+      assertThat(server.verifyAuthToken("tok-1")).isTrue();
+      assertThat(server.verifyAuthToken(null)).isFalse();
+    }
+  }
+
+  @Test
+  void failsFastWhenClientIdentityPolicyIsConfiguredWithoutMtls() {
+    TransportProperties.Tls disabled = new TransportProperties.Tls();
+    Map<String, GrpcWorkerServer.TenantAccess> policy = Map.of(
+      "order",
+      new GrpcWorkerServer.TenantAccess(List.of(), List.of("cn:zeta-test-app"))
+    );
+    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, disabled, null, policy))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("requires mTLS");
+
+    String serverName = InProcessServerBuilder.generateName();
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(TUNING, () -> InProcessServerBuilder.forName(serverName), null, null, policy)
+    )
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("requires mTLS");
+
+    try (GrpcWorkerServer plaintext = new GrpcWorkerServer(0, TUNING, "order")) {
+      assertThat(plaintext.requiresClientAuth()).isFalse();
+      assertThat(plaintext.verifyClientCertificate(null)).isTrue();
+      assertThatThrownBy(() -> plaintext.updateAllowedClientIdentities(List.of("cn:zeta-test-app")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("requires mTLS");
+      assertThatThrownBy(() -> plaintext.updateAllowedClientIdentities(List.of("uri:*")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("invalid identity patterns");
     }
   }
 

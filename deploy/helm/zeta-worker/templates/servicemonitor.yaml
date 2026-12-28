@@ -1,3 +1,7 @@
+{{- /*
+Optional Prometheus Operator ServiceMonitor scraping /actuator/prometheus on the Worker management port (8080).
+可选的 Prometheus Operator ServiceMonitor，用于定期抓取 Worker 管理端口（8080）上的 /actuator/prometheus 指标。
+*/}}
 {{- if .Values.serviceMonitor.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor

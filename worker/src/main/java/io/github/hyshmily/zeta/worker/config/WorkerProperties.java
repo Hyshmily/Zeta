@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.config;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.github.hyshmily.zeta.transport.TransportProperties;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
@@ -80,8 +81,9 @@ public class WorkerProperties {
   private String epochFile = "";
 
   /**
-   * Path to a reloadable YAML rules file. Blank falls back to
-   * {@code spring.config.additional-location}.
+   * Path to a reloadable YAML rules file. When set explicitly and the file exists, its rules,
+   * {@code auth-tokens}, and {@code allowed-client-identities} are loaded at startup and watched
+   * for live reloads; blank falls back to {@code spring.config.additional-location}.
    */
   @NotNull
   private String rulesFile = "";
@@ -131,7 +133,8 @@ public class WorkerProperties {
   /**
    * Optional per-tenant configuration overrides keyed by {@code zeta.app-name}. When non-empty,
    * top-level {@code zeta.app-name} must remain its default value and unset fields in each entry
-   * inherit from top-level {@code zeta.worker.*} and {@code zeta.transport.auth-tokens}.
+   * inherit from top-level {@code zeta.worker.*}, {@code zeta.transport.auth-tokens}, and
+   * {@code zeta.transport.tls.allowed-client-identities}.
    */
   @Valid
   @NotNull
@@ -161,7 +164,7 @@ public class WorkerProperties {
   /** Validates tenant keys match {@code ^[A-Za-z0-9_-]+$}, specs are non-null, and overrides are valid. */
   @JsonIgnore
   @AssertTrue(
-    message = "zeta.worker.tenants keys must match ^[A-Za-z0-9_-]+$, entries must be non-null, and tenant window must be >= 100ms"
+    message = "zeta.worker.tenants keys must match ^[A-Za-z0-9_-]+$, entries must be non-null, tenant window must be >= 100ms, tenant auth-tokens must contain no null/blank entries, and tenant allowed-client-identities must use valid identity patterns"
   )
   public boolean isTenantsValid() {
     if (tenants == null) {
@@ -174,6 +177,15 @@ public class WorkerProperties {
         return false;
       }
       if (spec.getWindow() != null && !isAtLeast(spec.getWindow(), MIN_INTERVAL_MS)) {
+        return false;
+      }
+      if (spec.getAuthTokens() != null && !TransportProperties.areAuthTokensValid(spec.getAuthTokens())) {
+        return false;
+      }
+      if (
+        spec.getAllowedClientIdentities() != null &&
+        !TransportProperties.areAllowedClientIdentitiesValid(spec.getAllowedClientIdentities())
+      ) {
         return false;
       }
     }
@@ -274,12 +286,15 @@ public class WorkerProperties {
 
   /**
    * Per-tenant override block under {@code zeta.worker.tenants.<appName>}. Every unset ({@code null})
-   * field inherits from top-level {@code zeta.worker.*} or {@code zeta.transport.auth-tokens}.
+   * field inherits from top-level {@code zeta.worker.*}, {@code zeta.transport.auth-tokens}, or
+   * {@code zeta.transport.tls.allowed-client-identities}.
    */
   @Data
   public static class TenantSpec {
 
     private @Nullable List<String> authTokens;
+
+    private @Nullable List<String> allowedClientIdentities;
 
     private @Nullable String rulesFile;
 

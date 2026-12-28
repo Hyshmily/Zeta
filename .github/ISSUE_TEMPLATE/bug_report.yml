@@ -28,6 +28,7 @@ body:
         - Standalone (local L1 cache only)
         - Cluster — Static Worker list
         - Cluster — Kubernetes DNS discovery
+        - Cluster — Spring Cloud discovery://
         - Cluster — Custom WorkerDiscovery SPI
         - Worker server only
         - Other / N/A
@@ -52,7 +53,7 @@ body:
     attributes:
       label: Versions
       description: Zeta version, Spring Boot version, Java runtime, OS/orchestrator, and gRPC version (if overridden via `grpc-bom`).
-      placeholder: "Zeta 2.0.0, Spring Boot 3.5.16, Temurin 17, Linux/Kubernetes, gRPC 1.85.1"
+      placeholder: "Zeta 2.0.0, Spring Boot 3.5.16, Temurin 17, Linux/Kubernetes, gRPC 1.86.0"
     validations:
       required: true
   - type: textarea

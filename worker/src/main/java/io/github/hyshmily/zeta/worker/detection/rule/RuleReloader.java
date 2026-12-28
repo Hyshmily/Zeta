@@ -32,6 +32,13 @@ public interface RuleReloader {
   @Nullable
   Path sourcePath();
 
-  /** Outcome of one reload attempt. */
+  /**
+   * Outcome of one reload attempt.
+   *
+   * @param reloaded   {@code true} when rules, auth tokens, or client-identity allowlists changed
+   * @param rulesHash  active rule-set fingerprint
+   * @param rulesCount number of explicit non-default rules
+   * @param reloads    cumulative number of published rule-set reloads
+   */
   record ReloadResult(boolean reloaded, String rulesHash, int rulesCount, long reloads) {}
 }

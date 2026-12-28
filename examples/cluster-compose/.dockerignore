@@ -1,0 +1,5 @@
+# Only target/app.jar is needed inside the build context.
+*
+!target/
+target/*
+!target/app.jar

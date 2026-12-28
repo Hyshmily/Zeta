@@ -79,9 +79,14 @@ QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 EXPR_RE = re.compile(r"^(\s*)(?:-\s+)?expr:\s*(.*)$")
 DOC_PAIR_FILES = (
     ("README.md", "README.zh.md"),
+    ("docs/API.md", "docs/API.zh.md"),
+    ("docs/EXTENSIONS.md", "docs/EXTENSIONS.zh.md"),
     ("docs/CONFIG.md", "docs/CONFIG.zh.md"),
     ("docs/MONITOR.md", "docs/MONITOR.zh.md"),
     ("docs/DEPLOY.md", "docs/DEPLOY.zh.md"),
+    ("examples/standalone/README.md", "examples/standalone/README.zh.md"),
+    ("examples/cluster-compose/README.md", "examples/cluster-compose/README.zh.md"),
+    ("examples/worker-nacos/README.md", "examples/worker-nacos/README.zh.md"),
 )
 
 
@@ -292,6 +297,7 @@ def markdown_files() -> list[pathlib.Path]:
     files = sorted(REPO_ROOT.glob("*.md"))
     files.extend(sorted((REPO_ROOT / ".github").glob("*.md")))
     files.extend(sorted((REPO_ROOT / "docs").rglob("*.md")))
+    files.extend(sorted((REPO_ROOT / "examples").rglob("*.md")))
     return files
 
 
@@ -829,6 +835,7 @@ class RepoContractsTest(unittest.TestCase):
         self.assertEqual(publish_text.count("Verify tag matches pom.xml version"), 1)
         self.assertIn("Verify tag matches pom.xml version", jobs["verify"])
         self.assertIn("github.ref_type == 'tag'", jobs["verify"])
+        self.assertIn("aquasecurity/trivy-action@", jobs["verify"])
 
         self.assertIn("publish-central", jobs)
         central = jobs["publish-central"]
@@ -1113,7 +1120,11 @@ class RepoContractsTest(unittest.TestCase):
 
     def test_helm_statefulset_env_names_valid(self) -> None:
         statefulset = (HELM_CHART_DIR / "templates/statefulset.yaml").read_text(encoding="utf-8")
-        env_names = re.findall(r"""(?m)^\s*-\s+name:\s*['"]?(ZETA_[A-Z0-9_]+)['"]?\s*$""", statefulset)
+        raw_env_names = re.findall(
+            r"""(?m)^\s*-\s+name:\s*['"]?(ZETA_[A-Z0-9_]+(?:\{\{[^}]*\}\})?)['"]?\s*$""",
+            statefulset,
+        )
+        env_names = [re.sub(r"\{\{[^}]*\}\}", "0", name) for name in raw_env_names]
         self.assertTrue(env_names, "No ZETA_* env vars parsed from Helm statefulset.yaml")
         exact, indexed = known_zeta_env_patterns()
         invalid = sorted(
@@ -1124,6 +1135,65 @@ class RepoContractsTest(unittest.TestCase):
             }
         )
         self.assertEqual(invalid, [], "Unknown ZETA_* env vars in Helm statefulset.yaml: " + ", ".join(invalid))
+
+    def test_dependabot_and_ci_k8s_validate_contracts(self) -> None:
+        dependabot_path = REPO_ROOT / ".github/dependabot.yml"
+        self.assertTrue(dependabot_path.is_file(), ".github/dependabot.yml must exist")
+        dependabot = dependabot_path.read_text(encoding="utf-8")
+        for ecosystem in ("maven", "github-actions", "docker", "npm"):
+            with self.subTest(ecosystem=ecosystem):
+                self.assertRegex(
+                    dependabot,
+                    rf"""(?m)^\s*-\s+package-ecosystem:\s*['"]?{re.escape(ecosystem)}['"]?\s*$""",
+                    f".github/dependabot.yml missing package-ecosystem: {ecosystem}",
+                )
+
+        ci_jobs = parse_workflow_jobs(read(".github/workflows/ci.yml"))
+        self.assertIn("k8s-validate", ci_jobs, ".github/workflows/ci.yml missing k8s-validate job")
+        k8s_job = ci_jobs["k8s-validate"]
+        for fragment in ("azure/setup-helm@", "kubeconform", "scripts/verify_helm.py"):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, k8s_job, f"ci.yml:k8s-validate missing {fragment!r}")
+
+    def test_examples_standalone_poms_and_version_parity(self) -> None:
+        version = harness.pom_version(REPO_ROOT / "pom.xml")
+        reactor = set(harness.reactor_modules())
+        expected_examples = {
+            "standalone": "zeta",
+            "cluster-compose": "zeta-transport-grpc",
+            "worker-nacos": "zeta-worker",
+        }
+        for name, expected_artifact in expected_examples.items():
+            rel = f"examples/{name}"
+            pom_path = REPO_ROOT / rel / "pom.xml"
+            with self.subTest(example=name):
+                self.assertTrue(pom_path.is_file(), f"Missing {rel}/pom.xml")
+                self.assertNotIn(rel, reactor, f"{rel} must stay outside root pom.xml <modules>")
+                pom = ElementTree.parse(pom_path).getroot()
+                props = {
+                    node.tag.rpartition("}")[2]: (node.text or "").strip()
+                    for node in harness.find_all(pom, "properties/*")
+                }
+
+                def resolve_prop(raw: str | None) -> str | None:
+                    if raw and raw.startswith("${") and raw.endswith("}"):
+                        return props.get(raw[2:-1])
+                    return raw
+
+                self.assertEqual(
+                    resolve_prop(harness.find_text(pom, "version")),
+                    version,
+                    f"{rel}/pom.xml project version drift",
+                )
+                zeta_deps: dict[str, str | None] = {}
+                for dep in harness.find_all(pom, "dependencies/dependency"):
+                    if harness.find_text(dep, "groupId") == "io.github.hyshmily":
+                        artifact_id = harness.find_text(dep, "artifactId")
+                        if artifact_id:
+                            zeta_deps[artifact_id] = resolve_prop(harness.find_text(dep, "version"))
+                self.assertIn(expected_artifact, zeta_deps, f"{rel}/pom.xml missing {expected_artifact} dependency")
+                for artifact_id, dep_version in zeta_deps.items():
+                    self.assertEqual(dep_version, version, f"{rel}/pom.xml version drift for {artifact_id}")
 
     def test_tracked_text_files_obey_gitattributes_lf(self) -> None:
         gitattributes = read(".gitattributes")

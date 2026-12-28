@@ -1,0 +1,73 @@
+# Spring Boot configuration for the custom Nacos-registered Zeta Worker (io.github.hyshmily:zeta-worker).
+# 自定义 Nacos 服务发现版 Zeta Worker（基于 io.github.hyshmily:zeta-worker 库）的 Spring Boot 配置文件。
+spring:
+  application:
+    # Service name registered in Nacos; Apps discover replicas with `discovery://zeta-worker`.
+    # 注册到 Nacos 的服务名；业务 App 配置 `discovery://zeta-worker` 即可自动发现所有副本。
+    name: zeta-worker
+  lifecycle:
+    # Allow up to 15s per shutdown phase to broadcast draining state and flush active gRPC streams cleanly.
+    # 每个停机阶段最多等待 15s，用于广播 draining 状态并优雅排空活跃 gRPC 流。
+    timeout-per-shutdown-phase: 15s
+  cloud:
+    nacos:
+      discovery:
+        # Nacos server address (host:port) for service registration.
+        # 用于服务注册的 Nacos 服务器地址（host:port）。
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+        # Advertise the Worker's gRPC stream port in instance metadata so Apps connect to port 9090, not HTTP 8080.
+        # 在实例元数据中宣告 Worker 的 gRPC 流端口，确保 App 连接 9090 端口而非 HTTP 管理端口 8080。
+        metadata:
+          "zeta.grpc.port": "${ZETA_TRANSPORT_PORT:9090}"
+
+server:
+  # Management-only HTTP port (8080); gRPC traffic is served on zeta.transport.port (9090).
+  # 仅用于管理与监控的 HTTP 端口（8080）；gRPC 流流量由 zeta.transport.port（9090）承载。
+  port: ${SERVER_PORT:8080}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # Expose health and prometheus by default; opt into zeta only on private/internal networks.
+        # 默认仅暴露 health 与 prometheus；仅建议在内网或受保护管理网络中显式开启 zeta 端点。
+        include: ${MANAGEMENT_EXPOSURE:health,prometheus}
+  endpoint:
+    health:
+      # Enable Kubernetes/Docker liveness and readiness probe groups; readiness flips to REFUSING_TRAFFIC on shutdown.
+      # 启用 Kubernetes/Docker 存活与就绪探针分组；优雅停机期间 readinessState 会切换为 REFUSING_TRAFFIC。
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include:
+            - livenessState
+            - ping
+        readiness:
+          include:
+            - readinessState
+
+zeta:
+  # Single-tenant application name matching every App's zeta.app-name.
+  # 单租户模式下的应用名，须与业务侧所有 App 的 zeta.app-name 保持一致。
+  app-name: ${ZETA_APP_NAME:order-service}
+  transport:
+    # gRPC stream listener port advertised via Nacos metadata key `zeta.grpc.port`.
+    # gRPC 流监听端口，同时通过上方 Nacos 元数据键 `zeta.grpc.port` 对外宣告。
+    port: ${ZETA_TRANSPORT_PORT:9090}
+  worker:
+    # Explicitly activate WorkerAutoConfiguration (automatically disables App-side Zeta auto-configurations).
+    # 显式启用 WorkerAutoConfiguration（同时会自动禁用 App 侧的 Zeta 自动装配）。
+    enabled: true
+    # Leave blank to inherit Zeta's resolution order: ZETA_WORKER_NODE_ID -> INSTANCE_ID -> non-ephemeral HOSTNAME.
+    # 留空时按 Zeta 默认顺序自动解析节点 ID：ZETA_WORKER_NODE_ID -> INSTANCE_ID -> 非临时 HOSTNAME。
+    node-id: ${ZETA_WORKER_NODE_ID:}
+    # Leave blank for local runs (${java.io.tmpdir}/zeta-epoch-<id>); Dockerfile sets /var/lib/zeta/epoch.
+    # 本地运行留空时默认使用 ${java.io.tmpdir}/zeta-epoch-<id>；容器镜像中 Dockerfile 已设为 /var/lib/zeta/epoch。
+    epoch-file: ${ZETA_WORKER_EPOCH_FILE:}
+    # Optional explicit rules YAML path loaded at startup and watched for live reload; leave blank to watch spring.config.additional-location.
+    # 可选的显式规则文件路径，启动时加载并监听热重载；留空时自动监听 spring.config.additional-location 指向的外部配置文件。
+    rules-file: ${ZETA_WORKER_RULES_FILE:}
+    # Wait duration after broadcasting the draining heartbeat before closing gRPC streams on graceful shutdown.
+    # 优雅停机广播 draining 心跳后、关闭 gRPC 流之前的引流等待时长。
+    shutdown-drain-delay: 3s

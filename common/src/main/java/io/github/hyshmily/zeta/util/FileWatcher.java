@@ -71,6 +71,9 @@ public final class FileWatcher implements AutoCloseable {
   private final Runnable onChange;
   private final long fallbackPollMs;
   private final Set<Path> parentDirs;
+  private final byte[][] encodedPaths;
+  private final MessageDigest shaDigest;
+  private final boolean checkImmediately;
   private final WatchService watchService;
   private final ReentrantLock lifecycleLock = new ReentrantLock();
   private final Map<Path, WatchKey> registeredKeys = new HashMap<>();
@@ -83,7 +86,9 @@ public final class FileWatcher implements AutoCloseable {
   private volatile boolean closed;
 
   /**
-   * Creates a watcher using {@link #DEFAULT_DEBOUNCE_MS} and {@link #DEFAULT_FALLBACK_POLL_MS}.
+   * Creates an unseeded watcher using {@link #DEFAULT_DEBOUNCE_MS} and
+   * {@link #DEFAULT_FALLBACK_POLL_MS}, snapshotting current file contents so only subsequent
+   * changes fire {@code onChange}.
    *
    * @param name     suffix for the daemon thread name ({@code zeta-file-watch-<name>-N})
    * @param files    non-empty list of files to watch together
@@ -91,11 +96,11 @@ public final class FileWatcher implements AutoCloseable {
    * @throws IOException if the underlying {@link WatchService} cannot be opened
    */
   public FileWatcher(String name, List<Path> files, Runnable onChange) throws IOException {
-    this(name, files, onChange, DEFAULT_DEBOUNCE_MS, DEFAULT_FALLBACK_POLL_MS);
+    this(name, files, onChange, DEFAULT_DEBOUNCE_MS, DEFAULT_FALLBACK_POLL_MS, false, null);
   }
 
   /**
-   * Creates a watcher with explicit debounce and fallback polling intervals.
+   * Creates an unseeded watcher with explicit debounce and fallback polling intervals.
    *
    * @param name           suffix for the daemon thread name ({@code zeta-file-watch-<name>-N})
    * @param files          non-empty list of files to watch together
@@ -106,6 +111,64 @@ public final class FileWatcher implements AutoCloseable {
    */
   public FileWatcher(String name, List<Path> files, Runnable onChange, long debounceMs, long fallbackPollMs)
     throws IOException {
+    this(name, files, onChange, debounceMs, fallbackPollMs, false, null);
+  }
+
+  /**
+   * Creates a seeded watcher whose baseline fingerprint was captured earlier during startup.
+   *
+   * <p>Passing {@code null} seeds a missing-at-startup file; passing bytes from
+   * {@link #fingerprint(Path, byte[])} seeds the exact startup snapshot. On {@link #start()}, the
+   * watcher checks immediately so a file created or modified between startup loading and watcher
+   * start is not missed.
+   *
+   * @param name               suffix for the daemon thread name ({@code zeta-file-watch-<name>-N})
+   * @param files              non-empty list of files to watch together
+   * @param onChange           callback invoked when the combined content fingerprint changes
+   * @param initialFingerprint baseline fingerprint from startup, or {@code null} when absent then
+   * @throws IOException if the underlying {@link WatchService} cannot be opened
+   */
+  public static FileWatcher seeded(
+    String name,
+    List<Path> files,
+    Runnable onChange,
+    byte@Nullable [] initialFingerprint
+  ) throws IOException {
+    return new FileWatcher(
+      name,
+      files,
+      onChange,
+      DEFAULT_DEBOUNCE_MS,
+      DEFAULT_FALLBACK_POLL_MS,
+      true,
+      initialFingerprint == null ? null : initialFingerprint.clone()
+    );
+  }
+
+  /**
+   * Computes the length-delimited SHA-256 fingerprint for a single file's already-read bytes,
+   * matching {@link FileWatcher}'s internal fingerprint format so startup reads need no second I/O.
+   */
+  public static byte[] fingerprint(Path file, byte[] content) {
+    Path normalized = file.toAbsolutePath().normalize();
+    byte[] pathBytes = normalized.toString().getBytes(StandardCharsets.UTF_8);
+    MessageDigest digest = sha256();
+    updateInt(digest, pathBytes.length);
+    digest.update(pathBytes);
+    updateInt(digest, content.length);
+    digest.update(content);
+    return digest.digest();
+  }
+
+  private FileWatcher(
+    String name,
+    List<Path> files,
+    Runnable onChange,
+    long debounceMs,
+    long fallbackPollMs,
+    boolean seeded,
+    byte@Nullable [] initialFingerprint
+  ) throws IOException {
     if (name == null || name.isBlank()) {
       throw new IllegalArgumentException("name must not be blank");
     }
@@ -138,14 +201,20 @@ public final class FileWatcher implements AutoCloseable {
 
     this.name = name;
     this.files = List.copyOf(normalizedFiles);
+    this.encodedPaths = new byte[this.files.size()][];
+    for (int i = 0; i < this.files.size(); i++) {
+      this.encodedPaths[i] = this.files.get(i).toString().getBytes(StandardCharsets.UTF_8);
+    }
     this.parentDirs = Set.copyOf(parents);
     this.onChange = onChange;
     this.debounceMs = debounceMs;
     this.fallbackPollMs = fallbackPollMs;
+    this.checkImmediately = seeded;
+    this.shaDigest = sha256();
     this.watchService = FileSystems.getDefault().newWatchService();
     try {
       ensureDirectoriesRegistered();
-      this.lastFingerprint = computeFingerprint();
+      this.lastFingerprint = seeded ? initialFingerprint : computeFingerprint();
     } catch (RuntimeException e) {
       closeWatchServiceQuietly();
       throw e;
@@ -196,6 +265,9 @@ public final class FileWatcher implements AutoCloseable {
 
   private void runLoop() {
     try {
+      if (checkImmediately && !closed) {
+        checkForChanges();
+      }
       while (!closed) {
         WatchKey key;
         try {
@@ -315,8 +387,10 @@ public final class FileWatcher implements AutoCloseable {
   }
 
   private byte@Nullable [] computeFingerprint() {
-    MessageDigest digest = sha256();
-    for (Path file : files) {
+    MessageDigest digest = shaDigest;
+    digest.reset();
+    for (int i = 0; i < files.size(); i++) {
+      Path file = files.get(i);
       if (!Files.isRegularFile(file)) {
         return null;
       }
@@ -326,7 +400,7 @@ public final class FileWatcher implements AutoCloseable {
       } catch (IOException e) {
         return null;
       }
-      byte[] pathBytes = file.toString().getBytes(StandardCharsets.UTF_8);
+      byte[] pathBytes = encodedPaths[i];
       updateInt(digest, pathBytes.length);
       digest.update(pathBytes);
       updateInt(digest, content.length);

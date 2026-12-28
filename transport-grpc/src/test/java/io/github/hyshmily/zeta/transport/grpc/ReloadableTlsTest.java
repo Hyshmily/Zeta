@@ -125,7 +125,13 @@ class ReloadableTlsTest {
     noReload.setReload(false);
     try (ReloadableTls server = ReloadableTls.forServer(noReload, null)) {
       assertThat(server.sslContext()).isNotNull();
+      assertThat(server.requiresClientAuth()).isFalse();
       server.start();
+    }
+
+    TransportProperties.Tls clientWithTrust = resourceTls(null, null, "rot-ca-a.pem");
+    try (ReloadableTls client = ReloadableTls.forClient(clientWithTrust, null)) {
+      assertThat(client.requiresClientAuth()).isFalse();
     }
   }
 

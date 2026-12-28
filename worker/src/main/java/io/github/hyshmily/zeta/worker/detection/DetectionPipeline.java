@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.detection;
 
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
+import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
@@ -86,6 +87,11 @@ public class DetectionPipeline {
     return detector.sliceIndex(nowMs);
   }
 
+  /** Captures the active rule-resolution view once per report batch. */
+  public RuleResolver.View snapshotView() {
+    return rules.current();
+  }
+
   /**
    * Feeds one reported count with the batch's precomputed window slice.
    *
@@ -101,7 +107,14 @@ public class DetectionPipeline {
    * @param nowSlice the slice sampled once for the whole batch
    */
   public void onReport(String key, long count, long nowSlice) {
-    RuleResolver.View view = rules.current();
+    onReport(rules.current(), key, count, nowSlice);
+  }
+
+  /**
+   * Feeds one reported count against a batch-captured {@link RuleResolver.View} and precomputed
+   * window slice, eliminating per-key volatile view reads and duplicate exact-rule lookups.
+   */
+  public void onReport(RuleResolver.View view, String key, long count, long nowSlice) {
     if (!view.hasShareRules() && !view.hasSurgeRules()) {
       if (registry.isHot(key)) {
         // The count still feeds the cool-down window; the sum is re-read under the key lock when
@@ -113,10 +126,11 @@ public class DetectionPipeline {
       // The window sum never exceeds the batch that just entered it, so the maximum only repairs
       // the two paths that drop the add: a refused admission at the tracked-key cap and a write
       // that arrived after its slice had slid out of the window.
-      long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, view.hasExactRule(key)), count);
+      RuleBinding exact = view.exactRule(key);
+      long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, exact != null), count);
       // Effective EXACT rules are indexed before the floor so a low EXACT threshold cannot pull
       // every warm key into the match cache.
-      RuleBinding binding = view.resolveIfEligible(key, sum);
+      RuleBinding binding = view.resolveIfEligible(key, sum, exact);
       if (binding == null) {
         return;
       }
@@ -135,7 +149,8 @@ public class DetectionPipeline {
       return;
     }
 
-    long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, view.hasExactRule(key)), count);
+    boolean bypassGate = binding.rule().type() == MatchType.EXACT;
+    long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, bypassGate), count);
     if (sum < binding.rule().hotCount()) {
       return;
     }

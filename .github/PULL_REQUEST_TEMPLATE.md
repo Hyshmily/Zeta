@@ -20,6 +20,7 @@
 - [ ] `npx prettier --check .` passes
 - [ ] `python3 -m unittest discover -s scripts -p "test_*.py" -v` passes (when touching scripts, workflows, POMs, metadata, wire fixtures, packaging, or docs)
 - [ ] Downlevel gRPC compatibility check passes with `-Dgrpc.version=1.72.0` (if touching `transport-grpc`)
+- [ ] Updated `docs/API.md` + `docs/API.zh.md` and/or `docs/EXTENSIONS.md` + `docs/EXTENSIONS.zh.md` (if public APIs, annotations, listeners, policies, customizers, or discovery SPI changed)
 - [ ] Updated `META-INF/additional-spring-configuration-metadata.json` and both `docs/CONFIG.md` + `docs/CONFIG.zh.md` (if `@ConfigurationProperties` changed)
 - [ ] Updated both `docs/MONITOR.md` + `docs/MONITOR.zh.md` (if endpoints or Micrometer meters changed)
 - [ ] Updated `docs/DEPLOY.md` + `docs/DEPLOY.zh.md` and `CHANGELOG.md` (`[Unreleased]`) (if deployment, upgrade, or user-facing behavior changed)

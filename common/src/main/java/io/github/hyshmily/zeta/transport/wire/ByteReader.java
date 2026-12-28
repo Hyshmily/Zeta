@@ -88,8 +88,12 @@ public final class ByteReader {
    * @throws IllegalArgumentException when the encoding is longer than an int permits
    */
   public int readVarInt() {
-    int result = 0;
-    for (int shift = 0; shift < Integer.SIZE; shift += 7) {
+    byte first = buffer[position++];
+    if (first >= 0) {
+      return first;
+    }
+    int result = first & 0x7F;
+    for (int shift = 7; shift < Integer.SIZE; shift += 7) {
       byte next = buffer[position++];
       // The fifth group carries only four payload bits: anything above them would be shifted out of
       // the int and silently truncate the value.
@@ -111,8 +115,12 @@ public final class ByteReader {
    * @throws IllegalArgumentException when the encoding is longer than a long permits
    */
   public long readVarLong() {
-    long result = 0L;
-    for (int shift = 0; shift < Long.SIZE; shift += 7) {
+    byte first = buffer[position++];
+    if (first >= 0) {
+      return first;
+    }
+    long result = first & 0x7FL;
+    for (int shift = 7; shift < Long.SIZE; shift += 7) {
       byte next = buffer[position++];
       // The tenth group carries a single payload bit: the rest would shift past bit 63 and be lost.
       if (shift == 63 && (next & 0xFE) != 0) {

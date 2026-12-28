@@ -30,6 +30,7 @@ import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -173,6 +174,107 @@ class AuthTokenAndTlsLoopbackIT {
         Await.until(transport::isConnected);
         assertThat(greeted.await(5, TimeUnit.SECONDS)).isTrue();
       }
+    }
+  }
+
+  @Test
+  void multiTenantMtlsRejectsSpoofedTenantIdentityAndAllowsAfterLiveAllowlistUpdate() throws Exception {
+    TransportProperties.Tls oneWayTls = tls(true, "server-cert.pem", "server-key.pem", "");
+    Map<String, GrpcWorkerServer.TenantAccess> singlePolicy = Map.of(
+      "alpha",
+      new GrpcWorkerServer.TenantAccess(List.of(), List.of("cn:zeta-test-app"))
+    );
+    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, oneWayTls, null, singlePolicy))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessageContaining("requires mTLS");
+
+    TransportProperties.Tls serverMtls = tls(true, "server-cert.pem", "server-key.pem", "ca.pem");
+    TransportProperties.Tls clientMtls = tls(true, "client-cert.pem", "client-key.pem", "ca.pem");
+    Map<String, GrpcWorkerServer.TenantAccess> tenants = Map.of(
+      "alpha",
+      new GrpcWorkerServer.TenantAccess(List.of(), List.of("cn:zeta-test-app")),
+      "beta",
+      new GrpcWorkerServer.TenantAccess(List.of(), List.of("cn:other-app"))
+    );
+    Logger serverLogger = (Logger) LoggerFactory.getLogger(GrpcWorkerServer.class);
+    Logger clientLogger = (Logger) LoggerFactory.getLogger(GrpcTransport.class);
+    CapturingAppender serverAppender = new CapturingAppender();
+    CapturingAppender clientAppender = new CapturingAppender();
+    boolean prevServerAdditive = serverLogger.isAdditive();
+    boolean prevClientAdditive = clientLogger.isAdditive();
+    serverAppender.start();
+    clientAppender.start();
+    serverLogger.addAppender(serverAppender);
+    clientLogger.addAppender(clientAppender);
+    serverLogger.setAdditive(false);
+    clientLogger.setAdditive(false);
+    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, serverMtls, null, tenants)) {
+      AtomicInteger alphaReports = new AtomicInteger();
+      AtomicInteger betaReports = new AtomicInteger();
+      CountDownLatch alphaGreeted = new CountDownLatch(1);
+      CountDownLatch betaGreeted = new CountDownLatch(1);
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {
+        if ("alpha".equals(tenant)) {
+          alphaReports.incrementAndGet();
+        } else {
+          betaReports.incrementAndGet();
+        }
+      });
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+      server.start();
+      assertThat(server.requiresClientAuth()).isTrue();
+
+      try (
+        GrpcTransport alpha = GrpcTransport.connect(
+          "localhost",
+          server.port(),
+          "alpha",
+          "alpha-1",
+          frame -> alphaGreeted.countDown(),
+          TUNING,
+          null,
+          null,
+          () -> null,
+          clientMtls
+        );
+        GrpcTransport beta = GrpcTransport.connect(
+          "localhost",
+          server.port(),
+          "beta",
+          "beta-1",
+          frame -> betaGreeted.countDown(),
+          TUNING,
+          null,
+          null,
+          () -> null,
+          clientMtls
+        )
+      ) {
+        assertThat(alphaGreeted.await(5, TimeUnit.SECONDS)).isTrue();
+        Await.until(alpha::isReady);
+        assertThat(alpha.send(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 1 }))).isTrue();
+        Await.until(() -> alphaReports.get() == 1);
+
+        Await.until(() -> !serverAppender.warnings.isEmpty() && !clientAppender.warnings.isEmpty());
+        assertThat(serverAppender.warnings).allMatch(msg ->
+          msg.contains("client certificate identity is not authorized for tenant 'beta'")
+        );
+        assertThat(clientAppender.warnings).allMatch(msg -> msg.contains("PERMISSION_DENIED"));
+        assertThat(betaGreeted.getCount()).isEqualTo(1);
+
+        server.updateAllowedClientIdentities("beta", List.of("cn:zeta-test-app"));
+        assertThat(betaGreeted.await(5, TimeUnit.SECONDS)).isTrue();
+        Await.until(beta::isReady);
+        assertThat(beta.send(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 2 }))).isTrue();
+        Await.until(() -> betaReports.get() == 1);
+      }
+    } finally {
+      clientLogger.setAdditive(prevClientAdditive);
+      clientLogger.detachAppender(clientAppender);
+      clientAppender.stop();
+      serverLogger.setAdditive(prevServerAdditive);
+      serverLogger.detachAppender(serverAppender);
+      serverAppender.stop();
     }
   }
 

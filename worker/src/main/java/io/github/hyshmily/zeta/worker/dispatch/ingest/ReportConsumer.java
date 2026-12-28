@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
+import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.SliceTotalWindow;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import lombok.extern.slf4j.Slf4j;
@@ -118,6 +119,7 @@ public class ReportConsumer {
     int size = message.size();
     long evalStartNanos = metrics.startReportEval();
     long nowSlice = pipeline.sliceIndex(TimeSource.monotonicMillis());
+    RuleResolver.View view = pipeline.snapshotView();
 
     int malformed = 0;
     long batchTotal = 0L;
@@ -131,7 +133,7 @@ public class ReportConsumer {
         continue;
       }
       batchTotal = count > Long.MAX_VALUE - batchTotal ? Long.MAX_VALUE : batchTotal + count;
-      pipeline.onReport(key, count, nowSlice);
+      pipeline.onReport(view, key, count, nowSlice);
     }
 
     if (trafficWindow != null && batchTotal > 0L) {

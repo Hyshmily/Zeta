@@ -257,7 +257,6 @@ class ZetaPropertiesTest {
     assertThat(defaults.discoveryRefreshMillis()).isEqualTo(30_000L);
     assertThat(defaults.getAuthTokens()).isEmpty();
     assertThat(defaults.primaryAuthToken()).isNull();
-    assertThat(defaults.normalizedAuthTokens()).isEmpty();
     assertThat(defaults.getTls().getBundle()).isEmpty();
     assertThat(defaults.getTls().isReload()).isTrue();
     assertThat(TransportProperties.AUTH_HEADER).isEqualTo("x-zeta-auth");
@@ -266,11 +265,9 @@ class ZetaPropertiesTest {
     tokens.setAuthTokens(List.of("  primary  ", "secondary"));
     assertThat(violationPropertyPaths(tokens)).isEmpty();
     assertThat(tokens.primaryAuthToken()).isEqualTo("primary");
-    assertThat(tokens.normalizedAuthTokens()).containsExactly("primary", "secondary");
     assertThat(TransportProperties.areAuthTokensValid(List.of("a", "b"))).isTrue();
     assertThat(TransportProperties.areAuthTokensValid(List.of("a", " "))).isFalse();
     assertThat(TransportProperties.areAuthTokensValid(null)).isFalse();
-    assertThat(TransportProperties.normalizeAuthTokens(Arrays.asList(" x ", null, " ", "y"))).containsExactly("x", "y");
     assertThat(TransportProperties.requireNormalizedAuthTokens("p", List.of(" k1 ", "k2"))).containsExactly("k1", "k2");
     assertThatThrownBy(() -> TransportProperties.requireNormalizedAuthTokens("p", List.of(" ")))
       .isInstanceOf(IllegalStateException.class)
@@ -321,6 +318,65 @@ class ZetaPropertiesTest {
     bundleAndCert.getTls().setCertChain("/etc/tls/cert.pem");
     bundleAndCert.getTls().setPrivateKey("/etc/tls/key.pem");
     assertThat(violationPropertyPaths(bundleAndCert)).contains("tls.tlsSourceExclusive");
+
+    TransportProperties identities = new TransportProperties();
+    identities
+      .getTls()
+      .setAllowedClientIdentities(
+        List.of(
+          "  dns:*.orders.svc.cluster.local  ",
+          "DNS:api.orders.svc.cluster.local",
+          "uri:spiffe://cluster.local/ns/orders/sa/app",
+          "CN:zeta-test-app",
+          "*.legacy.internal",
+          "10.0.0.1",
+          "app@example.com"
+        )
+      );
+    assertThat(violationPropertyPaths(identities)).isEmpty();
+    assertThat(
+      TransportProperties.requireNormalizedClientIdentities("p", identities.getTls().getAllowedClientIdentities())
+    ).containsExactly(
+      "dns:*.orders.svc.cluster.local",
+      "DNS:api.orders.svc.cluster.local",
+      "uri:spiffe://cluster.local/ns/orders/sa/app",
+      "CN:zeta-test-app",
+      "*.legacy.internal",
+      "10.0.0.1",
+      "app@example.com"
+    );
+
+    for (String invalid : new String[] {
+      "",
+      "   ",
+      "dns:",
+      "dns:   ",
+      "uri:",
+      "cn:",
+      "*",
+      "*.",
+      "*.a.",
+      "*..a",
+      "*.*.example.com",
+      "foo*.example.com",
+      "dns:*",
+      "dns:foo*.example.com",
+      "uri:*",
+      "uri:spiffe://cluster.local/*",
+      "cn:*",
+      "cn:app-*",
+    }) {
+      TransportProperties bad = new TransportProperties();
+      bad.getTls().setAllowedClientIdentities(List.of(invalid));
+      assertThat(violationPropertyPaths(bad)).as("identity=%s", invalid).contains("tls.allowedClientIdentitiesValid");
+      assertThat(TransportProperties.areAllowedClientIdentitiesValid(List.of(invalid))).isFalse();
+    }
+
+    assertThat(TransportProperties.areAllowedClientIdentitiesValid(null)).isFalse();
+    assertThat(TransportProperties.areAllowedClientIdentitiesValid(Arrays.asList("cn:ok", null))).isFalse();
+    assertThatThrownBy(() -> TransportProperties.requireNormalizedClientIdentities("p", List.of("uri:*")))
+      .isInstanceOf(IllegalStateException.class)
+      .hasMessage("p must not be null, contain blank entries, or use invalid identity patterns");
   }
 
   @Test

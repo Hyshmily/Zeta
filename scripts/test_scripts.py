@@ -23,6 +23,7 @@ import ci_summary
 import harness
 import run_accuracy_audit
 import run_jol_audit
+import verify_helm
 import verify_release
 import worker_smoke
 
@@ -1010,6 +1011,250 @@ class RunAccuracyAuditTest(TempRootTest):
         ):
             self.assertEqual(run_accuracy_audit.main(["--jar", str(self.jar)]), 1)
         self.assertIn("no java", err.getvalue())
+
+
+class VerifyHelmTest(TempRootTest):
+    def _synthetic_rendered(self, scenario: verify_helm.Scenario) -> str:
+        app_yml = "zeta:\n  worker:\n"
+        if scenario.name == "single-tenant-default":
+            app_yml += "    defaults:\n      hot-qps: 1000\n    rules:\n      - id: hot-orders\n"
+        elif scenario.name == "single-tenant-rules-list":
+            app_yml += "    rules:\n      - id: hot-orders\n"
+        elif scenario.name == "multi-tenant":
+            app_yml += (
+                "    tenants:\n"
+                "      order-service:\n"
+                "        allowed-client-identities:\n          - id1\n"
+                "        defaults:\n          hot-qps: 1\n"
+                "        rules:\n          - id: r1\n"
+                "      payment-service:\n"
+                "        allowed-client-identities:\n          - id2\n"
+            )
+        else:
+            app_yml = "{}"
+        indented_app = "\n".join(f"    {line}" for line in app_yml.splitlines())
+        body = "\n".join(
+            [
+                "apiVersion: v1",
+                "kind: ConfigMap",
+                "metadata:",
+                "  name: zeta-worker-config",
+                "data:",
+                "  application.yml: |",
+                indented_app,
+                "---",
+                "apiVersion: apps/v1",
+                "kind: StatefulSet",
+                *scenario.required_fragments,
+            ]
+        )
+        return body + "\n"
+
+    def test_build_commands_include_strict_flags_and_crd_schema(self) -> None:
+        chart_dir = self.root / verify_helm.CHART_REL
+        values_file = self.root / "values.yaml"
+        raw_manifest = self.root / verify_helm.RAW_MANIFEST_REL
+        self.assertEqual(verify_helm.build_lint_cmd("helm", chart_dir), ["helm", "lint", "--strict", str(chart_dir)])
+        self.assertEqual(
+            verify_helm.build_template_cmd("helm", chart_dir, values_file),
+            ["helm", "template", "zeta-worker", str(chart_dir), "-f", str(values_file)],
+        )
+        self.assertEqual(
+            verify_helm.build_kubeconform_cmd("kubeconform", "1.31.0", manifest_file=raw_manifest),
+            ["kubeconform", "-strict", "-summary", "-kubernetes-version", "1.31.0", str(raw_manifest)],
+        )
+        self.assertEqual(
+            verify_helm.build_kubeconform_cmd("kubeconform", "1.31.0", with_crd_schemas=True),
+            [
+                "kubeconform",
+                "-strict",
+                "-summary",
+                "-kubernetes-version",
+                "1.31.0",
+                "-schema-location",
+                "default",
+                "-schema-location",
+                verify_helm.CRD_SCHEMA_LOCATION,
+            ],
+        )
+        self.assertEqual(
+            verify_helm.build_kubeconform_cmd(
+                "kubeconform",
+                "1.31.0",
+                with_crd_schemas=True,
+                crd_schema_location="/tmp/schemas",
+            ),
+            [
+                "kubeconform",
+                "-strict",
+                "-summary",
+                "-kubernetes-version",
+                "1.31.0",
+                "-schema-location",
+                "default",
+                "-schema-location",
+                "/tmp/schemas",
+            ],
+        )
+
+    def test_resolve_tool_prefers_explicit_and_errors_when_missing(self) -> None:
+        self.assertEqual(verify_helm.resolve_tool("helm", "/custom/helm"), "/custom/helm")
+        with mock.patch.object(verify_helm.shutil, "which", return_value="/usr/bin/helm"):
+            self.assertEqual(verify_helm.resolve_tool("helm", None), "/usr/bin/helm")
+        with mock.patch.object(verify_helm.shutil, "which", return_value=None):
+            with self.assertRaises(FileNotFoundError):
+                verify_helm.resolve_tool("kubeconform", None)
+
+    def test_scenarios_cover_expected_cases(self) -> None:
+        names = {scenario.name for scenario in verify_helm.SCENARIOS}
+        self.assertEqual(
+            names,
+            {
+                "single-tenant-default",
+                "single-tenant-rules-list",
+                "multi-tenant",
+                "tls-pem-mtls",
+                "tls-ssl-bundle",
+                "servicemonitor-and-networkpolicy",
+            },
+        )
+        for scenario in verify_helm.SCENARIOS:
+            with self.subTest(scenario=scenario.name):
+                self.assertEqual(verify_helm.validate_yaml_structure(scenario.values_yaml), [])
+
+    def test_extract_configmap_application_yml(self) -> None:
+        rendered = """apiVersion: v1
+kind: Service
+metadata:
+  name: zeta-worker
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zeta-worker-config
+data:
+  application.yml: |
+    zeta:
+      worker:
+        rules:
+          - id: users
+            match: "users:*"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+"""
+        self.assertEqual(
+            verify_helm.extract_configmap_application_yml(rendered),
+            'zeta:\n  worker:\n    rules:\n      - id: users\n        match: "users:*"',
+        )
+        self.assertIsNone(verify_helm.extract_configmap_application_yml("kind: Service\n"))
+
+    def test_validate_yaml_structure_accepts_valid_and_rejects_broken_yaml(self) -> None:
+        valid_docs = (
+            "{}",
+            "",
+            'zeta:\n  worker:\n    defaults:\n      hot-qps: 1000\n    rules:\n    - id: a\n      match: "x:*"\n',
+            "zeta:\n  worker:\n    tenants:\n      svc:\n        allowed-client-identities:\n        - id-1\n        auth-tokens:\n        - tok-1\n        defaults:\n          hot-qps: 1\n        rules:\n        - id: r1\n          match: a:*\n      svc2:\n        auth-tokens:\n        - tok-2\n",
+            "zeta:\n  worker:\n    rules:\n      - id: a\n        note: |\n          free text: [not yaml\n",
+            "appName: order-service # inline comment\nlist:\n  - 'a: b' # trailing\n  - \"c#d\"\n",
+        )
+        invalid_docs = (
+            ("zeta:\n\tworker: {}\n", "tab character"),
+            ("zeta:\n  worker:\n    a: 1\n    - bad\n", "sequence item misaligned"),
+            ("zeta:\n  worker: 1\n    child: 2\n", "unexpected indent"),
+            ("zeta:\n  worker:\n    a: 1\n   b: 2\n", "does not match any outer block"),
+            ("zeta:\n  match: \"unclosed\n", "unclosed quote"),
+            ("zeta:\n  items: [1, 2\n", "unclosed delimiter"),
+            ("zeta:\n  just-a-scalar\n", "invalid mapping entry"),
+            ("- item\n", "root must be a mapping"),
+        )
+        with mock.patch.object(verify_helm, "_yaml", None):
+            for doc in valid_docs:
+                with self.subTest(valid=doc):
+                    self.assertEqual(verify_helm.validate_yaml_structure(doc), [])
+            for doc, expected in invalid_docs:
+                with self.subTest(invalid=expected):
+                    errs = verify_helm.validate_yaml_structure(doc)
+                    self.assertTrue(errs, f"Expected error containing {expected!r} for {doc!r}")
+                    self.assertIn(expected, "\n".join(errs))
+
+    def test_check_rendered_scenario_flags_leaks_fragments_and_bad_configmap(self) -> None:
+        scenario = verify_helm.SCENARIOS[4]  # tls-ssl-bundle
+        good = self._synthetic_rendered(scenario)
+        self.assertEqual(verify_helm.check_rendered_scenario(scenario, good), [])
+
+        bad = good + "\n<no value>\n/etc/zeta/tls\n"
+        errors = verify_helm.check_rendered_scenario(scenario, bad)
+        joined = "\n".join(errors)
+        self.assertIn("<no value>", joined)
+        self.assertIn("forbidden fragment: '/etc/zeta/tls'", joined)
+
+        missing_cm = "kind: StatefulSet\nZETA_TRANSPORT_TLS_ENABLED\nZETA_TRANSPORT_TLS_BUNDLE\nzeta-grpc\n"
+        self.assertTrue(
+            any("ConfigMap data.application.yml" in err for err in verify_helm.check_rendered_scenario(scenario, missing_cm))
+        )
+
+    def test_verify_runs_lint_raw_and_all_scenarios_with_mocked_runner(self) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+        seen_values_files: list[pathlib.Path] = []
+        by_name = {scenario.name: scenario for scenario in verify_helm.SCENARIOS}
+
+        def fake_runner(cmd: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            calls.append((cmd, stdin_text))
+            if cmd[:2] == ["helm", "lint"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="1 chart(s) linted\n", stderr="")
+            if cmd[:2] == ["helm", "template"]:
+                values_path = pathlib.Path(cmd[-1])
+                seen_values_files.append(values_path)
+                self.assertTrue(values_path.is_file())
+                scenario = by_name[values_path.stem]
+                return subprocess.CompletedProcess(cmd, 0, stdout=self._synthetic_rendered(scenario), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="Summary: 5 resources found\n", stderr="")
+
+        with redirect_stdout(io.StringIO()):
+            errors = verify_helm.verify(self.root, helm="helm", kubeconform="kubeconform", runner=fake_runner)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 2 + 2 * len(verify_helm.SCENARIOS))
+        self.assertEqual(calls[0][0][:3], ["helm", "lint", "--strict"])
+        self.assertEqual(calls[1][0][-1], str(self.root / verify_helm.RAW_MANIFEST_REL))
+        self.assertTrue(all(not path.exists() for path in seen_values_files), "temp values files must be cleaned up")
+
+        def failing_lint(cmd: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["helm", "lint"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="lint failed")
+            if cmd[:2] == ["helm", "template"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="bad template")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="schema error")
+
+        errors = verify_helm.verify(self.root, helm="helm", kubeconform="kubeconform", runner=failing_lint)
+        self.assertEqual(len(errors), 2 + len(verify_helm.SCENARIOS))
+        self.assertIn("lint failed", errors[0])
+        self.assertIn("schema error", errors[1])
+
+    def test_main_returns_exit_code_for_missing_tool_and_verify_result(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(verify_helm, "resolve_tool", side_effect=FileNotFoundError("no helm")), redirect_stderr(err):
+            self.assertEqual(verify_helm.main([]), 1)
+        self.assertIn("no helm", err.getvalue())
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(verify_helm, "resolve_tool", side_effect=lambda name, _exp: name),
+            mock.patch.object(verify_helm, "verify", return_value=[]),
+            redirect_stdout(out),
+        ):
+            self.assertEqual(verify_helm.main([]), 0)
+        self.assertIn("PASS: validated Helm chart", out.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(verify_helm, "resolve_tool", side_effect=lambda name, _exp: name),
+            mock.patch.object(verify_helm, "verify", return_value=["boom"]),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(verify_helm.main([]), 1)
+        self.assertIn("FAIL: boom", err.getvalue())
 
 
 if __name__ == "__main__":

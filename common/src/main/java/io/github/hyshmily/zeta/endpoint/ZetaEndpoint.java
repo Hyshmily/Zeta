@@ -18,7 +18,9 @@ package io.github.hyshmily.zeta.endpoint;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import io.github.hyshmily.zeta.EntryView;
+import io.github.hyshmily.zeta.ZetaCacheStats;
 import io.github.hyshmily.zeta.cache.AccessCounter;
+import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
@@ -69,6 +71,7 @@ public class ZetaEndpoint {
   private final @Nullable TopK hotKeyDetector;
   private final @Nullable HealthView healthView;
   private final @Nullable ConsistentHashRing ring;
+  private final @Nullable HotKeyCache hotKeyCache;
   private final @Nullable SyncReceiver syncReceiver;
   private final @Nullable AccessCounter accessCounter;
   private final @Nullable KeyPolicyStore policyStore;
@@ -113,12 +116,20 @@ public class ZetaEndpoint {
 
   private Map<String, Object> buildLocal() {
     Map<String, Object> local = new LinkedHashMap<>();
-    if (caffeineCache != null) {
+    if (hotKeyCache != null) {
+      ZetaCacheStats stats = hotKeyCache.stats();
+      local.put("cacheSize", stats.estimatedSize());
+      local.put("cacheHits", stats.hitCount());
+      local.put("cacheMisses", stats.missCount());
+      local.put("cacheHitRate", stats.hitRate());
+    } else if (caffeineCache != null) {
       CacheStats stats = caffeineCache.stats();
       local.put("cacheSize", caffeineCache.estimatedSize());
       local.put("cacheHits", stats.hitCount());
       local.put("cacheMisses", stats.missCount());
       local.put("cacheHitRate", stats.hitRate());
+    }
+    if (caffeineCache != null) {
       caffeineCache
         .policy()
         .eviction()

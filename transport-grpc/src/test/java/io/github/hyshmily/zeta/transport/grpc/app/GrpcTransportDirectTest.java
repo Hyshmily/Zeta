@@ -190,11 +190,13 @@ class GrpcTransportDirectTest {
     try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME)) {
       for (int attempt = 0; attempt < 9; attempt++) {
         long base = Math.min(10_000L, 250L << Math.min(attempt, 8));
+        long span = base / 2L;
+        long floor = base >= 10_000L ? 10_000L - span : base;
         channel.latestDownlink().closeFromServer(Status.UNAVAILABLE);
         channel.state(attempt == 2 ? ConnectivityState.TRANSIENT_FAILURE : ConnectivityState.READY);
         scheduler.runNext();
         long delay = scheduler.recordedDelaysMillis().get(attempt);
-        assertThat(delay).as("attempt %d delay", attempt).isBetween(base, base + base / 2);
+        assertThat(delay).as("attempt %d delay", attempt).isBetween(floor, Math.min(10_000L, floor + span));
       }
       assertThat(scheduler.recordedDelaysMillis()).allMatch(delay -> delay <= 10_000L);
       assertThat(channel.resetBackoffCalls()).isEqualTo(1);

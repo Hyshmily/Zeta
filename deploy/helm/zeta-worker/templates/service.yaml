@@ -1,3 +1,7 @@
+{{- /*
+Headless Service (clusterIP: None) returning per-pod DNS records for direct N×M App-Worker gRPC connections.
+无头 Service（clusterIP: None）：返回各 Pod 的 DNS 记录，支持 App 通过 dns:// 与全部 Worker 直接建立 N×M gRPC 连接。
+*/ -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -8,6 +12,8 @@ spec:
   clusterIP: None
   selector:
     {{- include "zeta-worker.selectorLabels" . | nindent 4 }}
+  {{- /* stream (9090): App-Worker gRPC streams; management (8080): Actuator probes and Prometheus scrape endpoint. */}}
+  {{- /* stream（9090）：App-Worker gRPC 流通道；management（8080）：Actuator 探针与 Prometheus 指标抓取端口。 */}}
   ports:
     - name: stream
       port: 9090

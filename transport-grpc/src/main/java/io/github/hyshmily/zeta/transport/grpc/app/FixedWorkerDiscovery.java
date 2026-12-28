@@ -43,10 +43,25 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
    *                                  or one resolved endpoint is declared twice
    */
   public FixedWorkerDiscovery(List<String> workers) {
+    this(workers, TransportProperties.DEFAULT_PORT);
+  }
+
+  /**
+   * Parses the configured static addresses, defaulting omitted ports to {@code defaultPort}.
+   *
+   * @param workers     addresses in {@code host}, {@code host:port}, {@code [ipv6]}, or {@code [ipv6]:port} form
+   * @param defaultPort fallback port for bare hostnames in {@code [1, 65535]}
+   * @throws IllegalArgumentException when {@code defaultPort} is out of range, an address is
+   *                                  malformed, an IPv6 literal is unbracketed, or an endpoint repeats
+   */
+  public FixedWorkerDiscovery(List<String> workers, int defaultPort) {
+    if (defaultPort < 1 || defaultPort > 65_535) {
+      throw new IllegalArgumentException("defaultPort must be in [1, 65535], got: " + defaultPort);
+    }
     List<WorkerEndpoint> parsed = new ArrayList<>(workers.size());
     Set<WorkerEndpoint> seen = new HashSet<>(CollectionSizing.capacity(workers.size()));
     for (String worker : workers) {
-      WorkerEndpoint endpoint = parse(worker);
+      WorkerEndpoint endpoint = parse(worker, defaultPort);
       if (!seen.add(endpoint)) {
         // Each endpoint gets one channel; a duplicate entry would open a second connection whose
         // greeting claims the same node id and is refused as a collision.
@@ -77,7 +92,7 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
    * @return the parsed endpoint
    * @throws IllegalArgumentException when the address is blank or malformed
    */
-  private static WorkerEndpoint parse(String address) {
+  private static WorkerEndpoint parse(String address, int defaultPort) {
     String trimmed = address == null ? "" : address.trim();
     if (trimmed.isEmpty()) {
       throw new IllegalArgumentException("Worker address must not be blank");
@@ -94,7 +109,7 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
         throw new IllegalArgumentException("Worker address must not be blank");
       }
       if (close == trimmed.length() - 1) {
-        return new WorkerEndpoint(host, TransportProperties.DEFAULT_PORT);
+        return new WorkerEndpoint(host, defaultPort);
       }
       if (trimmed.charAt(close + 1) != ':' || close + 2 >= trimmed.length()) {
         throw new IllegalArgumentException(
@@ -110,7 +125,7 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
     }
     int firstColon = trimmed.indexOf(':');
     if (firstColon < 0) {
-      return new WorkerEndpoint(trimmed, TransportProperties.DEFAULT_PORT);
+      return new WorkerEndpoint(trimmed, defaultPort);
     }
     int lastColon = trimmed.lastIndexOf(':');
     if (firstColon != lastColon) {

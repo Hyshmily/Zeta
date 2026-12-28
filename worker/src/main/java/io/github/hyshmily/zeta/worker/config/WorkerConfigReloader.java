@@ -41,16 +41,19 @@ import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.PropertySource;
-import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.ByteArrayResource;
 
 /**
- * Watches a Worker YAML file for rule and auth-token updates and publishes validated snapshots
- * atomically without restarting the process.
+ * Loads and watches a Worker YAML file for rule, auth-token, and client-identity allowlist updates
+ * and publishes validated snapshots atomically without restarting the process.
  *
  * <p>Resolves the watched path from {@code zeta.worker.rules-file} when non-blank, otherwise from
- * the first existing {@code file:} entry in {@code spring.config.additional-location}. Automatic
- * watcher reloads log a warning and keep the active rules and tokens on failure; explicit
- * {@link #reload()} calls propagate {@link IllegalStateException}.
+ * the first existing {@code file:} entry in {@code spring.config.additional-location}. Omitting
+ * {@code zeta.worker.defaults} or {@code zeta.worker.rules} in the watched file falls back to the
+ * startup baseline captured from inline/inherited configuration, while an explicit {@code rules: []}
+ * clears rules; omitting {@code auth-tokens} or {@code allowed-client-identities} preserves the
+ * last applied access list. Automatic watcher reloads log a warning and keep active state on
+ * failure, while explicit {@link #reload()} calls propagate {@link IllegalStateException}.
  */
 @Internal
 @Slf4j
@@ -59,6 +62,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
   /** Stops after {@code DecisionDispatcher} ({@code MAX_VALUE - 20}) and before bean destruction. */
   public static final int PHASE = Integer.MAX_VALUE - 30;
 
+  private static final String ALLOWED_CLIENT_IDENTITIES_PREFIX = "zeta.transport.tls.allowed-client-identities";
   private static final String ADDITIONAL_LOCATION_ENV = "SPRING_CONFIG_ADDITIONAL_LOCATION";
   private static final String ADDITIONAL_LOCATION_PROP = "spring.config.additional-location";
   private static final String AUTH_TOKENS_PREFIX = "zeta.transport.auth-tokens";
@@ -69,10 +73,18 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
 
   private final ReentrantLock lifecycleLock = new ReentrantLock();
   private final ReentrantLock reloadLock = new ReentrantLock();
+  private final WorkerProperties.RuleDefaults baseDefaults;
+  private final List<WorkerProperties.RuleSpec> baseRules;
+  private final Consumer<List<String>> identityUpdater;
+  private final byte@Nullable [] initialFingerprint;
   private final Consumer<List<String>> tokenUpdater;
   private final RuleResolver ruleResolver;
   private final @Nullable Path rulesPath;
   private final WindowGeometry window;
+  private final boolean seeded;
+
+  @GuardedBy("reloadLock")
+  private List<String> lastAppliedIdentities;
 
   @GuardedBy("reloadLock")
   private List<String> lastAppliedTokens;
@@ -83,19 +95,25 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
   private volatile boolean running;
 
   public WorkerConfigReloader(
-    WorkerProperties properties,
-    Environment environment,
+    @Nullable Path rulesPath,
     WindowGeometry window,
     RuleResolver ruleResolver,
     GrpcWorkerServer grpcWorkerServer,
-    List<String> initialAuthTokens
+    List<String> initialAuthTokens,
+    List<String> initialClientIdentities
   ) {
     this(
-      resolveRulesPath(properties, environment),
+      rulesPath,
       window,
       ruleResolver,
+      new WorkerProperties.RuleDefaults(),
+      List.of(),
       grpcWorkerServer::updateAuthTokens,
-      initialAuthTokens
+      initialAuthTokens,
+      grpcWorkerServer::updateAllowedClientIdentities,
+      initialClientIdentities,
+      false,
+      null
     );
   }
 
@@ -103,24 +121,63 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     @Nullable Path rulesPath,
     WindowGeometry window,
     RuleResolver ruleResolver,
-    GrpcWorkerServer grpcWorkerServer,
-    List<String> initialAuthTokens
+    Consumer<List<String>> tokenUpdater,
+    List<String> initialAuthTokens,
+    Consumer<List<String>> identityUpdater,
+    List<String> initialClientIdentities
   ) {
-    this(rulesPath, window, ruleResolver, grpcWorkerServer::updateAuthTokens, initialAuthTokens);
+    this(
+      rulesPath,
+      window,
+      ruleResolver,
+      new WorkerProperties.RuleDefaults(),
+      List.of(),
+      tokenUpdater,
+      initialAuthTokens,
+      identityUpdater,
+      initialClientIdentities,
+      false,
+      null
+    );
   }
 
   public WorkerConfigReloader(
     @Nullable Path rulesPath,
     WindowGeometry window,
     RuleResolver ruleResolver,
+    WorkerProperties.RuleDefaults baseDefaults,
+    List<WorkerProperties.RuleSpec> baseRules,
     Consumer<List<String>> tokenUpdater,
-    List<String> initialAuthTokens
+    List<String> initialAuthTokens,
+    Consumer<List<String>> identityUpdater,
+    List<String> initialClientIdentities,
+    boolean seeded,
+    byte@Nullable [] initialFingerprint
   ) {
     this.window = window;
+    this.seeded = seeded;
     this.rulesPath = rulesPath;
     this.ruleResolver = ruleResolver;
     this.tokenUpdater = tokenUpdater;
+    this.identityUpdater = identityUpdater;
+    this.baseDefaults = copyDefaults(baseDefaults);
+    this.baseRules = List.copyOf(baseRules);
     this.lastAppliedTokens = List.copyOf(initialAuthTokens);
+    this.lastAppliedIdentities = List.copyOf(initialClientIdentities);
+    this.initialFingerprint = initialFingerprint == null ? null : initialFingerprint.clone();
+  }
+
+  /** Validated snapshot parsed from one reloadable Worker YAML file. */
+  record LoadedConfig(
+    RuleSet ruleSet,
+    @Nullable List<String> authTokens,
+    @Nullable List<String> allowedClientIdentities,
+    byte[] fingerprint
+  ) {}
+
+  /** Normalizes an explicitly configured {@code rules-file} path, or returns {@code null} when blank. */
+  static @Nullable Path normalizeExplicitRulesPath(@Nullable String rulesFile) {
+    return rulesFile == null || rulesFile.isBlank() ? null : Path.of(rulesFile.trim()).toAbsolutePath().normalize();
   }
 
   /**
@@ -128,9 +185,9 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
    * {@code file:} location in {@code spring.config.additional-location}.
    */
   static @Nullable Path resolveRulesPath(WorkerProperties properties, Environment environment) {
-    String explicit = properties.getRulesFile();
-    if (!explicit.isBlank()) {
-      return Path.of(explicit.trim()).toAbsolutePath().normalize();
+    Path explicit = normalizeExplicitRulesPath(properties.getRulesFile());
+    if (explicit != null) {
+      return explicit;
     }
     String locations = environment.getProperty(ADDITIONAL_LOCATION_PROP);
     if (locations == null || locations.isBlank()) {
@@ -206,7 +263,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
         reloadFrom(rulesPath);
       } catch (RuntimeException e) {
         log.warn(
-          "Automatic reload from '{}' failed; keeping active rules and auth tokens: {}",
+          "Automatic reload from '{}' failed; keeping active rules, auth tokens, and client identities: {}",
           rulesPath,
           e.getMessage()
         );
@@ -216,37 +273,119 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     }
   }
 
-  @GuardedBy("reloadLock")
-  private ReloadResult reloadFrom(Path path) {
-    List<PropertySource<?>> sources;
+  /**
+   * Parses and validates rules, auth tokens, and client-identity allowlists from one read of
+   * {@code path}, returning the exact {@link FileWatcher} fingerprint of those bytes.
+   */
+  static LoadedConfig loadConfig(
+    Path path,
+    WindowGeometry window,
+    WorkerProperties.RuleDefaults baseDefaults,
+    List<WorkerProperties.RuleSpec> baseRules,
+    boolean emitRuleWarnings
+  ) {
+    byte[] rawBytes;
     try {
-      sources = new YamlPropertySourceLoader().load("zeta-worker-reload", new FileSystemResource(path));
-    } catch (IOException | RuntimeException e) {
+      rawBytes = Files.readAllBytes(path);
+    } catch (IOException e) {
       throw new IllegalStateException("failed to load rules file '" + path + "': " + messageOf(e), e);
     }
-
-    Binder binder = new Binder(ConfigurationPropertySources.from(sources));
-    RuleSet newRuleSet;
-    List<String> newTokens = null;
+    byte[] fingerprint = FileWatcher.fingerprint(path, rawBytes);
+    Binder binder = loadBinder(path, rawBytes);
     try {
-      WorkerProperties.RuleDefaults defaults = binder
-        .bind(DEFAULTS_PREFIX, WorkerProperties.RuleDefaults.class)
-        .orElseGet(WorkerProperties.RuleDefaults::new);
-      List<WorkerProperties.RuleSpec> rules = binder
-        .bind(RULES_PREFIX, Bindable.listOf(WorkerProperties.RuleSpec.class))
-        .orElseGet(List::of);
-      newRuleSet = DetectionSettings.resolveRuleSet(window, defaults, rules);
+      BindResult<WorkerProperties.RuleDefaults> boundDefaults = binder.bind(
+        DEFAULTS_PREFIX,
+        WorkerProperties.RuleDefaults.class
+      );
+      WorkerProperties.RuleDefaults defaults = boundDefaults.isBound() ? boundDefaults.get() : baseDefaults;
+      BindResult<List<WorkerProperties.RuleSpec>> boundRules = binder.bind(
+        RULES_PREFIX,
+        Bindable.listOf(WorkerProperties.RuleSpec.class)
+      );
+      List<WorkerProperties.RuleSpec> rules = boundRules.isBound() ? boundRules.get() : baseRules;
+      RuleSet ruleSet = DetectionSettings.resolveRuleSet(window, defaults, rules, emitRuleWarnings);
 
       BindResult<List<String>> boundTokens = binder.bind(AUTH_TOKENS_PREFIX, Bindable.listOf(String.class));
-      if (boundTokens.isBound()) {
-        newTokens = TransportProperties.requireNormalizedAuthTokens(AUTH_TOKENS_PREFIX, boundTokens.get());
-      }
+      List<String> authTokens = boundTokens.isBound()
+        ? TransportProperties.requireNormalizedAuthTokens(AUTH_TOKENS_PREFIX, boundTokens.get())
+        : null;
+      BindResult<List<String>> boundIdentities = binder.bind(
+        ALLOWED_CLIENT_IDENTITIES_PREFIX,
+        Bindable.listOf(String.class)
+      );
+      List<String> clientIdentities = boundIdentities.isBound()
+        ? TransportProperties.requireNormalizedClientIdentities(ALLOWED_CLIENT_IDENTITIES_PREFIX, boundIdentities.get())
+        : null;
+      return new LoadedConfig(ruleSet, authTokens, clientIdentities, fingerprint);
     } catch (RuntimeException e) {
       throw new IllegalStateException("invalid configuration in '" + path + "': " + messageOf(e), e);
     }
+  }
 
-    boolean reloaded = ruleResolver.reload(newRuleSet);
-    if (reloaded) {
+  /**
+   * Loads an explicit startup {@code rules-file} when present, failing fast on invalid YAML or
+   * configuration. Missing files log a warning and return {@code null} so inline/default settings
+   * remain active until the file appears.
+   */
+  static @Nullable LoadedConfig loadStartupConfig(
+    Path path,
+    WindowGeometry window,
+    String tenant,
+    WorkerProperties.RuleDefaults baseDefaults,
+    List<WorkerProperties.RuleSpec> baseRules
+  ) {
+    if (!Files.isRegularFile(path)) {
+      log.warn(
+        "Configured rules-file '{}' for tenant '{}' does not exist at startup; using inline/default configuration until it appears",
+        path,
+        tenant
+      );
+      return null;
+    }
+    return loadConfig(path, window, baseDefaults, baseRules, false);
+  }
+
+  private static Binder loadBinder(Path path, byte[] rawBytes) {
+    List<PropertySource<?>> sources;
+    try {
+      sources = new YamlPropertySourceLoader().load(
+        "zeta-worker-reload",
+        new ByteArrayResource(rawBytes, path.toString())
+      );
+    } catch (IOException | RuntimeException e) {
+      throw new IllegalStateException("failed to load rules file '" + path + "': " + messageOf(e), e);
+    }
+    return new Binder(ConfigurationPropertySources.from(sources));
+  }
+
+  private static WorkerProperties.RuleDefaults copyDefaults(WorkerProperties.RuleDefaults source) {
+    WorkerProperties.RuleDefaults copy = new WorkerProperties.RuleDefaults();
+    copy.setHotQps(source.getHotQps());
+    copy.setHotShare(source.getHotShare());
+    copy.setSurgeRatio(source.getSurgeRatio());
+    copy.setCoolQps(source.getCoolQps());
+    copy.setCoolFor(source.getCoolFor());
+    copy.setCoolAfter(source.getCoolAfter());
+    return copy;
+  }
+
+  @GuardedBy("reloadLock")
+  private ReloadResult reloadFrom(Path path) {
+    LoadedConfig loaded = loadConfig(path, window, baseDefaults, baseRules, true);
+
+    // Apply identities first so a non-empty allowlist on a non-mTLS server aborts before rules or tokens change.
+    boolean identitiesUpdated = false;
+    List<String> newIdentities = loaded.allowedClientIdentities();
+    if (newIdentities != null && !newIdentities.equals(lastAppliedIdentities)) {
+      identityUpdater.accept(newIdentities);
+      lastAppliedIdentities = newIdentities;
+      identitiesUpdated = true;
+      log.info("Reloaded transport allowed client identities from '{}': count={}", path, newIdentities.size());
+    }
+
+    RuleSet newRuleSet = loaded.ruleSet();
+    boolean rulesReloaded = ruleResolver.reload(newRuleSet);
+    if (rulesReloaded) {
       log.info(
         "Reloaded rules from '{}': rules={}, rulesHash={}, reloads={}",
         path,
@@ -255,11 +394,17 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
         ruleResolver.reloadCount()
       );
     }
+
+    boolean tokensUpdated = false;
+    List<String> newTokens = loaded.authTokens();
     if (newTokens != null && !newTokens.equals(lastAppliedTokens)) {
       tokenUpdater.accept(newTokens);
       lastAppliedTokens = newTokens;
+      tokensUpdated = true;
       log.info("Reloaded transport auth tokens from '{}': count={}", path, newTokens.size());
     }
+
+    boolean reloaded = rulesReloaded || tokensUpdated || identitiesUpdated;
     return new ReloadResult(reloaded, ruleResolver.hash(), ruleResolver.ruleCount(), ruleResolver.reloadCount());
   }
 
@@ -282,11 +427,18 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
       }
       FileWatcher created;
       try {
-        created = new FileWatcher("rules", List.of(rulesPath), this::onFileChanged);
-        created.start();
+        created = seeded
+          ? FileWatcher.seeded("rules", List.of(rulesPath), this::onFileChanged, initialFingerprint)
+          : new FileWatcher("rules", List.of(rulesPath), this::onFileChanged);
       } catch (IOException e) {
         log.warn("Failed to start watcher for '{}'; automatic reload disabled: {}", rulesPath, messageOf(e));
         return;
+      }
+      try {
+        created.start();
+      } catch (RuntimeException | Error e) {
+        created.close();
+        throw e;
       }
       this.watcher = created;
       this.running = true;

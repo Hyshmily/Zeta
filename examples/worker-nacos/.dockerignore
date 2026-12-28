@@ -1,0 +1,5 @@
+# Only target/worker-nacos.jar is needed inside the build context.
+*
+!target/
+target/*
+!target/worker-nacos.jar
