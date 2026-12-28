@@ -105,9 +105,12 @@ jobs:
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # -Dmaven.test.skip=true skips test compilation, so dependency:analyze-only would flag
+        # test-scope dependencies (assertj-core, junit-platform-testkit in zeta-testkit) as unused;
+        # the verify job already ran the full test and dependency-analysis pass.
         run: >-
           mvn -P artifacts,github-packages deploy -Dmaven.test.skip=true -Dzeta.testjar.skip=true
-          -pl .,common,transport-grpc,worker -am --no-transfer-progress
+          -Dmdep.analyze.skip=true -pl .,common,transport-grpc,worker -am --no-transfer-progress
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -251,6 +254,9 @@ jobs:
           CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
           CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        # Same reason as the GitHub Packages step: maven.test.skip skips test compilation, so the
+        # analyze-only check must be skipped here too (verify already ran it with tests compiled).
         run: >-
           mvn clean -P release deploy -pl .,common,transport-grpc,worker -am
-          -Dmaven.test.skip=true -Djacoco.skip=true --batch-mode --no-transfer-progress
+          -Dmaven.test.skip=true -Djacoco.skip=true -Dmdep.analyze.skip=true
+          --batch-mode --no-transfer-progress

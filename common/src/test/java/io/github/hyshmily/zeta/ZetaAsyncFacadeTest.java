@@ -42,6 +42,7 @@ import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
 import io.github.hyshmily.zeta.testkit.ZetaFixture;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
 import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -134,12 +135,18 @@ class ZetaAsyncFacadeTest {
 
       ExecutorService syncCaller = Executors.newSingleThreadExecutor(new ZetaThreadFactory("sync-join"));
       try {
-        Future<String> syncResult = syncCaller.submit(() ->
-          zeta.get("shared:1", () -> {
+        AtomicReference<Thread> syncThread = new AtomicReference<>();
+        Future<String> syncResult = syncCaller.submit(() -> {
+          syncThread.set(Thread.currentThread());
+          return zeta.get("shared:1", () -> {
             loads.incrementAndGet();
             return "sync";
-          })
-        );
+          });
+        });
+        // Complete only once the sync caller is parked on the in-flight flight. Completing earlier
+        // lets the flight settle and leave SingleFlight before the sync read arrives, so a fresh
+        // leader legitimately loads "sync".
+        Await.until(() -> isParked(syncThread.get()));
         deferred.complete("shared-value");
 
         assertThat(asyncFirst.toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo("shared-value");
@@ -150,6 +157,14 @@ class ZetaAsyncFacadeTest {
         syncCaller.shutdownNow();
       }
     }
+  }
+
+  private static boolean isParked(Thread thread) {
+    if (thread == null) {
+      return false;
+    }
+    Thread.State state = thread.getState();
+    return state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING;
   }
 
   @Test
