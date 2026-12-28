@@ -928,39 +928,37 @@ public class SyncContext {
     // bin lock (a cluster-heat probe prunes a dead Worker's lease) and a notify submission under
     // this one, on every synced eviction.
     boolean hot = softExpireHot && heatView != null && heatView.isHot(key);
-    cache
-      .asMap()
-      .compute(key, (k, existing) -> {
-        CacheEntry resident = liveResident(existing, now);
-        if (VersionGuard.shouldSkipRemoval(resident, version)) {
-          outcome[0] = EVICT_STALE;
+    cache.asMap().compute(key, (k, existing) -> {
+      CacheEntry resident = liveResident(existing, now);
+      if (VersionGuard.shouldSkipRemoval(resident, version)) {
+        outcome[0] = EVICT_STALE;
+        return existing;
+      }
+      boolean alreadyCovered = entryLifecycle.staleAgainstInvalidation(key, version);
+      if (resident == null && alreadyCovered) {
+        outcome[0] = EVICT_STALE_TOMBSTONE;
+        return null;
+      }
+      if (!alreadyCovered) {
+        entryLifecycle.recordInvalidation(key, version);
+        if (singleFlight != null) {
+          singleFlight.invalidate(key);
+        }
+      }
+      if (existing == null) {
+        // Entry is already absent, but a scheduled warm task may still be armed.
+        return null;
+      }
+      if (resident != null && hot && existing.getSoftTtlMs() > 0L) {
+        outcome[0] = EVICT_SOFT_EXPIRED;
+        if (ttlPolicy.isSoftExpired(existing, now)) {
           return existing;
         }
-        boolean alreadyCovered = entryLifecycle.staleAgainstInvalidation(key, version);
-        if (resident == null && alreadyCovered) {
-          outcome[0] = EVICT_STALE_TOMBSTONE;
-          return null;
-        }
-        if (!alreadyCovered) {
-          entryLifecycle.recordInvalidation(key, version);
-          if (singleFlight != null) {
-            singleFlight.invalidate(key);
-          }
-        }
-        if (existing == null) {
-          // Entry is already absent, but a scheduled warm task may still be armed.
-          return null;
-        }
-        if (resident != null && hot && existing.getSoftTtlMs() > 0L) {
-          outcome[0] = EVICT_SOFT_EXPIRED;
-          if (ttlPolicy.isSoftExpired(existing, now)) {
-            return existing;
-          }
-          // Set soft deadline 1ms in the past so reads in the same millisecond trigger soft refresh.
-          return existing.withSoftExpireAt(now - 1L);
-        }
-        return null;
-      });
+        // Set soft deadline 1ms in the past so reads in the same millisecond trigger soft refresh.
+        return existing.withSoftExpireAt(now - 1L);
+      }
+      return null;
+    });
     // Only an actual hard removal retires the key's renewal; stale, tombstone-skipped, and soft-closed
     // outcomes leave existing scheduling untouched.
     if (outcome[0] == EVICT_HARD) {
@@ -1208,18 +1206,16 @@ public class SyncContext {
       // Reset before each lookup: outcome is reused across iterations and absent keys skip computeIfPresent.
       outcome[0] = SWEEP_KEPT;
       // Pre-clear flights were already invalidated above; watermarks block stale fills.
-      cache
-        .asMap()
-        .computeIfPresent(key, (k, existing) -> {
-          boolean live = liveResident(existing, now) != null;
-          if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
-            return existing;
-          }
-          // An entry past its hard deadline is already unservable: it still has to be removed (and
-          // its warm task cancelled), but it was not an entry this clear took away.
-          outcome[0] = live ? SWEEP_LIVE : SWEEP_EXPIRED;
-          return null;
-        });
+      cache.asMap().computeIfPresent(key, (k, existing) -> {
+        boolean live = liveResident(existing, now) != null;
+        if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
+          return existing;
+        }
+        // An entry past its hard deadline is already unservable: it still has to be removed (and
+        // its warm task cancelled), but it was not an entry this clear took away.
+        outcome[0] = live ? SWEEP_LIVE : SWEEP_EXPIRED;
+        return null;
+      });
 
       if (outcome[0] == SWEEP_LIVE) {
         removed++;

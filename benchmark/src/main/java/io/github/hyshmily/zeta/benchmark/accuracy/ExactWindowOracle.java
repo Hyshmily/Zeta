@@ -265,7 +265,9 @@ final class ExactWindowOracle {
       if (newWindowIdx > windowIdx) {
         return initialized
           ? SURGE_ALPHA * currentSum + SURGE_DECAY * ewmaBaseline
-          : (currentSum > 0.0d ? currentSum : Double.POSITIVE_INFINITY);
+          : currentSum > 0.0d
+            ? currentSum
+            : Double.POSITIVE_INFINITY;
       }
       return initialized ? ewmaBaseline : Double.POSITIVE_INFINITY;
     }

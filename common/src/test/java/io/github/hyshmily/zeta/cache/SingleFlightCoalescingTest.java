@@ -306,8 +306,11 @@ class SingleFlightCoalescingTest {
     }
   }
 
-  private static List<LoaderOutcome<String>> runConcurrentWaiters(SingleFlight sf, int waiters, Supplier<String> body)
-    throws Exception {
+  private static List<LoaderOutcome<String>> runConcurrentWaiters(
+    SingleFlight sf,
+    int waiters,
+    Supplier<String> body
+  ) throws Exception {
     List<LoaderOutcome<String>> outcomes = Collections.synchronizedList(new ArrayList<>(waiters));
     List<Thread> callerThreads = Collections.synchronizedList(new ArrayList<>(waiters));
     ExecutorService callers = Executors.newFixedThreadPool(waiters);

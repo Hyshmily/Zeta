@@ -192,8 +192,12 @@ class SlidingWindowInlineSlotAndCapTest {
     long sliceMs = geometry.sliceMs();
 
     for (int round = 0; round < 32; round++) {
-      assertThat(addCount(detector, "a", 1)).as("round %d admits a", round).isEqualTo(1);
-      assertThat(addCount(detector, "b", 1)).as("round %d admits b", round).isEqualTo(1);
+      assertThat(addCount(detector, "a", 1))
+        .as("round %d admits a", round)
+        .isEqualTo(1);
+      assertThat(addCount(detector, "b", 1))
+        .as("round %d admits b", round)
+        .isEqualTo(1);
 
       clock.advanceMono(Duration.ofMillis(2 * sliceMs));
       detector.evictStale(0);

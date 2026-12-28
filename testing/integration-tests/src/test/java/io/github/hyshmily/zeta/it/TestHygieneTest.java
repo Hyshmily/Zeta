@@ -351,10 +351,10 @@ class TestHygieneTest {
           char c = source.charAt(i);
           if (c == '\\' && i + 1 < length) {
             char escaped = source.charAt(i + 1);
-            out.append(stripStrings ? ' ' : c).append(escaped == '\n' ? '\n' : (stripStrings ? ' ' : escaped));
+            out.append(stripStrings ? ' ' : c).append(escaped == '\n' ? '\n' : stripStrings ? ' ' : escaped);
             i += 2;
           } else {
-            out.append(c == '\n' ? '\n' : (stripStrings ? ' ' : c));
+            out.append(c == '\n' ? '\n' : stripStrings ? ' ' : c);
             i++;
           }
         }
@@ -366,14 +366,14 @@ class TestHygieneTest {
           char c = source.charAt(i);
           if (c == '\\' && i + 1 < length) {
             char escaped = source.charAt(i + 1);
-            out.append(stripStrings ? ' ' : c).append(escaped == '\n' ? '\n' : (stripStrings ? ' ' : escaped));
+            out.append(stripStrings ? ' ' : c).append(escaped == '\n' ? '\n' : stripStrings ? ' ' : escaped);
             i += 2;
           } else if (c == quote) {
             out.append(quote);
             i++;
             break;
           } else {
-            out.append(c == '\n' ? '\n' : (stripStrings ? ' ' : c));
+            out.append(c == '\n' ? '\n' : stripStrings ? ' ' : c);
             i++;
           }
         }

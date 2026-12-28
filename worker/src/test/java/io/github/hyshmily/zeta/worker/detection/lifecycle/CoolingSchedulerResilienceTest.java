@@ -152,8 +152,7 @@ class CoolingSchedulerResilienceTest {
         GlobalUncaughtExceptionListener.consumeMatching(
           "zeta-worker-cool-",
           error -> error instanceof InternalError && "simulated vm failure".equals(error.getMessage())
-        ) >=
-        1,
+        ) >= 1,
       Duration.ofSeconds(5)
     );
     assertThat(registry.isHot("k1")).isTrue();

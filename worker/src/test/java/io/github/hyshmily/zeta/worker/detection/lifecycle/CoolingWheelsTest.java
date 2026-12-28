@@ -64,7 +64,9 @@ class CoolingWheelsTest {
       int stripe = spread & stripeMask;
       TimerWheel wheel = wheels.select(spread);
       TimerWheel previous = wheelByStripe.putIfAbsent(stripe, wheel);
-      assertThat(previous == null || previous == wheel).as("stripe %d stays on one wheel", stripe).isTrue();
+      assertThat(previous == null || previous == wheel)
+        .as("stripe %d stays on one wheel", stripe)
+        .isTrue();
     }
     assertThat(new HashSet<>(wheelByStripe.values())).as("every aligned wheel owns stripes").hasSize(4);
   }

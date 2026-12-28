@@ -59,11 +59,9 @@ class WorkerBroadcasterDeliveryOutcomesTest {
         WorkerBroadcaster.Delivery.UNDELIVERED
       );
 
-      sink
-        .receivers(1)
-        .onSend(record -> {
-          throw new RuntimeException("transport fault");
-        });
+      sink.receivers(1).onSend(record -> {
+        throw new RuntimeException("transport fault");
+      });
       assertThat(broadcaster.send("fail-hot", DecisionKind.HOT, 5L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.FAILED
       );

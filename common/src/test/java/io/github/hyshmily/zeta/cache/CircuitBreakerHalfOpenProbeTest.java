@@ -293,7 +293,9 @@ class CircuitBreakerHalfOpenProbeTest {
   }
 
   private static void assertProbe(long stamp) {
-    assertThat(stamp & CircuitBreaker.STAMP_PROBE_BIT).as("expected a HALF_OPEN probe stamp").isNotZero();
+    assertThat(stamp & CircuitBreaker.STAMP_PROBE_BIT)
+      .as("expected a HALF_OPEN probe stamp")
+      .isNotZero();
   }
 
   private void triggerOpen() {

@@ -209,20 +209,18 @@ public final class ZetaArchitectureRules {
           @Override
           public void check(JavaClass type, ConditionEvents events) {
             boolean springAllowed = allowedSpringClasses.contains(type.getName());
-            type
-              .getDirectDependenciesFromSelf()
-              .forEach(dependency -> {
-                String target = dependency.getTargetClass().getName();
-                if (target.startsWith("io.grpc.")) {
-                  events.add(
-                    SimpleConditionEvent.violated(dependency, type.getName() + " depends on gRPC type " + target)
-                  );
-                } else if (!springAllowed && target.startsWith("org.springframework.")) {
-                  events.add(
-                    SimpleConditionEvent.violated(dependency, type.getName() + " depends on Spring type " + target)
-                  );
-                }
-              });
+            type.getDirectDependenciesFromSelf().forEach(dependency -> {
+              String target = dependency.getTargetClass().getName();
+              if (target.startsWith("io.grpc.")) {
+                events.add(
+                  SimpleConditionEvent.violated(dependency, type.getName() + " depends on gRPC type " + target)
+                );
+              } else if (!springAllowed && target.startsWith("org.springframework.")) {
+                events.add(
+                  SimpleConditionEvent.violated(dependency, type.getName() + " depends on Spring type " + target)
+                );
+              }
+            });
           }
         }
       )
@@ -285,23 +283,16 @@ public final class ZetaArchitectureRules {
                 );
               }
             }
-            type
-              .getDirectDependenciesFromSelf()
-              .forEach(dep -> {
-                String target = dep.getTargetClass().getName();
-                if (target.equals("java.lang.invoke.VarHandle")) {
-                  events.add(
-                    SimpleConditionEvent.violated(
-                      dep,
-                      type.getName() + " depends on VarHandle: " + dep.getDescription()
-                    )
-                  );
-                } else if (target.equals(REFLECTION_TEST_UTILS)) {
-                  events.add(
-                    SimpleConditionEvent.violated(dep, type.getName() + " references " + REFLECTION_TEST_UTILS)
-                  );
-                }
-              });
+            type.getDirectDependenciesFromSelf().forEach(dep -> {
+              String target = dep.getTargetClass().getName();
+              if (target.equals("java.lang.invoke.VarHandle")) {
+                events.add(
+                  SimpleConditionEvent.violated(dep, type.getName() + " depends on VarHandle: " + dep.getDescription())
+                );
+              } else if (target.equals(REFLECTION_TEST_UTILS)) {
+                events.add(SimpleConditionEvent.violated(dep, type.getName() + " references " + REFLECTION_TEST_UTILS));
+              }
+            });
           }
         }
       )
@@ -315,16 +306,12 @@ public final class ZetaArchitectureRules {
         new ArchCondition<>("not access System.out or System.err") {
           @Override
           public void check(JavaClass type, ConditionEvents events) {
-            type
-              .getFieldAccessesFromSelf()
-              .forEach(access -> {
-                String name = access.getTarget().getName();
-                if (
-                  access.getTargetOwner().isEquivalentTo(System.class) && (name.equals("out") || name.equals("err"))
-                ) {
-                  events.add(SimpleConditionEvent.violated(access, type.getName() + " accesses System." + name));
-                }
-              });
+            type.getFieldAccessesFromSelf().forEach(access -> {
+              String name = access.getTarget().getName();
+              if (access.getTargetOwner().isEquivalentTo(System.class) && (name.equals("out") || name.equals("err"))) {
+                events.add(SimpleConditionEvent.violated(access, type.getName() + " accesses System." + name));
+              }
+            });
           }
         }
       )

@@ -102,8 +102,12 @@ class MultiTenantIsolationE2ETest {
     }
   }
 
-  private static void sendUplinkFrame(String serverName, String tenant, String instanceId, WireFrame frame)
-    throws InterruptedException {
+  private static void sendUplinkFrame(
+    String serverName,
+    String tenant,
+    String instanceId,
+    WireFrame frame
+  ) throws InterruptedException {
     ManagedChannel channel = inProcessChannel(serverName, tenant, instanceId);
     try {
       CountDownLatch done = new CountDownLatch(1);

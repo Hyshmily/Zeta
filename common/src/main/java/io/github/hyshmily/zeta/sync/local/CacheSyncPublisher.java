@@ -79,7 +79,7 @@ public class CacheSyncPublisher {
     this.identity = identity;
     // A blank name declares no tenant, which disables this side's stamping (and makes a receiver
     // that does declare one treat these frames as foreign).
-    this.appName = (appName != null && !appName.isBlank()) ? appName : null;
+    this.appName = appName != null && !appName.isBlank() ? appName : null;
     // Upper bound on writeSyncHead + varint count: tag(1) + app(5+bytes) + instance(5+bytes) + node(10) + type(1) + id(8) + count(5).
     long headerBytes =
       35L +

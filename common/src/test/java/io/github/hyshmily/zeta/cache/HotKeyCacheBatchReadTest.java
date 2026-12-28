@@ -137,16 +137,14 @@ class HotKeyCacheBatchReadTest {
       List<Set<String>> calls = new ArrayList<>();
       Map<String, String> loaded = Map.of("users:a", "va", "users:b", "vb");
 
-      Map<String, String> result = fixture
-        .cache()
-        .getAll(
-          List.of("users:a", "users:b"),
-          keys -> {
-            calls.add(keys);
-            return loaded;
-          },
-          GetPolicy.defaults()
-        );
+      Map<String, String> result = fixture.cache().getAll(
+        List.of("users:a", "users:b"),
+        keys -> {
+          calls.add(keys);
+          return loaded;
+        },
+        GetPolicy.defaults()
+      );
 
       assertThat(calls).hasSize(1);
       assertThat(result).containsExactlyInAnyOrderEntriesOf(loaded);
@@ -163,15 +161,13 @@ class HotKeyCacheBatchReadTest {
       List<String> keys = List.of("users:a", "users:b");
       fixture.cache().getAll(keys, ignored -> Map.of("users:a", "va", "users:b", "vb"), GetPolicy.defaults());
 
-      Map<String, String> second = fixture
-        .cache()
-        .getAll(
-          keys,
-          ignored -> {
-            throw new AssertionError("a pure hit must not reach the source");
-          },
-          GetPolicy.defaults()
-        );
+      Map<String, String> second = fixture.cache().getAll(
+        keys,
+        ignored -> {
+          throw new AssertionError("a pure hit must not reach the source");
+        },
+        GetPolicy.defaults()
+      );
 
       assertThat(second).containsExactlyInAnyOrderEntriesOf(Map.of("users:a", "va", "users:b", "vb"));
     }
@@ -183,12 +179,10 @@ class HotKeyCacheBatchReadTest {
       List<Set<String>> calls = new ArrayList<>();
 
       assertThatThrownBy(() ->
-        fixture
-          .zeta()
-          .getAll(List.of("users:a", "  ", "users:b"), keys -> {
-            calls.add(keys);
-            return Map.of("users:a", "va", "users:b", "vb");
-          })
+        fixture.zeta().getAll(List.of("users:a", "  ", "users:b"), keys -> {
+          calls.add(keys);
+          return Map.of("users:a", "va", "users:b", "vb");
+        })
       ).isInstanceOf(IllegalArgumentException.class);
 
       assertThat(calls).isEmpty();
@@ -198,19 +192,17 @@ class HotKeyCacheBatchReadTest {
   @Test
   void missingKeysNullValuesUnrequestedKeysAndNullMapAreNotCached() {
     try (ZetaFixture fixture = ZetaFixture.create()) {
-      Map<String, String> result = fixture
-        .cache()
-        .getAll(
-          List.of("users:a", "users:b", "users:c"),
-          keys -> {
-            Map<String, String> raw = new HashMap<>();
-            raw.put("users:a", "va");
-            raw.put("users:b", null);
-            raw.put("users:extra", "ignored");
-            return raw;
-          },
-          GetPolicy.defaults()
-        );
+      Map<String, String> result = fixture.cache().getAll(
+        List.of("users:a", "users:b", "users:c"),
+        keys -> {
+          Map<String, String> raw = new HashMap<>();
+          raw.put("users:a", "va");
+          raw.put("users:b", null);
+          raw.put("users:extra", "ignored");
+          return raw;
+        },
+        GetPolicy.defaults()
+      );
 
       assertThat(result).containsExactlyEntriesOf(Map.of("users:a", "va"));
       assertThat(fixture.rawCache().getIfPresent("users:a")).isNotNull();
@@ -345,18 +337,16 @@ class HotKeyCacheBatchReadTest {
       AssertionError fatal = new AssertionError("orders fatal");
 
       assertThatThrownBy(() ->
-        fixture
-          .cache()
-          .getAll(
-            List.of("users:1", "orders:1"),
-            keys -> {
-              if (keys.iterator().next().startsWith("users:")) {
-                throw runtime;
-              }
-              throw fatal;
-            },
-            GetPolicy.defaults()
-          )
+        fixture.cache().getAll(
+          List.of("users:1", "orders:1"),
+          keys -> {
+            if (keys.iterator().next().startsWith("users:")) {
+              throw runtime;
+            }
+            throw fatal;
+          },
+          GetPolicy.defaults()
+        )
       )
         .isSameAs(fatal)
         .satisfies(error -> assertThat(error.getSuppressed()).containsExactly(runtime));

@@ -137,15 +137,13 @@ class CircuitBreakerTransitionTest {
   }
 
   @ParameterizedTest(name = "transition: {0}")
-  @CsvSource(
-    {
-      "closed-below-volume, 0, 1, 0, false, false, false",
-      "closed-at-threshold, 1, 1, 0, false, false, false",
-      "closed-to-open, 0, 2, 0, false, true, true",
-      "open-before-cooldown, 0, 2, 50, true, true, true",
-      "open-to-half-open, 0, 2, 100, true, false, true",
-    }
-  )
+  @CsvSource({
+    "closed-below-volume, 0, 1, 0, false, false, false",
+    "closed-at-threshold, 1, 1, 0, false, false, false",
+    "closed-to-open, 0, 2, 0, false, true, true",
+    "open-before-cooldown, 0, 2, 50, true, true, true",
+    "open-to-half-open, 0, 2, 100, true, false, true",
+  })
   void stateTransitionMatrix(
     String scenario,
     int successes,
@@ -469,7 +467,9 @@ class CircuitBreakerTransitionTest {
   }
 
   private static void assertProbe(long stamp) {
-    assertThat(stamp & CircuitBreaker.STAMP_PROBE_BIT).as("expected a HALF_OPEN probe stamp").isNotZero();
+    assertThat(stamp & CircuitBreaker.STAMP_PROBE_BIT)
+      .as("expected a HALF_OPEN probe stamp")
+      .isNotZero();
   }
 
   private static void failClosed(CircuitBreaker cb, long count) {

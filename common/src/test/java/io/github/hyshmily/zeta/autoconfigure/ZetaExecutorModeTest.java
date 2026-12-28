@@ -50,14 +50,12 @@ class ZetaExecutorModeTest {
       .run(ctx -> assertThat(ctx.getBean("zetaLoadExecutor")).isInstanceOf(ElasticThreadPool.class));
 
     if (VirtualThreads.isSupported()) {
-      runner
-        .withPropertyValues("spring.threads.virtual.enabled=true")
-        .run(ctx -> {
-          assertThat(ctx.getBean("zetaRefreshExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
-          assertThat(ctx.getBean("zetaLoadExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
-          assertThat(ctx.getBean("zetaPeerRefreshExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
-          assertThat(ctx.getBean("zetaSendExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
-        });
+      runner.withPropertyValues("spring.threads.virtual.enabled=true").run(ctx -> {
+        assertThat(ctx.getBean("zetaRefreshExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
+        assertThat(ctx.getBean("zetaLoadExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
+        assertThat(ctx.getBean("zetaPeerRefreshExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
+        assertThat(ctx.getBean("zetaSendExecutor")).isInstanceOf(BoundedVirtualExecutor.class);
+      });
     }
   }
 }

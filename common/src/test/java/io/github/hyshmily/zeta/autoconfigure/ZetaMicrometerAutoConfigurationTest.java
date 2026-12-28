@@ -106,12 +106,10 @@ class ZetaMicrometerAutoConfigurationTest {
 
   @Test
   void userMeterBinderDoesNotSuppressZetaBinders() {
-    runner
-      .withUserConfiguration(UserMeterBinderConfig.class)
-      .run(ctx -> {
-        assertThat(ctx).hasBean("zetaCacheMetrics");
-        assertThat(ctx).hasBean("zetaCustomMetrics");
-      });
+    runner.withUserConfiguration(UserMeterBinderConfig.class).run(ctx -> {
+      assertThat(ctx).hasBean("zetaCacheMetrics");
+      assertThat(ctx).hasBean("zetaCustomMetrics");
+    });
   }
 
   @Test

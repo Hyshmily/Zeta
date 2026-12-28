@@ -66,21 +66,20 @@ class InboundBackpressureLoopbackIT {
         .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "instance-1")))
         .build();
       try {
-        ClientCallStreamObserver<WireFrame> uplink = (ClientCallStreamObserver<
-          WireFrame
-        >) ClientCalls.asyncClientStreamingCall(
-          channel.newCall(TransportMethods.UPLINK, CallOptions.DEFAULT),
-          new StreamObserver<>() {
-            @Override
-            public void onNext(TransportMethods.Ack ack) {}
+        ClientCallStreamObserver<WireFrame> uplink =
+          (ClientCallStreamObserver<WireFrame>) ClientCalls.asyncClientStreamingCall(
+            channel.newCall(TransportMethods.UPLINK, CallOptions.DEFAULT),
+            new StreamObserver<>() {
+              @Override
+              public void onNext(TransportMethods.Ack ack) {}
 
-            @Override
-            public void onError(Throwable t) {}
+              @Override
+              public void onError(Throwable t) {}
 
-            @Override
-            public void onCompleted() {}
-          }
-        );
+              @Override
+              public void onCompleted() {}
+            }
+          );
         uplink.onNext(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 1 }));
         assertThat(handlerEntered.await(5, TimeUnit.SECONDS)).isTrue();
 

@@ -73,37 +73,37 @@ class MultiTenantWorkerE2ETest {
   private static final String ORDERS_TOKEN = "orders-secret";
 
   private static final String INITIAL_ORDERS_RULES = """
-    zeta:
-      worker:
-        defaults:
-          hot-qps: 5
-          cool-qps: 1
-          cool-for: 2s
-    """;
+  zeta:
+    worker:
+      defaults:
+        hot-qps: 5
+        cool-qps: 1
+        cool-for: 2s
+  """;
 
   private static final String UPDATED_ORDERS_RULES = """
-    zeta:
-      worker:
-        defaults:
-          hot-qps: 5
+  zeta:
+    worker:
+      defaults:
+        hot-qps: 5
+        cool-qps: 1
+        cool-for: 2s
+      rules:
+        - id: vip
+          match: "vip:*"
+          hot-qps: 3
           cool-qps: 1
           cool-for: 2s
-        rules:
-          - id: vip
-            match: "vip:*"
-            hot-qps: 3
-            cool-qps: 1
-            cool-for: 2s
-    """;
+  """;
 
   private static final String CATALOG_RULES = """
-    zeta:
-      worker:
-        defaults:
-          hot-qps: 20
-          cool-qps: 2
-          cool-for: 2s
-    """;
+  zeta:
+    worker:
+      defaults:
+        hot-qps: 20
+        cool-qps: 2
+        cool-for: 2s
+  """;
 
   @TempDir
   Path tempDir;

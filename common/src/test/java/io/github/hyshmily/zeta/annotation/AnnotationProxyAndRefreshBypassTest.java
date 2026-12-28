@@ -90,13 +90,16 @@ class AnnotationProxyAndRefreshBypassTest {
 
   private static <T> T rawProxy(Class<T> iface) {
     return iface.cast(
-      Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[] { iface }, (p, m, a) ->
-        switch (m.getName()) {
-          case "equals" -> p == a[0];
-          case "hashCode" -> System.identityHashCode(p);
-          case "toString" -> iface.getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(p));
-          default -> "raw-" + a[0];
-        }
+      Proxy.newProxyInstance(
+        iface.getClassLoader(),
+        new Class<?>[] { iface },
+        (p, m, a) ->
+          switch (m.getName()) {
+            case "equals" -> p == a[0];
+            case "hashCode" -> System.identityHashCode(p);
+            case "toString" -> iface.getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(p));
+            default -> "raw-" + a[0];
+          }
       )
     );
   }
@@ -108,8 +111,12 @@ class AnnotationProxyAndRefreshBypassTest {
     return lastLoader.reload(lastKey);
   }
 
-  private static MethodInvocation stubInvocation(Method method, Object target, Object arg, Object result)
-    throws Throwable {
+  private static MethodInvocation stubInvocation(
+    Method method,
+    Object target,
+    Object arg,
+    Object result
+  ) throws Throwable {
     MethodInvocation invocation = mock(MethodInvocation.class);
     when(invocation.getMethod()).thenReturn(method);
     when(invocation.getThis()).thenReturn(target);

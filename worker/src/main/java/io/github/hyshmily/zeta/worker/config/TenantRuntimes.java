@@ -96,7 +96,7 @@ public final class TenantRuntimes implements AutoCloseable {
     List<WorkerProperties.RuleSpec> baseRules,
     @Nullable Path rulesPath,
     boolean seeded,
-    byte@Nullable [] initialFingerprint
+    byte @Nullable [] initialFingerprint
   ) {}
 
   /**
@@ -126,7 +126,9 @@ public final class TenantRuntimes implements AutoCloseable {
       Path rulesPath =
         explicitPath != null
           ? explicitPath
-          : (environment != null ? WorkerConfigReloader.resolveRulesPath(properties, environment) : null);
+          : environment != null
+            ? WorkerConfigReloader.resolveRulesPath(properties, environment)
+            : null;
       TenantPlan plan = resolveTenantPlan(
         tenant,
         DetectionSettings.of(properties, false),

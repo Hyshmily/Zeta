@@ -382,8 +382,11 @@ public final class ZetaEvaluationContext implements EvaluationContext {
     }
 
     @Override
-    public @NonNull TypedValue read(@NonNull EvaluationContext context, @Nullable Object target, @NonNull String name)
-      throws AccessException {
+    public @NonNull TypedValue read(
+      @NonNull EvaluationContext context,
+      @Nullable Object target,
+      @NonNull String name
+    ) throws AccessException {
       if (target instanceof Class<?> clazz) {
         if ("name".equals(name)) {
           return new TypedValue(clazz.getName());

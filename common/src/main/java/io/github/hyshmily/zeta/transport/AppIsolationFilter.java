@@ -51,7 +51,7 @@ public final class AppIsolationFilter {
    * @param appName this application's name, or {@code null}/blank to disable filtering
    */
   public AppIsolationFilter(@Nullable String appName) {
-    this.appName = (appName != null && !appName.isBlank()) ? appName : null;
+    this.appName = appName != null && !appName.isBlank() ? appName : null;
   }
 
   /**
@@ -68,7 +68,7 @@ public final class AppIsolationFilter {
     if (localApp == null || localApp.equals(senderApp)) {
       return false;
     }
-    String reportedSender = (senderApp != null && !senderApp.isBlank()) ? senderApp : "<unlabelled>";
+    String reportedSender = senderApp != null && !senderApp.isBlank() ? senderApp : "<unlabelled>";
     lastForeignApp = reportedSender;
     foreignDropCounter.incrementAndGet();
     logger.debug(

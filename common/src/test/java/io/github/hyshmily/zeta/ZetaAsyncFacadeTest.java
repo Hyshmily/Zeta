@@ -91,22 +91,18 @@ class ZetaAsyncFacadeTest {
       Zeta zeta = fixture.zeta();
       AtomicInteger calls = new AtomicInteger();
 
-      CompletionStage<String> empty = zeta
-        .async()
-        .get("empty:1", () -> {
-          calls.incrementAndGet();
-          return CompletableFuture.completedFuture(null);
-        });
+      CompletionStage<String> empty = zeta.async().get("empty:1", () -> {
+        calls.incrementAndGet();
+        return CompletableFuture.completedFuture(null);
+      });
       assertThat(empty.toCompletableFuture().join()).isNull();
       assertThat(zeta.<String>peek("empty:1")).isNull();
 
       zeta.put("hit:1", "cached", PutPolicy.localOnly());
-      CompletionStage<String> hit = zeta
-        .async()
-        .get("hit:1", () -> {
-          calls.incrementAndGet();
-          return CompletableFuture.completedFuture("other");
-        });
+      CompletionStage<String> hit = zeta.async().get("hit:1", () -> {
+        calls.incrementAndGet();
+        return CompletableFuture.completedFuture("other");
+      });
       assertThat(hit.toCompletableFuture()).isDone();
       assertThat(hit.toCompletableFuture().join()).isEqualTo("cached");
       assertThat(calls).hasValue(1);
@@ -120,18 +116,14 @@ class ZetaAsyncFacadeTest {
       AtomicInteger loads = new AtomicInteger();
       CompletableFuture<String> deferred = new CompletableFuture<>();
 
-      CompletionStage<String> asyncFirst = zeta
-        .async()
-        .get("shared:1", () -> {
-          loads.incrementAndGet();
-          return deferred;
-        });
-      CompletionStage<String> asyncSecond = zeta
-        .async()
-        .get("shared:1", () -> {
-          loads.incrementAndGet();
-          return CompletableFuture.completedFuture("second");
-        });
+      CompletionStage<String> asyncFirst = zeta.async().get("shared:1", () -> {
+        loads.incrementAndGet();
+        return deferred;
+      });
+      CompletionStage<String> asyncSecond = zeta.async().get("shared:1", () -> {
+        loads.incrementAndGet();
+        return CompletableFuture.completedFuture("second");
+      });
 
       ExecutorService syncCaller = Executors.newSingleThreadExecutor(new ZetaThreadFactory("sync-join"));
       try {
@@ -205,17 +197,15 @@ class ZetaAsyncFacadeTest {
       zeta.put("a:1", "cached-1", PutPolicy.localOnly());
       AtomicInteger calls = new AtomicInteger();
 
-      CompletionStage<Map<String, String>> stage = zeta
-        .async()
-        .getAll(
-          List.of("a:1", "a:2", "a:3"),
-          keys -> {
-            calls.incrementAndGet();
-            assertThat(keys).containsExactlyInAnyOrder("a:2", "a:3");
-            return CompletableFuture.completedFuture(Map.of("a:2", "v2"));
-          },
-          GetPolicy.defaults().withStalePolicy(StalePolicy.RETURN)
-        );
+      CompletionStage<Map<String, String>> stage = zeta.async().getAll(
+        List.of("a:1", "a:2", "a:3"),
+        keys -> {
+          calls.incrementAndGet();
+          assertThat(keys).containsExactlyInAnyOrder("a:2", "a:3");
+          return CompletableFuture.completedFuture(Map.of("a:2", "v2"));
+        },
+        GetPolicy.defaults().withStalePolicy(StalePolicy.RETURN)
+      );
 
       assertThat(stage.toCompletableFuture().join()).containsEntry("a:1", "cached-1").containsEntry("a:2", "v2");
       assertThat(stage.toCompletableFuture().join()).doesNotContainKey("a:3");

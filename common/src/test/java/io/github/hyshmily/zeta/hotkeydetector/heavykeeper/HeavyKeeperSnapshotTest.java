@@ -183,7 +183,7 @@ class HeavyKeeperSnapshotTest {
     try {
       while (System.nanoTime() < deadline) {
         reads++;
-        List<Item> items = (reads % 2 == 0) ? hk.list() : hk.listTopN(k);
+        List<Item> items = reads % 2 == 0 ? hk.list() : hk.listTopN(k);
         // Keep the expelled queue drained so the fader's decay drops do
         // not fill it and spam the rate-limited WARN (that accounting has
         // its own test).

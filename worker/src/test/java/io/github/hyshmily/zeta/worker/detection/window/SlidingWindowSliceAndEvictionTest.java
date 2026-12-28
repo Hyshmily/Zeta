@@ -218,7 +218,9 @@ class SlidingWindowSliceAndEvictionTest {
     for (int step = 1; step <= 6; step++) {
       clock.advanceMono(Duration.ofMillis(sliceMs + 10));
       long sum = addCount(detector, "seq", 10);
-      assertThat(sum).as("sum after step %d", step).isBetween((long) step * 10, 100L + (long) step * 10);
+      assertThat(sum)
+        .as("sum after step %d", step)
+        .isBetween((long) step * 10, 100L + (long) step * 10);
     }
   }
 

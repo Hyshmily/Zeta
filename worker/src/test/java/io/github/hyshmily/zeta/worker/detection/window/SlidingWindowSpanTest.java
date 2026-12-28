@@ -78,7 +78,9 @@ class SlidingWindowSpanTest {
     assertThat(addCount(detector, "k", 5)).isEqualTo(5);
 
     advanceTo(WINDOW_MS);
-    assertThat(addCount(detector, "k", 1)).as("the guard slice still covers the first write").isEqualTo(6);
+    assertThat(addCount(detector, "k", 1))
+      .as("the guard slice still covers the first write")
+      .isEqualTo(6);
 
     advanceTo(2 * WINDOW_MS);
     assertThat(detector.windowSum("k"))
@@ -92,11 +94,15 @@ class SlidingWindowSpanTest {
     addCount(detector, "k", 5);
 
     advanceTo(WINDOW_MS);
-    assertThat(addCount(detector, "k", 1)).as("the write from exactly one window ago is still in range").isEqualTo(6);
+    assertThat(addCount(detector, "k", 1))
+      .as("the write from exactly one window ago is still in range")
+      .isEqualTo(6);
 
     advanceTo(WINDOW_MS + SLICE_MS);
     // The 5 from slice 0 left the range; both subsequent 1s are inside it.
-    assertThat(addCount(detector, "k", 1)).as("the stale slice is cleared, the live ones remain").isEqualTo(2);
+    assertThat(addCount(detector, "k", 1))
+      .as("the stale slice is cleared, the live ones remain")
+      .isEqualTo(2);
   }
 
   @Test

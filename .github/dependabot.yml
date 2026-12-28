@@ -47,10 +47,5 @@ updates:
     groups:
       npm:
         patterns: ["*"]
-    ignore:
-      # prettier-plugin-java 2.12.0 strips parentheses around mixed logical/ternary expressions,
-      # which conflicts with Error Prone's OperatorPrecedence check (see commit 1747dac9).
-      - dependency-name: "prettier-plugin-java"
-        versions: [">=2.9.0"]
     commit-message:
       prefix: "deps"

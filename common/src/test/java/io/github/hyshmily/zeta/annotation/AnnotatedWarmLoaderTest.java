@@ -330,8 +330,12 @@ class AnnotatedWarmLoaderTest {
 
   @ParameterizedTest
   @MethodSource("invalidWarmDeclarations")
-  void invalidWarmDeclarationFailsStartup(Class<?> type, String name, Class<?>[] params, String fragment)
-    throws Exception {
+  void invalidWarmDeclarationFailsStartup(
+    Class<?> type,
+    String name,
+    Class<?>[] params,
+    String fragment
+  ) throws Exception {
     Method read = method(type, name, params);
     assertThatThrownBy(() -> resolver().matches(read, type))
       .isInstanceOf(IllegalStateException.class)
@@ -524,8 +528,18 @@ class AnnotatedWarmLoaderTest {
 
     // Non-digits hex letters distinguish canonical lowercase UUID spelling from uppercase input.
     UUID id = UUID.fromString("12345678-1234-5678-1234-56781234567a");
-    assertThat(policies.resolvePattern("uuid:*").loader().load("uuid:" + id)).isEqualTo("u-" + id);
-    assertThat(policies.resolvePattern("uuid:*").loader().load("uuid:" + id.toString().toUpperCase())).isNull();
+    assertThat(
+      policies
+        .resolvePattern("uuid:*")
+        .loader()
+        .load("uuid:" + id)
+    ).isEqualTo("u-" + id);
+    assertThat(
+      policies
+        .resolvePattern("uuid:*")
+        .loader()
+        .load("uuid:" + id.toString().toUpperCase())
+    ).isNull();
     assertThat(policies.resolvePattern("date:*").loader().load("date:2026-06-15")).isEqualTo("d-2026-06-15");
     assertThat(policies.resolvePattern("inst:*").loader().load("inst:2026-06-15T12:00:00Z")).isEqualTo(
       "i-2026-06-15T12:00:00Z"
