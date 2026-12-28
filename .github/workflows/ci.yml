@@ -132,7 +132,9 @@ jobs:
       - name: Install reactor artifacts and test standalone examples
         run: |
           set -euo pipefail
-          mvn -DskipTests install -pl .,common,transport-grpc,worker -am --no-transfer-progress
+          # -DskipTests compiles example tests against the freshly built artifacts; skip JaCoCo
+          # because a test-skipped verify phase leaves an empty transport-grpc jacoco.exec (0%).
+          mvn -DskipTests -Djacoco.skip=true install -pl .,common,transport-grpc,worker -am --no-transfer-progress
           for example in standalone cluster-compose worker-nacos; do
             (cd "examples/${example}" && mvn test --no-transfer-progress)
           done
