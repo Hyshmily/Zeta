@@ -1,0 +1,6 @@
+# WireCodec golden vector: bad-unknown-tag (negative)
+# tag: 0x7F (not in WireFrame.Tag)
+# payload: arbitrary padding bytes
+# expected: frame tag does not match any WireFrame.Tag value
+
+7F 00 00

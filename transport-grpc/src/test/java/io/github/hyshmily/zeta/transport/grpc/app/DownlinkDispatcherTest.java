@@ -19,74 +19,127 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
-import io.github.hyshmily.zeta.sync.local.CacheSyncListener;
+import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
+import java.util.Arrays;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 
-/**
- * The shutdown split and the tenant gate of the downlink: stopping the links bootstrap must silence
- * the downlink without touching the channels that still carry uplink frames, and a heartbeat that
- * names no tenant must not enter this App's health view.
- */
+/** Unit tests for {@link ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher} routing and gates. */
+@ZetaUnitTest
 class DownlinkDispatcherTest {
 
   @Test
-  void stopAcceptingSilencesTheDownlinkPlanes() {
+  void stopAcceptingSilencesAllDownlinkPlanes() {
     WorkerListener workerListener = mock(WorkerListener.class);
-    CacheSyncListener syncListener = mock(CacheSyncListener.class);
-    GrpcAppTransportConfiguration.DownlinkDispatcher dispatcher = new GrpcAppTransportConfiguration.DownlinkDispatcher(
-      provider(workerListener),
-      provider(syncListener),
-      provider(null),
-      provider(null),
-      "app-1"
-    );
+    SyncReceiver syncListener = mock(SyncReceiver.class);
+    ClusterHealth healthView = mock(ClusterHealth.class);
+    ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher dispatcher =
+      new ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher(
+        provider(workerListener),
+        provider(syncListener),
+        provider(healthView),
+        provider(null),
+        "app-1"
+      );
     dispatcher.resolve();
 
     WireFrame decision = new WireFrame(new byte[] { WireFrame.TAG_DECISION, 1 });
+    WireFrame snapshot = new WireFrame(new byte[] { WireFrame.TAG_HOT_SNAPSHOT, 1 });
     WireFrame sync = new WireFrame(new byte[] { WireFrame.TAG_SYNC, 1 });
     dispatcher.accept(decision);
+    dispatcher.accept(snapshot);
     dispatcher.accept(sync);
     verify(workerListener).onFrame(decision);
+    verify(workerListener).onSnapshot(snapshot);
     verify(syncListener).onFrame(sync);
 
     dispatcher.stopAccepting();
     dispatcher.accept(decision);
+    dispatcher.accept(snapshot);
     dispatcher.accept(sync);
+    dispatcher.accept(heartbeat("app-1"));
 
     verifyNoMoreInteractions(workerListener, syncListener);
+    verifyNoInteractions(healthView);
   }
 
-  /** An unlabelled heartbeat cannot be proven to belong to this tenant, so it is not evidence. */
   @Test
-  void onlyAHeartbeatStampedWithThisTenantIsRecorded() {
+  void onlyHeartbeatStampedWithThisTenantIsRecorded() {
     ClusterHealth healthView = mock(ClusterHealth.class);
     ConsistentHashRing ring = mock(ConsistentHashRing.class);
-    GrpcAppTransportConfiguration.DownlinkDispatcher dispatcher = new GrpcAppTransportConfiguration.DownlinkDispatcher(
-      provider(null),
-      provider(null),
-      provider(healthView),
-      provider(ring),
-      "app-1"
-    );
+    ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher dispatcher =
+      new ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher(
+        provider(null),
+        provider(null),
+        provider(healthView),
+        provider(ring),
+        "app-1"
+      );
     dispatcher.resolve();
 
     dispatcher.accept(heartbeat("app-1"));
     dispatcher.accept(heartbeat(null));
     dispatcher.accept(heartbeat("another-app"));
+    byte[] validHeartbeat = heartbeat("app-1").bytes();
+    dispatcher.accept(new WireFrame(Arrays.copyOf(validHeartbeat, validHeartbeat.length + 1)));
 
-    verify(healthView, times(1)).onHeartbeat(any(WorkerHeartbeatMessage.class));
-    verify(ring, times(1)).rebuildIfPossible(healthView);
+    dispatcher.acceptHeartbeat(new WorkerHeartbeatMessage(2L, "worker-1", 1L, "app-1"));
+    dispatcher.acceptHeartbeat(new WorkerHeartbeatMessage(3L, "worker-1", 1L, "another-app"));
+
+    verify(healthView, times(2)).onHeartbeat(any(WorkerHeartbeatMessage.class));
+    verify(ring, times(2)).rebuildIfPossible(healthView);
+  }
+
+  @Test
+  void onWorkerRemovedEvictsRecordAndRebuildsRing() {
+    ClusterHealth healthView = mock(ClusterHealth.class);
+    ConsistentHashRing ring = mock(ConsistentHashRing.class);
+    ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher dispatcher =
+      new ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher(
+        provider(null),
+        provider(null),
+        provider(healthView),
+        provider(ring),
+        "app-1"
+      );
+    dispatcher.resolve();
+
+    dispatcher.onWorkerRemoved("worker-0");
+
+    verify(healthView).removeRecord("worker-0");
+    verify(ring).rebuildIfPossible(healthView);
+  }
+
+  @Test
+  void missingPlanesAndUnknownTagsAreIgnoredCleanly() {
+    ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher dispatcher =
+      new ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher(
+        provider(null),
+        provider(null),
+        provider(null),
+        provider(null),
+        "app-1"
+      );
+    dispatcher.resolve();
+
+    dispatcher.accept(new WireFrame(new byte[] { WireFrame.TAG_DECISION, 1 }));
+    dispatcher.accept(new WireFrame(new byte[] { WireFrame.TAG_HOT_SNAPSHOT, 1 }));
+    dispatcher.accept(new WireFrame(new byte[] { WireFrame.TAG_SYNC, 1 }));
+    dispatcher.accept(heartbeat("app-1"));
+    dispatcher.accept(new WireFrame(new byte[] { 99 }));
+    dispatcher.onWorkerRemoved("worker-0");
   }
 
   private static WireFrame heartbeat(@Nullable String sender) {
@@ -94,7 +147,7 @@ class DownlinkDispatcherTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static <T> ObjectProvider<T> provider(T bean) {
+  private static <T> ObjectProvider<T> provider(@Nullable T bean) {
     ObjectProvider<T> provider = mock(ObjectProvider.class);
     when(provider.getIfAvailable()).thenReturn(bean);
     return provider;

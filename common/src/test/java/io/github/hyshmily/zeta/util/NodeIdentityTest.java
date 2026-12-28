@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.util;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.nio.charset.StandardCharsets;
 import java.util.zip.CRC32;
 import org.junit.jupiter.api.Test;
@@ -26,12 +27,8 @@ import org.junit.jupiter.api.Test;
  * Tests for {@link NodeIdentity}: explicit instance/node overrides, the per-resolution
  * auto-detected fallback, the stable CRC32 derivation and the 10-bit node range.
  */
+@ZetaUnitTest
 class NodeIdentityTest {
-
-  @Test
-  void jvmIdIsNonNegativeAndStable() {
-    assertThat(NodeIdentity.getJvmId()).isNotNegative().isEqualTo(NodeIdentity.getJvmId());
-  }
 
   @Test
   void autoDetectedInstanceIdsAreUniquePerResolution() {

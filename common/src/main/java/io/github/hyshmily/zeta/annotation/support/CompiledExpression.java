@@ -314,7 +314,7 @@ public final class CompiledExpression {
    * @param context the phase context, or {@code null} when the guard reads no invocation state
    * @return {@code true} if the guarded operation may proceed
    */
-  public boolean evalAdmission(Object[] args, @Nullable EvaluationContext context) {
+  public boolean evalAdmission(@Nullable Object[] args, @Nullable EvaluationContext context) {
     DirectPredicate predicate = this.directPredicate;
     return predicate != null ? predicate.test(args) : evalAdmission(context);
   }
@@ -339,7 +339,7 @@ public final class CompiledExpression {
    * @param context the phase context, or {@code null} when the guard reads no invocation state
    * @return {@code true} if the guard vetoes the operation
    */
-  public boolean evalVeto(Object[] args, @Nullable EvaluationContext context) {
+  public boolean evalVeto(@Nullable Object[] args, @Nullable EvaluationContext context) {
     DirectPredicate predicate = this.directPredicate;
     return predicate != null ? predicate.test(args) : evalVeto(context);
   }
@@ -518,7 +518,7 @@ public final class CompiledExpression {
      * @param args the invocation arguments
      * @return the guard's answer
      */
-    boolean test(Object[] args);
+    boolean test(@Nullable Object[] args);
   }
 
   /**
@@ -647,9 +647,13 @@ public final class CompiledExpression {
           return;
         }
         referencesResult = true;
-      } else if ("this".equals(variable) && inElement) {
+        return;
+      }
+      if ("this".equals(variable) && inElement) {
         // Inside a selection or projection, #this denotes the current element rather than #root.
-      } else if ("root".equals(variable) || "this".equals(variable)) {
+        return;
+      }
+      if ("root".equals(variable) || "this".equals(variable)) {
         referencesInvocationContext = true;
         referencesRoot = true;
       } else {

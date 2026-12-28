@@ -21,7 +21,7 @@ import java.util.concurrent.CompletionStage;
 
 /**
  * The terminal state of one background warming request: a prewarm, a renewal or an admitted
- * store. One closed set for the whole warming plane, so a {@link HotKeyHandler} branches on the
+ * store. One closed set for the whole warming plane, so a {@link HeatPolicy} branches on the
  * outcome instead of re-deriving the framework's gates (and drifting from them), and never has to
  * catch an exception to learn that a load was refused.
  *
@@ -32,7 +32,7 @@ import java.util.concurrent.CompletionStage;
  * A mutable future on a public SPI would let any caller {@code obtrudeValue} the shared constant
  * and poison the answer every other caller receives.
  *
- * <p><b>What a caller may conclude.</b> {@link #applied()} is true for exactly one constant:
+ * <p><b>What a caller may conclude.</b> {@link #isApplied()} is true for exactly one constant:
  * {@link #STORED} is the only outcome that wrote or refreshed L1. Every other outcome left the
  * table as it was, and each names a different reason so an operator can tell "there was nothing to
  * do" ({@link #ALREADY_RESIDENT}, {@link #ABSENT_OR_EXPIRED}) from "the framework refused"
@@ -48,7 +48,7 @@ import java.util.concurrent.CompletionStage;
  *
  *   // Overlapping predicates for control-flow branching:
  *   if (outcome.isResident()) {
- *     log.debug("key is now resident (applied={})", outcome.applied());
+ *     log.debug("key is now resident (applied={})", outcome.isApplied());
  *   } else if (outcome.isSuppressed()) {
  *     log.debug("warming suppressed ({}); may retry later", outcome);
  *   } else if (outcome.isRefusedByPolicy()) {
@@ -64,7 +64,7 @@ public enum WarmOutcome {
   ALREADY_RESIDENT(Category.NOOP),
   /** No servable resident exists for the renewal, so there was nothing to re-arm. */
   ABSENT_OR_EXPIRED(Category.NOOP),
-  /** {@code zeta.local.warm.enabled = false}. */
+  /** {@code zeta.warm.enabled = false}. */
   DISABLED(Category.REFUSED),
   /** The resolved key policy declares no background loader. */
   NO_LOADER(Category.REFUSED),
@@ -125,7 +125,7 @@ public enum WarmOutcome {
    *
    * @return {@code true} for {@link #STORED} only
    */
-  public boolean applied() {
+  public boolean isApplied() {
     return this == STORED;
   }
 
@@ -194,7 +194,7 @@ public enum WarmOutcome {
    * refusal. The stage is immutable: unlike the {@code CompletableFuture} it wraps, it exposes no
    * way to replace the completion.
    *
-   * <p>Internal framework helper: {@link WarmGate}, {@code HotKeyCache} and {@link HotKeyContext}
+   * <p>Internal framework helper: {@link WarmGate}, {@code HotKeyCache} and {@link HeatContext}
    * implementations return this cached stage on synchronous outcomes to avoid allocating a future
    * per decision.
    *

@@ -17,8 +17,8 @@ package io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
-import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -41,17 +41,15 @@ import org.jspecify.annotations.Nullable;
  * {@value #DEFAULT_BUCKET} bucket — so a failure domain trips only its own breaker and the shard a
  * key lands in can never disagree with the policy that governs it.
  *
- * <p><b>Why not the first delimiter.</b> Splitting {@code app:v1:users:1} at its first colon would
- * put every key of an application under one {@code app} bucket, and a per-tenant key scheme would
- * collapse entirely. The policy's longest-prefix rule groups keys the way the operator declared the
- * grouping, which is the only definition that stays right as a key scheme evolves.
+ * <p>The policy's longest-prefix rule groups keys by the operator's declared failure domains
+ * (design decisions: circuit breaker).
  *
- * <p>Bounds: at most {@code maxPrefixes} live breakers (Caffeine size
+ * <p>Bounds: at most {@code maxShards} live breakers (Caffeine size
  * eviction under its Window TinyLFU policy) plus 30-minute access expiry, so
  * an unbounded key space cannot grow this map. A shard owns no thread: its
  * window is clock-driven, so shard count costs no scheduling and eviction has
  * no lifecycle to tear down. Every shard reads the same live
- * {@link ZetaProperties.CircuitBreaker}.
+ * {@link ZetaCircuitBreakerProperties}.
  *
  * <p>{@link #close()} drops the live shards — wire it as the bean destroy
  * method.
@@ -59,36 +57,33 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class CircuitBreakerRegistry implements AutoCloseable {
 
-  /** Bucket for keys no policy pattern governs: the policy registry's own default shard. */
-  public static final String DEFAULT_BUCKET = KeyPolicyRegistry.DEFAULT_SHARD;
+  /** Bucket for keys no policy pattern governs: the policy store's own default shard. */
+  public static final String DEFAULT_BUCKET = KeyPolicyStore.DEFAULT_SHARD;
 
   private final CircuitBreaker.Spec spec;
-  private final ZetaProperties.CircuitBreaker config;
-  private final @Nullable KeyPolicyRegistry policies;
+  private final ZetaCircuitBreakerProperties config;
+  private final @Nullable KeyPolicyStore policies;
   private final Cache<String, CircuitBreaker> breakers;
 
   /**
-   * Sharded registry: one breaker per policy pattern, up to {@code maxPrefixes}.
+   * Sharded registry: one breaker per policy pattern, up to {@code maxShards}
+   * ({@code ZetaCircuitBreakerProperties.MAX_SHARDS}).
    *
    * <p>The window validation and the exception-filter class resolution run once here, so a bad
    * window fails the context at startup and a pattern churn allocates shards without repeating
    * either.
    *
    * @param config      breaker configuration shared by every shard (never {@code null})
-   * @param maxPrefixes live-breaker cap (positive; Caffeine size eviction past it)
-   * @param policies    the key policy registry whose longest-prefix rule decides the shard, or
+   * @param maxShards   live-breaker cap (positive; Caffeine size eviction past it)
+   * @param policies    the key policy store whose longest-prefix rule decides the shard, or
    *                    {@code null} to put every key in the default bucket
    */
-  public CircuitBreakerRegistry(
-    ZetaProperties.CircuitBreaker config,
-    int maxPrefixes,
-    @Nullable KeyPolicyRegistry policies
-  ) {
+  public CircuitBreakerRegistry(ZetaCircuitBreakerProperties config, int maxShards, @Nullable KeyPolicyStore policies) {
     this.config = config;
     this.policies = policies;
     this.spec = new CircuitBreaker.Spec(config);
     this.breakers = Caffeine.newBuilder()
-      .maximumSize(Math.max(1, maxPrefixes))
+      .maximumSize(Math.max(1, maxShards))
       .expireAfterAccess(30, TimeUnit.MINUTES)
       .build();
   }
@@ -238,6 +233,26 @@ public final class CircuitBreakerRegistry implements AutoCloseable {
       }
     }
     return false;
+  }
+
+  /**
+   * Number of live shard breakers currently in the {@code OPEN} state, exposed by the
+   * {@code circuitBreakerOpenShards} field of the {@code /actuator/zeta} endpoint. Read-only:
+   * never creates a breaker, and reports {@code 0} while the breaker is disabled.
+   *
+   * @return the count of live shards whose breaker is open
+   */
+  public int openShardCount() {
+    if (!config.isEnabled()) {
+      return 0;
+    }
+    int open = 0;
+    for (CircuitBreaker breaker : breakers.asMap().values()) {
+      if (breaker.isOpen()) {
+        open++;
+      }
+    }
+    return open;
   }
 
   /**

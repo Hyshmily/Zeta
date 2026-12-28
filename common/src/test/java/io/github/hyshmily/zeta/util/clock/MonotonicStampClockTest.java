@@ -17,7 +17,10 @@ package io.github.hyshmily.zeta.util.clock;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -34,6 +37,8 @@ import org.junit.jupiter.api.Test;
  * increase, observe-floor, decodable layout, and burst-driven sequence
  * overflow that rolls the timestamp forward instead of blocking.
  */
+@ZetaContractTest
+@SuppressWarnings({ "FutureReturnValueIgnored" })
 class MonotonicStampClockTest {
 
   @Test
@@ -111,21 +116,17 @@ class MonotonicStampClockTest {
    * lead: the gauge is a live signal, not an all-time maximum.
    */
   @Test
-  void skewMillis_shouldForgetARejectedOutlierAfterTheRetentionWindow() {
-    MonotonicStampClock clock = new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS);
+  void skewMillis_shouldForgetARejectedOutlierAfterTheRetentionWindow(VirtualClock clock) {
+    MonotonicStampClock stampClock = new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS);
     long peerStamp = peerStampNear(TimeSource.currentTimeMillis() + TimeUnit.DAYS.toMillis(1));
-    try {
-      assertThat(clock.observe(peerStamp)).as("a one-day lead is refused").isFalse();
-      assertThat(clock.skewMillis())
-        .as("the outlier is visible while it is fresh")
-        .isGreaterThan(TimeUnit.HOURS.toMillis(1));
+    assertThat(stampClock.observe(peerStamp)).as("a one-day lead is refused").isFalse();
+    assertThat(stampClock.skewMillis())
+      .as("the outlier is visible while it is fresh")
+      .isGreaterThan(TimeUnit.HOURS.toMillis(1));
 
-      TimeSource.setTimeOffsetForTest(0L, 61_000L);
+    clock.advanceMono(Duration.ofSeconds(61));
 
-      assertThat(clock.skewMillis()).as("the refused sample expires after the retention window").isZero();
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
+    assertThat(stampClock.skewMillis()).as("the refused sample expires after the retention window").isZero();
   }
 
   private static long peerStampNear(long epochMillis) {
@@ -137,8 +138,7 @@ class MonotonicStampClockTest {
   void observedPeerStamp_doesNotLeakThePeersNodeIdentity() {
     MonotonicStampClock clock = new MonotonicStampClock(3L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS);
     long peerTs = TimeSource.currentTimeMillis() - StampClock.EPOCH + 60_000L;
-    // Peer node 7 sorts ABOVE this node (3) in the same window — the branch
-    // that used to copy `cur & ~SEQ_MASK` and mint node-7 stamps.
+    // Peer node 7 sorts above local node 3 in the same window; subsequent stamps must keep local node 3.
     long peerStamp = (peerTs << 22) | (7L << 12) | 5L;
     clock.observe(peerStamp);
 

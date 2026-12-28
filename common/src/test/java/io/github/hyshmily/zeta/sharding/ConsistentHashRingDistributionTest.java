@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.sharding;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -29,9 +30,10 @@ import org.junit.jupiter.api.Test;
  *
  * <p>Lower CV means more even load distribution. These tests serve as a regression
  * guard across the vnode tiers; the production default is 500 virtual nodes per
- * Worker ({@code zeta.local.consistent-hashing.virtual-nodes}), guarded by the
+ * Worker ({@code ZetaClusterProperties.RING_VIRTUAL_NODES}), guarded by the
  * 500-vnode and 100-node cases below.
  */
+@ZetaUnitTest
 class ConsistentHashRingDistributionTest {
 
   private static final int N_KEYS = 10_000;
@@ -101,20 +103,6 @@ class ConsistentHashRingDistributionTest {
 
     assertThat(cv150).as("cv150=%.4f should be < 0.10", cv150).isLessThan(0.10);
     assertThat(cv500).as("cv500=%.4f should be < 0.10", cv500).isLessThan(0.10);
-
-    System.out.printf(
-      "CV(vnode=%d)=%.4f | CV(vnode=%d)=%.4f | CV(vnode=%d)=%.4f | CV(vnode=%d)=%.4f | CV(vnode=%d)=%.4f%n",
-      1,
-      cv1,
-      10,
-      cv10,
-      50,
-      cv50,
-      150,
-      cv150,
-      500,
-      cv500
-    );
   }
 
   /**

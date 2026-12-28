@@ -18,12 +18,7 @@ package io.github.hyshmily.zeta.policy;
 import io.github.hyshmily.zeta.util.Internal;
 
 /**
- * One source of background loaders that must be bound before the policy registry freezes.
- *
- * <p>The annotation layer and a {@link ZetaWarmConfigurer} register through different doors — the
- * first needs the proxied bean instance, the second already holds a lambda — so the finalizer runs
- * every binder after the configurers and before {@link KeyPolicyRegistry#validateAndFreeze()}. A
- * binder that registered later would land after the snapshot it should have been part of.
+ * One source of background loaders that must bind before {@link KeyPolicyStore#validateAndFreeze()}.
  */
 @Internal
 @FunctionalInterface

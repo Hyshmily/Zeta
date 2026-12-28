@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.autoconfigure;
 
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.ZetaErrorListener;
 import io.github.hyshmily.zeta.annotation.AnnotatedWarmLoader;
 import io.github.hyshmily.zeta.annotation.PlanResolver;
 import io.github.hyshmily.zeta.annotation.ZetaCacheAdvisor;
@@ -23,11 +24,13 @@ import io.github.hyshmily.zeta.annotation.ZetaCacheInterceptor;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.executor.TaskErrors;
 import org.aopalliance.intercept.MethodInterceptor;
 import org.jspecify.annotations.NonNull;
 import org.springframework.aop.config.AopConfigUtils;
 import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.ListableBeanFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -67,7 +70,7 @@ import org.springframework.core.type.AnnotationMetadata;
  * than duplicates it.
  */
 @Internal
-@AutoConfiguration(after = { ZetaFacadeAutoConfiguration.class, ZetaAutoConfiguration.class })
+@AutoConfiguration(after = { ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class })
 @ConditionalOnClass(MethodInterceptor.class)
 @ConditionalOnBean({ HotKeyCache.class, Zeta.class })
 @Import(ZetaAnnotationAutoConfiguration.ProxyCreatorRegistrar.class)
@@ -75,13 +78,13 @@ public class ZetaAnnotationAutoConfiguration {
 
   /**
    * Create the lightweight plan source. It depends only on the bean factory, which backs
-   * {@code ${...}} placeholders in the TTL and {@code warmPattern} attributes.
+   * {@code ${...}} placeholders in the TTL and {@code pattern} attributes.
    *
    * <p>Nothing is registered into external registries while a bean is proxied: resolving a plan
-   * validates and records any {@code warmPattern} locally on this resolver, so
+   * validates and records any {@code pattern} locally on this resolver, so
    * {@link ZetaCacheAdvisor}'s creation — which happens while the auto-proxy creator initializes,
    * before BeanPostProcessors are registered — cannot instantiate the engine, the properties, the
-   * policy registry or a user configurer ahead of their post-processing.
+   * policy store or a user configurer ahead of their post-processing.
    *
    * @param beanFactory the bean factory backing {@code ${...}} attribute placeholders
    * @return the plan resolver
@@ -94,7 +97,7 @@ public class ZetaAnnotationAutoConfiguration {
   }
 
   /**
-   * Bind every {@code @ZetaCached(warmPattern = ...)} method to its bean as that pattern's loader.
+   * Bind every {@code @ZetaCached(pattern = ...)} method to its bean as that pattern's loader.
    * The finalizer runs this after all singletons exist, so the plan validated at proxy time can be
    * paired with the target object.
    *
@@ -103,7 +106,7 @@ public class ZetaAnnotationAutoConfiguration {
    * annotation-declared loader.
    *
    * @param beanFactory the bean factory that owns the target beans
-   * @param resolver    the plan resolver holding the validated warm specifications
+   * @param resolver    the plan resolver holding the validated pattern specifications
    * @param policies    the key policy registry the loaders are registered with
    * @return the binder
    */
@@ -124,15 +127,25 @@ public class ZetaAnnotationAutoConfiguration {
    * and the {@link Zeta} facade it needs — runs when the first advised bean is
    * proxied, not while BeanPostProcessors are being registered.
    *
-   * @param zeta     the facade every verb goes through
-   * @param cache    the L1 engine behind the fresh-hit fast path
-   * @param resolver the plan source shared with the advisor
+   * <p>User {@link ZetaErrorListener}s are composed in {@code @Order} and handed to the interceptor
+   * so failures reported by the annotation plane flow through the same SPI as executor, scheduler
+   * and dispatcher failures.
+   *
+   * @param zeta          the facade every verb goes through
+   * @param cache         the L1 engine behind the fresh-hit fast path
+   * @param resolver      the plan source shared with the advisor
+   * @param errorListeners ordered provider of user error listeners
    * @return the interceptor
    */
   @Bean(name = ZetaCacheAdvisor.INTERCEPTOR_BEAN_NAME)
   @Lazy
-  public ZetaCacheInterceptor zetaCacheInterceptor(Zeta zeta, HotKeyCache cache, PlanResolver resolver) {
-    return new ZetaCacheInterceptor(zeta, cache, resolver);
+  public ZetaCacheInterceptor zetaCacheInterceptor(
+    Zeta zeta,
+    HotKeyCache cache,
+    PlanResolver resolver,
+    ObjectProvider<ZetaErrorListener> errorListeners
+  ) {
+    return new ZetaCacheInterceptor(zeta, cache, resolver, TaskErrors.compose(errorListeners.orderedStream().toList()));
   }
 
   /**

@@ -29,66 +29,64 @@ import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.CacheLoader;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
-import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.KeyPattern;
-import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import io.github.hyshmily.zeta.util.TimeSource;
-import java.time.Duration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /** Pins the bridge from a cluster HOT on a resident key to the local renewal scheduler. */
+@ZetaContractTest
 class HotKeyContextTest {
 
   private static final String KEY = "users:u-1";
   private static final KeyPattern PATTERN = KeyPattern.parse("users:*");
-  private static final CacheLoader<String, Object> LOADER = key -> "v";
+  private static final CacheLoader<Object> LOADER = key -> "v";
 
   private Cache<String, CacheEntry> table;
   private HotKeyCache cache;
-  private KeyPolicyRegistry policies;
-  private ZetaProperties properties;
+  private KeyPolicyStore policies;
+  private ZetaCacheProperties cacheProperties;
+  private ZetaWarmProperties warmProperties;
   private HotKeyDetector detector;
   private HeatView heatView;
   private WorkerDecision decision;
 
   @BeforeEach
   void setUp() {
-    TimeSource.start();
-    properties = new ZetaProperties();
+    cacheProperties = new ZetaCacheProperties();
+    warmProperties = new ZetaWarmProperties();
     table = Caffeine.newBuilder().build();
     cache = mock(HotKeyCache.class);
     when(cache.table()).thenReturn(table);
-    TtlPolicy livePolicy = new TtlPolicy(properties);
+    TtlPolicy livePolicy = new TtlPolicy(cacheProperties);
     when(cache.hasLiveEntry(anyString())).thenAnswer(invocation -> {
       CacheEntry entry = table.getIfPresent(invocation.<String>getArgument(0));
       return entry != null && !livePolicy.isLogicallyExpired(entry);
     });
-    policies = new KeyPolicyRegistry(properties);
+    policies = new KeyPolicyStore(cacheProperties, warmProperties);
     detector = mock(HotKeyDetector.class);
-    heatView = new HeatView(null, detector);
-    decision = new WorkerDecision(1L, KEY, DecisionStamp.hot(1L, "worker-1", 1L));
+    heatView = new HeatView(null, detector, null);
+    decision = new WorkerDecision(KEY, DecisionStamp.hot(1L, "worker-1", 1L), 1L);
   }
 
   @Test
   void armKeepWarm_withResident_shouldArmARenewalThroughTheScheduler() {
     CacheEntry resident = resident(1L, 60_000L);
     table.put(KEY, resident);
-    policies.registerProgrammaticPattern(PATTERN, null, HeatTrigger.CLUSTER, key -> "v", null);
-    HeatDirectory cluster = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
-    cluster.grant(new WorkerDecision(1L, KEY, DecisionStamp.hot(1L, "worker-1", 1L)));
-    heatView = new HeatView(cluster, detector);
+    policies.registerProgrammaticPattern(PATTERN, null, HeatTrigger.CLUSTER, key -> "v", null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
     when(scheduler.scheduleIfEligible(KEY, resident, WarmSignal.HEAT)).thenReturn(true);
 
@@ -99,7 +97,7 @@ class HotKeyContextTest {
 
   @Test
   void armKeepWarm_withoutAResident_shouldNotOfferAnythingToTheScheduler() {
-    policies.registerProgrammaticPattern(PATTERN, null, HeatTrigger.CLUSTER, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, null, HeatTrigger.CLUSTER, key -> "v", null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
     assertThat(context(scheduler).armKeepWarm()).isFalse();
@@ -117,7 +115,7 @@ class HotKeyContextTest {
   @Test
   void prewarm_withAResident_shouldNotArmBehindTheCallersBack() {
     table.put(KEY, resident(1L, 60_000L));
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.CLUSTER, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.CLUSTER, key -> "v", null, null);
     when(detector.contains(KEY)).thenReturn(true);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
@@ -129,9 +127,9 @@ class HotKeyContextTest {
 
   @Test
   void prewarm_withoutAPrewarmTrigger_shouldSkipTheResidentProbe() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, null, key -> "v", null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
-    HotKeyContext context = context(scheduler);
+    HotContext context = context(scheduler);
 
     assertThat(context.prewarm().toCompletableFuture().join()).isEqualTo(WarmOutcome.TRIGGER_REJECTED);
 
@@ -145,7 +143,7 @@ class HotKeyContextTest {
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
       WarmOutcome.STORED.stage()
     );
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
     assertThat(context(scheduler).prewarm().toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
@@ -156,9 +154,9 @@ class HotKeyContextTest {
 
   @Test
   void prewarm_withTheWarmSwitchOff_shouldNeverQueryTheSource() {
-    properties.getWarm().setEnabled(false);
+    warmProperties.setEnabled(false);
     when(detector.contains(KEY)).thenReturn(true);
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, null, key -> "v", null, null);
 
     assertThat(context(mock(WarmScheduler.class)).prewarm().toCompletableFuture().join()).isEqualTo(
       WarmOutcome.DISABLED
@@ -171,7 +169,7 @@ class HotKeyContextTest {
   void prewarmAndArmKeepWarm_withAResident_shouldArmEvenWhenPrewarmIsOff() {
     CacheEntry resident = resident(1L, 60_000L);
     table.put(KEY, resident);
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, HeatTrigger.ANY, LOADER, null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.OFF, HeatTrigger.ANY, LOADER, null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
     when(scheduler.scheduleIfEligible(KEY, resident, WarmSignal.HEAT)).thenReturn(true);
 
@@ -188,7 +186,7 @@ class HotKeyContextTest {
   @Test
   void prewarmAndArmKeepWarm_withoutAResident_shouldArmAfterAStoredLoad() {
     when(detector.contains(KEY)).thenReturn(true);
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.ANY, LOADER, null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.ANY, LOADER, null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
     CacheEntry loaded = resident(1L, 60_000L);
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenAnswer(inv -> {
@@ -197,7 +195,7 @@ class HotKeyContextTest {
     });
     when(scheduler.scheduleIfEligible(KEY, loaded, WarmSignal.HEAT)).thenReturn(true);
 
-    HotKeyContext.WarmArmOutcome result = context(scheduler).prewarmAndArmKeepWarm().toCompletableFuture().join();
+    HotContext.WarmArmOutcome result = context(scheduler).prewarmAndArmKeepWarm().toCompletableFuture().join();
 
     assertThat(result.outcome()).isEqualTo(WarmOutcome.STORED);
     assertThat(result.keepWarmArmed()).as("the combinator reports the arming, not only the load").isTrue();
@@ -206,10 +204,10 @@ class HotKeyContextTest {
 
   @Test
   void prewarmAndArmKeepWarm_shouldNotArmWhenTheLoadIsRefused() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.ANY, null, null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.ANY, null, null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
-    HotKeyContext.WarmArmOutcome result = context(scheduler).prewarmAndArmKeepWarm().toCompletableFuture().join();
+    HotContext.WarmArmOutcome result = context(scheduler).prewarmAndArmKeepWarm().toCompletableFuture().join();
 
     assertThat(result.outcome()).isEqualTo(WarmOutcome.NO_LOADER);
     assertThat(result.keepWarmArmed()).as("a refused load arms nothing").isFalse();
@@ -220,7 +218,7 @@ class HotKeyContextTest {
   void prewarmAndArmKeepWarm_withAResidentAndTheSwitchOff_shouldAnswerResidentNotDisabled() {
     CacheEntry resident = resident(1L, 60_000L);
     table.put(KEY, resident);
-    properties.getWarm().setEnabled(false);
+    warmProperties.setEnabled(false);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
     assertThat(context(scheduler).prewarmAndArmKeepWarm().toCompletableFuture().join().outcome()).isEqualTo(
@@ -245,7 +243,7 @@ class HotKeyContextTest {
 
   @Test
   void renew_withoutAResident_shouldReturnAbsentOrExpired() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null, null);
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
     assertThat(context(scheduler).renew().toCompletableFuture().join()).isEqualTo(WarmOutcome.ABSENT_OR_EXPIRED);
@@ -256,7 +254,7 @@ class HotKeyContextTest {
   @Test
   void renew_withAResident_shouldReloadThroughThePatternLoader() {
     table.put(KEY, resident(1L, 60_000L));
-    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null);
+    policies.registerProgrammaticPattern(PATTERN, null, null, key -> "v", null, null);
     when(cache.renewAsync(anyString(), any(CacheLoader.class))).thenReturn(WarmOutcome.STORED.stage());
 
     assertThat(context(mock(WarmScheduler.class)).renew().toCompletableFuture().join()).isEqualTo(WarmOutcome.STORED);
@@ -266,26 +264,23 @@ class HotKeyContextTest {
 
   @Test
   void hasLiveEntry_shouldRejectAnEntryPastItsHardDeadline() {
-    TtlPolicy ttlPolicy = new TtlPolicy(properties);
+    TtlPolicy ttlPolicy = new TtlPolicy(cacheProperties);
     table.put(KEY, CacheEntry.create("v", 1L, 60_000L, ttlPolicy.hardExpireAt(60_000L), 0L, Long.MAX_VALUE));
-    HotKeyContext context = context(mock(WarmScheduler.class));
+    HotContext context = context(mock(WarmScheduler.class));
 
     assertThat(context.hasLiveEntry()).isTrue();
 
     // A hard-expired entry is still returned as a snapshot but is no longer servable.
-    table.put(
-      KEY,
-      CacheEntry.create("v", 2L, 60_000L, TimeSource.monotonicMillis() - 1_000L, 0L, Long.MAX_VALUE)
-    );
+    table.put(KEY, CacheEntry.create("v", 2L, 60_000L, TimeSource.monotonicMillis() - 1_000L, 0L, Long.MAX_VALUE));
 
     assertThat(context.entry()).isNotNull();
-    assertThat(context.entry().hardExpired()).isTrue();
+    assertThat(context.entry().isHardExpired()).isTrue();
     assertThat(context.hasLiveEntry()).isFalse();
   }
 
   @Test
   void inPrefix_shouldTestTheBusinessKeyTextually() {
-    HotKeyContext context = context(mock(WarmScheduler.class));
+    HotContext context = context(mock(WarmScheduler.class));
 
     assertThat(context.inPrefix("users:")).isTrue();
     assertThat(context.inPrefix("orders:")).isFalse();
@@ -293,11 +288,11 @@ class HotKeyContextTest {
 
   @Test
   void inPrefix_shouldNotInventABoundaryTheKeySchemeDidNotWrite() {
-    HotKeyContext plain = HotKeyContextFactory.of(cache, heatView, policies, null, new TtlPolicy(properties)).create(
-      new WorkerDecision(1L, "plain-key", DecisionStamp.hot(1L, "worker-1", 1L)),
+    WorkerDecision plainDecision = new WorkerDecision("plain-key", DecisionStamp.hot(1L, "worker-1", 1L), 1L);
+    HotContext plain = HeatContextFactory.of(cache, heatView, policies, null, new TtlPolicy(cacheProperties)).hot(
+      plainDecision,
       true,
-      null,
-      null,
+      new HeatLease("plain-key", plainDecision.stamp(), 0L),
       null,
       false
     );
@@ -314,23 +309,23 @@ class HotKeyContextTest {
 
     when(detector.contains(KEY)).thenReturn(false);
     HeatDirectory cluster = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
-    cluster.grant(new WorkerDecision(1L, KEY, DecisionStamp.hot(1L, "worker-1", 1L)));
-    heatView = new HeatView(cluster, detector);
+    cluster.grant(new WorkerDecision(KEY, DecisionStamp.hot(1L, "worker-1", 1L), 1L));
+    heatView = new HeatView(cluster, detector, null);
     assertThat(context(mock(WarmScheduler.class)).isHot()).isTrue();
 
-    heatView = new HeatView(null, detector);
+    heatView = new HeatView(null, detector, null);
     assertThat(context(mock(WarmScheduler.class)).isHot()).isFalse();
   }
 
   @Test
   void isClusterHot_shouldReadTheLeaseTable() {
     HeatDirectory cluster = new HeatDirectory(1_000, 60_000L, Runnable::run, null, null);
-    heatView = new HeatView(cluster, detector);
-    HotKeyContext context = context(mock(WarmScheduler.class));
+    heatView = new HeatView(cluster, detector, null);
+    HotContext context = context(mock(WarmScheduler.class));
 
     assertThat(context.isClusterHot()).isFalse();
 
-    cluster.grant(new WorkerDecision(1L, KEY, DecisionStamp.hot(1L, "worker-1", 1L)));
+    cluster.grant(new WorkerDecision(KEY, DecisionStamp.hot(1L, "worker-1", 1L), 1L));
 
     assertThat(context.isClusterHot()).isTrue();
     assertThat(context.isLocalHot()).isFalse();
@@ -340,14 +335,14 @@ class HotKeyContextTest {
   void cancelKeepWarmIfCold_shouldDelegateTheJudgmentToTheScheduler() {
     WarmScheduler scheduler = mock(WarmScheduler.class);
 
-    context(scheduler).cancelKeepWarmIfCold();
+    cool(scheduler).cancelKeepWarmIfCold();
 
     verify(scheduler).cancelIfCold(KEY);
   }
 
   @Test
   void cancelKeepWarmIfCold_withoutAScheduler_shouldBeANoOp() {
-    assertThatCode(() -> context(null).cancelKeepWarmIfCold()).doesNotThrowAnyException();
+    assertThatCode(() -> cool(null).cancelKeepWarmIfCold()).doesNotThrowAnyException();
   }
 
   @Test
@@ -358,7 +353,7 @@ class HotKeyContextTest {
 
   @Test
   void key_shouldBeTheAppliedDecisionsKey() {
-    HotKeyContext context = context(mock(WarmScheduler.class));
+    HotContext context = context(mock(WarmScheduler.class));
 
     assertThat(context.decision()).isSameAs(decision);
     assertThat(context.key()).isEqualTo(decision.key());
@@ -367,7 +362,7 @@ class HotKeyContextTest {
 
   @Test
   void stripPrefix_shouldReturnSuffixOnMatchNullOtherwiseAndRejectInvalidPrefix() {
-    HotKeyContext context = context(mock(WarmScheduler.class));
+    HotContext context = context(mock(WarmScheduler.class));
 
     assertThat(context.stripPrefix("users:")).isEqualTo("u-1");
     assertThat(context.stripPrefix("orders:")).isNull();
@@ -378,7 +373,7 @@ class HotKeyContextTest {
 
   @Test
   void prewarmWithCallerLoader_shouldStoreUnderTheKeyPatternTtl() {
-    policies.registerProgrammaticPattern(PATTERN, null, null, null, new TtlDeclaration(45_000L, 5_000L));
+    policies.registerProgrammaticPattern(PATTERN, null, null, null, null, new TtlDeclaration(45_000L, 5_000L));
     WarmScheduler scheduler = mock(WarmScheduler.class);
     when(cache.warmAsync(anyString(), any(CacheLoader.class), anyLong(), anyLong())).thenReturn(
       WarmOutcome.STORED.stage()
@@ -390,30 +385,39 @@ class HotKeyContextTest {
 
   @Test
   void policy_shouldProjectThePatternThatGovernsTheKey() {
-    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.CLUSTER, LOADER, null);
+    policies.registerProgrammaticPattern(PATTERN, HeatTrigger.LOCAL, HeatTrigger.CLUSTER, LOADER, null, null);
 
     assertThat(context(mock(WarmScheduler.class)).policy().prewarm()).isEqualTo(HeatTrigger.LOCAL);
     assertThat(context(mock(WarmScheduler.class)).policy().hasLoader()).isTrue();
   }
 
   private CacheEntry resident(long version, long hardTtlMs) {
-    TtlPolicy ttlPolicy = new TtlPolicy(properties);
+    TtlPolicy ttlPolicy = new TtlPolicy(cacheProperties);
     return CacheEntry.create("v", version, hardTtlMs, ttlPolicy.hardExpireAt(hardTtlMs), 0L, Long.MAX_VALUE);
   }
 
-  private HotKeyContext context(WarmScheduler scheduler) {
+  private HotContext context(WarmScheduler scheduler) {
     return context(true, scheduler);
   }
 
-  private HotKeyContext context(boolean newlyHot) {
+  private HotContext context(boolean newlyHot) {
     return context(newlyHot, mock(WarmScheduler.class));
   }
 
-  private HotKeyContext context(boolean newlyHot, WarmScheduler scheduler) {
-    return HotKeyContextFactory.of(cache, heatView, policies, scheduler, new TtlPolicy(properties)).create(
+  private HotContext context(boolean newlyHot, WarmScheduler scheduler) {
+    return HeatContextFactory.of(cache, heatView, policies, scheduler, new TtlPolicy(cacheProperties)).hot(
       decision,
       newlyHot,
+      new HeatLease(KEY, decision.stamp(), 0L),
       null,
+      false
+    );
+  }
+
+  private CoolContext cool(WarmScheduler scheduler) {
+    WorkerDecision coolDecision = new WorkerDecision(KEY, DecisionStamp.cool(2L, "worker-1", 1L), 2L);
+    return HeatContextFactory.of(cache, heatView, policies, scheduler, new TtlPolicy(cacheProperties)).cool(
+      coolDecision,
       null,
       null,
       false

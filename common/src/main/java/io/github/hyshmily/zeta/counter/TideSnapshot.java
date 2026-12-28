@@ -29,11 +29,12 @@ import java.util.Map;
  * same information with no per-key object, and a consumer that only routes keys (counting
  * pipeline, sketch ingest, warm scheduler) never has to unbox.
  *
- * <p><b>Borrowed, not owned.</b> The arrays are freshly allocated for this snapshot and never
- * reused or mutated by the counter, but they are handed over by reference: a consumer must not
- * write to them or retain them past the callback. Entries are valid over {@code [0, size)}; the
- * tail, if any, is empty. A key may carry any count, including zero (a key whose adds all landed in
- * an earlier window); {@link #totalSum()} counts only the positive ones.
+ * <p><b>Read-only ownership.</b> The arrays are freshly allocated for this snapshot and never
+ * reused or mutated by the counter, so the terminal reporter may pass them straight into a read-only
+ * shard batch without copying. Earlier consumers must not write to them or retain them past the
+ * callback. Entries are valid over {@code [0, size)}; the tail, if any, is empty. A key may carry any
+ * count, including zero (a key whose adds all landed in an earlier window); {@link #totalSum()}
+ * counts only the positive ones.
  *
  * @param keys     counted keys, valid over {@code [0, size)}; never {@code null}
  * @param counts   counts parallel to {@code keys}, valid over {@code [0, size)}; never {@code null}

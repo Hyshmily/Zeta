@@ -1,0 +1,47 @@
+# Bundled defaults for standalone WorkerApplication (official container image and -exec.jar).
+# Isolated under META-INF/zeta-worker/ so custom Spring Boot apps importing zeta-worker keep their own config.
+# 独立版 WorkerApplication（官方容器镜像与 -exec.jar）内置默认配置。
+# 隔离在 META-INF/zeta-worker/ 路径下，避免引入 zeta-worker 依赖的自定义 Spring Boot 宿主应用自身配置被覆盖。
+spring:
+  application:
+    name: zeta-worker
+  lifecycle:
+    # Allow up to 15s per shutdown phase to broadcast draining state and flush active gRPC streams cleanly.
+    # 每个停机阶段最多等待 15s，用于广播 draining 状态并优雅排空活跃 gRPC 流。
+    timeout-per-shutdown-phase: 15s
+
+server:
+  # Management-only HTTP port (8080); Worker serves no business traffic on HTTP (gRPC stream uses 9090).
+  # 仅用于管理与监控的 HTTP 端口（8080），Worker 不承载 HTTP 业务流量（gRPC 流端口为 9090）。
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # Expose health and prometheus by default; add zeta to opt in to /actuator/zeta.
+        # 默认仅暴露 health 与 prometheus；如需启用 /actuator/zeta 请显式追加 zeta。
+        include: health,prometheus
+  endpoint:
+    health:
+      # Enable Kubernetes liveness/readiness probes; readinessState flips to REFUSING_TRAFFIC on shutdown.
+      # 启用 K8s 存活/就绪探针分组；优雅停机期间 readinessState 会切换为 REFUSING_TRAFFIC。
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: [livenessState, ping]
+        readiness:
+          include: [readinessState]
+
+zeta:
+  worker:
+    # Activate WorkerAutoConfiguration and automatically disable App-side Zeta auto-configurations.
+    # 启用 Worker 自动装配，同时自动关闭 App 侧 Zeta 自动装配。
+    enabled: true
+
+logging:
+  level:
+    # Default log level for Zeta packages; set DEBUG when diagnosing detection or transport issues.
+    # Zeta 默认日志级别；排查检测或传输问题时可调为 DEBUG。
+    io.github.hyshmily: INFO

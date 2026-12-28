@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.List;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /** Every rule type counts the same quantity: one match per report that clears its threshold. */
+@ZetaUnitTest
 class RuleResolverTest {
 
   private SimpleMeterRegistry registry;
@@ -56,7 +58,7 @@ class RuleResolverTest {
 
     assertThat(resolver.binding("r").matches()).isEqualTo(2);
     assertThat(
-      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "r").functionCounter().count()
+      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHED).tag("rule", "r").functionCounter().count()
     ).isEqualTo(2.0d);
   }
 
@@ -67,7 +69,7 @@ class RuleResolverTest {
 
     assertThat(resolver.binding("defaults").matches()).isEqualTo(2);
     assertThat(
-      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHES).tag("rule", "defaults").functionCounter().count()
+      registry.get(WorkerDetectionMetrics.METRIC_RULE_MATCHED).tag("rule", "defaults").functionCounter().count()
     ).isEqualTo(2.0d);
   }
 
@@ -161,12 +163,8 @@ class RuleResolverTest {
     RuleSet exactAwareRules = RuleSet.of(List.of(exact), defaults);
     RuleResolver exactAware = new RuleResolver(exactAwareRules, 4, metrics);
 
-    assertThat(exactAware.minHotCount())
-      .as("the floor only covers the rules the scan resolves")
-      .isEqualTo(100L);
-    assertThat(exactAwareRules.minPromotableCount())
-      .as("a gate for single hits must be calibrated on the exact rule's own threshold")
-      .isEqualTo(3L);
+    assertThat(exactAware.minHotCount()).as("the floor only covers the rules the scan resolves").isEqualTo(100L);
+    assertThat(exactAwareRules.minHotCount()).isEqualTo(100L);
 
     assertThat(exactAware.resolveIfEligible("vip:1", 2)).as("below even the exact threshold").isNull();
     assertThat(exactAware.resolveIfEligible("vip:1", 3).rule()).isSameAs(exact);

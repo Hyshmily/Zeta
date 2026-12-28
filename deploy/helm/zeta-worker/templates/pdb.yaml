@@ -1,0 +1,17 @@
+{{- /*
+PodDisruptionBudget keeping at least pdb.minAvailable Workers running during voluntary node drains or upgrades.
+PodDisruptionBudget：在主动节点驱逐、维护或滚动升级期间至少保持 pdb.minAvailable 个可用 Worker 副本。
+*/}}
+{{- if .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "zeta-worker.fullname" . }}
+  labels:
+    {{- include "zeta-worker.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "zeta-worker.selectorLabels" . | nindent 6 }}
+{{- end }}

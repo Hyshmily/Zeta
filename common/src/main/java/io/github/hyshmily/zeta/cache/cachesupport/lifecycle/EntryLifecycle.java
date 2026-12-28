@@ -17,7 +17,8 @@ package io.github.hyshmily.zeta.cache.cachesupport.lifecycle;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaLoadProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -48,25 +49,36 @@ public class EntryLifecycle {
   private static final int MAX_PREFIX_WATERMARKS = 64;
 
   private final Cache<String, CacheEntry> caffeineCache;
-  private final ZetaProperties.CacheConfig cacheConfig;
   private final Object watermarkLock = new Object();
   private final Cache<String, Long> invalidatedAt;
   private final TtlPolicy ttlPolicy;
+  private final long tombstoneTtlMs;
   private volatile ClearWatermarks watermarks = ClearWatermarks.EMPTY;
 
   /**
    * Creates an entry lifecycle manager bound to the given L1 cache and configuration properties.
    *
    * @param caffeineCache the L1 Caffeine cache
-   * @param ttlConfig     root Zeta properties supplying TTL and tombstone configuration
+   * @param ttlConfig     cache properties supplying TTL and tombstone configuration
    */
-  public EntryLifecycle(Cache<String, CacheEntry> caffeineCache, ZetaProperties ttlConfig) {
+  public EntryLifecycle(Cache<String, CacheEntry> caffeineCache, ZetaCacheProperties ttlConfig) {
+    this(caffeineCache, ttlConfig, new ZetaLoadProperties());
+  }
+
+  /**
+   * Creates an entry lifecycle manager deriving tombstone retention from cache and load budgets.
+   */
+  public EntryLifecycle(
+    Cache<String, CacheEntry> caffeineCache,
+    ZetaCacheProperties ttlConfig,
+    ZetaLoadProperties loadConfig
+  ) {
     this.caffeineCache = caffeineCache;
-    this.cacheConfig = ttlConfig.getCache();
+    this.tombstoneTtlMs = ttlConfig.derivedTombstoneTtlMs(loadConfig);
     this.ttlPolicy = new TtlPolicy(ttlConfig);
     this.invalidatedAt = Caffeine.newBuilder()
-      .maximumSize(cacheConfig.getTombstoneMaximumSize())
-      .expireAfterWrite(cacheConfig.getTombstoneTtlSeconds(), TimeUnit.SECONDS)
+      .maximumSize(ttlConfig.derivedTombstoneMaxSize())
+      .expireAfterWrite(tombstoneTtlMs, TimeUnit.MILLISECONDS)
       .ticker(() -> TimeUnit.MILLISECONDS.toNanos(TimeSource.monotonicMillis()))
       .build();
   }
@@ -99,7 +111,7 @@ public class EntryLifecycle {
    * @return {@code true} when the entry was discarded because a clear watermark covered it
    */
   public boolean discardIfCleared(String key, CacheEntry stored) {
-    long version = stored.getDataVersion();
+    long version = stored.dataVersion();
     if (version <= 0L || !watermarks.coversForWrite(key, version)) {
       return false;
     }
@@ -337,7 +349,6 @@ public class EntryLifecycle {
     }
   }
 
-
   /**
    * Builds a value entry under the caller's resolved TTLs.
    *
@@ -400,7 +411,7 @@ public class EntryLifecycle {
    */
   private void pruneExpiredPrefixes(Map<String, PrefixMark> updated) {
     long nowMonoMs = TimeSource.monotonicMillis();
-    long ttlMs = TimeUnit.SECONDS.toMillis(cacheConfig.getTombstoneTtlSeconds());
+    long ttlMs = tombstoneTtlMs;
     updated.entrySet().removeIf(entry -> nowMonoMs - entry.getValue().recordedAtMonoMs() >= ttlMs);
   }
 

@@ -23,6 +23,7 @@ import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +35,7 @@ import org.slf4j.LoggerFactory;
  * Tests for {@link ConsistentHashRing}, covering node management, key routing, distribution
  * evenness, virtual node logic, and resilience to node removal.
  */
+@ZetaContractTest
 class ConsistentHashRingTest {
 
   /**
@@ -93,7 +95,7 @@ class ConsistentHashRingTest {
   }
 
   /**
-   * Verifies that removing a node only re-routes keys that previously belonged to that node, leaving others unchanged.
+   * Verifies that removing a node only re-routes keys that mapped to that node before removal, leaving others unchanged.
    */
   @Test
   void removeNode_shouldOnlyAffectKeysThatBelongedToIt() {
@@ -245,14 +247,20 @@ class ConsistentHashRingTest {
     ConsistentHashRing ring = new ConsistentHashRing(100);
     ring.rebuild(Set.of("node-a", "node-b", "node-c"));
 
-    java.util.concurrent.Executors.newFixedThreadPool(10).invokeAll(
-      java.util.Collections.nCopies(20, () -> {
-        for (int i = 0; i < 200; i++) {
-          assertThat(ring.locateNode("concurrent-key-" + i, s -> true)).isIn("node-a", "node-b", "node-c");
-        }
-        return null;
-      })
-    );
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(10);
+    try {
+      pool.invokeAll(
+        java.util.Collections.nCopies(20, () -> {
+          for (int i = 0; i < 200; i++) {
+            assertThat(ring.locateNode("concurrent-key-" + i, s -> true)).isIn("node-a", "node-b", "node-c");
+          }
+          return null;
+        })
+      );
+    } finally {
+      pool.shutdownNow();
+      assertThat(pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+    }
   }
 
   /**
@@ -284,6 +292,26 @@ class ConsistentHashRingTest {
       assertThat(routed).isIn("node-a", "node-c");
       assertThat(routed).isEqualTo(ring.locateNode(key, node -> view.isAlive(node)));
     }
+  }
+
+  @Test
+  void drainingNodeIsSkippedBeforeAndAfterRingRebuild() {
+    ClusterHealth view = new ClusterHealth(30_000);
+    view.onHeartbeat(heartbeat("node-a"));
+    view.onHeartbeat(heartbeat("node-b"));
+    view.onHeartbeat(heartbeat("node-c"));
+    ConsistentHashRing ring = new ConsistentHashRing(100);
+    assertThat(ring.rebuildIfPossible(view)).containsExactlyInAnyOrder("node-a", "node-b", "node-c");
+
+    // Mark node-b draining before rebuilding: locateNode must immediately skip it.
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "node-b", 1L, null, true));
+    for (int i = 0; i < 200; i++) {
+      assertThat(ring.locateNode("drain-key-" + i, view)).isIn("node-a", "node-c");
+    }
+
+    assertThat(ring.rebuildIfPossible(view)).containsExactlyInAnyOrder("node-a", "node-c");
+    assertThat(ring.getNodes()).containsExactlyInAnyOrder("node-a", "node-c");
+    assertThat(view.isAlive("node-b")).isTrue();
   }
 
   private static WorkerHeartbeatMessage heartbeat(String workerId) {

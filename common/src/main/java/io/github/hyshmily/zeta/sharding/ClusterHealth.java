@@ -32,12 +32,12 @@ import lombok.extern.slf4j.Slf4j;
  * {@link WorkerHeartbeatMessage} broadcasts from all Worker nodes.
  *
  * <p>This is the central health authority for the local app instance. It tracks
- * every known Worker by ID with its epoch (restart counter), last heartbeat
- * timestamp and readiness flag.
+ * every known Worker by ID with its epoch (restart counter) and last heartbeat
+ * timestamp.
  *
  * <p><b>Health judgment:</b> The cluster is considered healthy when at least one
  * third of the Workers observed via heartbeats (rounded up, minimum 1) are alive
- * (ready and within their effective liveness window). When the cluster
+ * (within their effective liveness window). When the cluster
  * becomes unhealthy, the system may enter graceful degradation mode
  * (see design decisions: hot state and design decisions: heartbeat and health).
  *
@@ -156,6 +156,7 @@ public class ClusterHealth implements HealthView {
    * @param minAliveWorkers minimum alive Workers for a healthy cluster; {@code <= 0}
    *                        restores the records-derived one-third threshold
    */
+  @Override
   public void setMinAliveWorkers(int minAliveWorkers) {
     this.minAliveWorkers = minAliveWorkers;
     invalidateHealthCache();
@@ -170,8 +171,8 @@ public class ClusterHealth implements HealthView {
    * its record is replaced with fresh timestamps and all state from the previous
    * incarnation is discarded.
    *
-   * <p><b>Known Worker:</b> Updates the last alive evidence timestamp and readiness
-   * flag. The inter-arrival sample that feeds the adaptive window is taken here, from
+   * <p><b>Known Worker:</b> Updates the last alive evidence timestamp. The
+   * inter-arrival sample that feeds the adaptive window is taken here, from
    * heartbeat arrivals only.
    *
    * <p><b>Replayed heartbeat:</b> An epoch below the stored one is a heartbeat from a
@@ -191,6 +192,7 @@ public class ClusterHealth implements HealthView {
     boolean rejoined;
     boolean invalidate;
     long previousEpoch;
+    boolean startedDraining;
     synchronized (recordLock) {
       // Sampled under the lock: two heartbeats arriving out of scheduler order must not let the
       // older sample win the record and move lastAnyHeartbeatTime backwards.
@@ -201,13 +203,16 @@ public class ClusterHealth implements HealthView {
       }
 
       if (record == null || hb.epoch() > record.epoch) {
-        records.put(hb.workerId(), new WorkerHealthRecord(hb.workerId(), hb.epoch(), now));
+        records.put(hb.workerId(), new WorkerHealthRecord(hb.workerId(), hb.epoch(), now, hb.draining()));
         previousEpoch = record == null ? UNKNOWN_EPOCH : record.epoch;
         joined = record == null;
         rejoined = !joined;
+        startedDraining = hb.draining();
         invalidate = true;
       } else {
         boolean wasAlive = aliveAt(record, now);
+        startedDraining = !record.draining && hb.draining();
+        record.draining = hb.draining();
         record.onHeartbeatSample(now, heartbeatTimeoutMs);
         invalidate = wasAlive != aliveAt(record, now);
         previousEpoch = UNKNOWN_EPOCH;
@@ -224,11 +229,14 @@ public class ClusterHealth implements HealthView {
       invalidateHealthCache();
     }
     // Logged after the lock so a slow appender cannot delay heartbeats. The decision was
-    // made under the lock, which keeps a join/re-join report exactly-once under races.
+    // made under the lock, which keeps join/re-join/draining logs exactly-once under races.
     if (joined) {
       log.info("Worker joined cluster: {} (epoch={})", hb.workerId(), hb.epoch());
     } else if (rejoined) {
       log.info("Worker re-joined with new epoch: {} (epoch {} -> {})", hb.workerId(), previousEpoch, hb.epoch());
+    }
+    if (startedDraining) {
+      log.info("Worker entering draining state: {} (epoch={})", hb.workerId(), hb.epoch());
     }
   }
 
@@ -357,6 +365,35 @@ public class ClusterHealth implements HealthView {
   }
 
   /**
+   * Returns the set of Worker IDs that are currently alive and not draining.
+   *
+   * @return a set of routable Worker IDs, never {@code null}
+   */
+  @Override
+  public Set<String> getRoutableWorkerIds() {
+    long now = TimeSource.monotonicMillis();
+    Set<String> routable = new HashSet<>(CollectionSizing.capacity(records.size()));
+    for (WorkerHealthRecord record : records.values()) {
+      if (routableAt(record, now)) {
+        routable.add(record.workerId);
+      }
+    }
+    return routable;
+  }
+
+  @Override
+  public int aliveWorkerCount() {
+    long now = TimeSource.monotonicMillis();
+    int aliveCount = 0;
+    for (WorkerHealthRecord record : records.values()) {
+      if (aliveAt(record, now)) {
+        aliveCount++;
+      }
+    }
+    return aliveCount;
+  }
+
+  /**
    * Comparison-only form of {@link #getAliveWorkerIds()} (see
    * {@link HealthView#matchesAliveWorkers}): one clock sample and one walk over the records, with
    * no set allocation on the steady-state path where the answer is {@code true}. A record cannot
@@ -378,6 +415,28 @@ public class ClusterHealth implements HealthView {
       }
     }
     return aliveCount == expected.size();
+  }
+
+  /**
+   * Comparison-only form of {@link #getRoutableWorkerIds()} (see
+   * {@link HealthView#matchesRoutableWorkers}): allocation-free on the steady-state path.
+   *
+   * @param expected the Worker-ID set to compare the routable set against; never {@code null}
+   * @return {@code true} if the routable set equals {@code expected}
+   */
+  @Override
+  public boolean matchesRoutableWorkers(Set<String> expected) {
+    long now = TimeSource.monotonicMillis();
+    int routableCount = 0;
+    for (WorkerHealthRecord record : records.values()) {
+      if (routableAt(record, now)) {
+        if (!expected.contains(record.workerId)) {
+          return false;
+        }
+        routableCount++;
+      }
+    }
+    return routableCount == expected.size();
   }
 
   /**
@@ -414,6 +473,18 @@ public class ClusterHealth implements HealthView {
   public boolean isAlive(String workerId, long now) {
     WorkerHealthRecord record = records.get(workerId);
     return record != null && aliveAt(record, now);
+  }
+
+  @Override
+  public boolean isRoutable(String workerId, long now) {
+    WorkerHealthRecord record = records.get(workerId);
+    return record != null && routableAt(record, now);
+  }
+
+  @Override
+  public boolean isDraining(String workerId) {
+    WorkerHealthRecord record = records.get(workerId);
+    return record != null && record.draining;
   }
 
   /**
@@ -478,6 +549,11 @@ public class ClusterHealth implements HealthView {
     return record.isAlive(now, heartbeatTimeoutMs, adaptiveFloorMs);
   }
 
+  /** Routing eligibility: alive inside the liveness window and not draining. */
+  private boolean routableAt(WorkerHealthRecord record, long now) {
+    return aliveAt(record, now) && !record.draining;
+  }
+
   /**
    * Per-Worker health state tracked within the cluster health view.
    *
@@ -502,6 +578,9 @@ public class ClusterHealth implements HealthView {
 
     public final String workerId;
     public final long epoch;
+
+    /** Whether the Worker reported itself as draining in this incarnation. */
+    volatile boolean draining;
 
     /**
      * The last alive-evidence instant on the monotonic axis. One volatile write publishes a new
@@ -528,9 +607,20 @@ public class ClusterHealth implements HealthView {
      * @param now      the monotonic instant of the heartbeat that created the record
      */
     public WorkerHealthRecord(String workerId, long epoch, long now) {
+      this(workerId, epoch, now, false);
+    }
+
+    /**
+     * @param workerId the Worker node ID; immutable for the life of the record
+     * @param epoch    the Worker's restart counter; immutable for the life of the record
+     * @param now      the monotonic instant of the heartbeat that created the record
+     * @param draining whether the Worker is draining in this incarnation
+     */
+    public WorkerHealthRecord(String workerId, long epoch, long now, boolean draining) {
       this.epoch = epoch;
       this.workerId = workerId;
       this.aliveState = now;
+      this.draining = draining;
     }
 
     /** The last heartbeat arrival instant. */

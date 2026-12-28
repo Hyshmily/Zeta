@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.cache.cachesupport.TransactionSupport;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -30,6 +31,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * Tests for {@link TransactionSupport}: synchronous execution outside a transaction,
  * deferral to {@code afterCommit} inside one, and failure propagation.
  */
+@ZetaUnitTest
 class TransactionSupportTest {
 
   /**

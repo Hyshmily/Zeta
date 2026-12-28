@@ -15,8 +15,11 @@
  */
 package io.github.hyshmily.zeta.worker.detection.window;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,6 +66,19 @@ public final class SamplingReclaimer<V> {
    * new-key admissions at the cap are refused without running another walk.
    */
   private static final long SATURATION_COOLDOWN_MS = 50L;
+  private static final VarHandle CAPACITY_EVICTIONS;
+
+  static {
+    try {
+      CAPACITY_EVICTIONS = MethodHandles.lookup().findVarHandle(
+        SamplingReclaimer.class,
+        "capacityEvictions",
+        long.class
+      );
+    } catch (ReflectiveOperationException e) {
+      throw new ExceptionInInitializerError(e);
+    }
+  }
 
   private final ConcurrentHashMap<String, V> map;
 
@@ -88,12 +104,17 @@ public final class SamplingReclaimer<V> {
 
   private final int sampleSize;
 
+  /** Optional edge-triggered callback invoked outside {@link #lock} when relief flips to armed. */
+  private volatile @Nullable Runnable onRelief;
+
   /**
    * Cumulative idle entries reclaimed to admit a new key at the cap. Written by one thread — the
-   * holder of {@link #lock} — so a plain volatile field carries it; a {@link LongAdder} would add a
-   * heap object and a second contended CAS inside the lock for a value with no write competition.
+   * holder of {@link #lock} — with release semantics and read lock-free via
+   * {@link #CAPACITY_EVICTIONS}; avoiding {@link LongAdder} saves a heap object and atomic RMW
+   * overhead inside the lock where writes never contend.
    */
-  private volatile long capacityEvictions;
+  @GuardedBy("lock")
+  private long capacityEvictions;
 
   /**
    * Monotonic millisecond deadline until which a completed "nothing idle" pass suppresses admissions at the cap;
@@ -135,7 +156,7 @@ public final class SamplingReclaimer<V> {
 
   /** @return cumulative idle entries reclaimed to admit a new key at the cap */
   public long capacityEvictions() {
-    return capacityEvictions;
+    return (long) CAPACITY_EVICTIONS.getAcquire(this);
   }
 
   /**
@@ -146,9 +167,36 @@ public final class SamplingReclaimer<V> {
    * @param maxTrackedKeys the admission cap; {@code <= 0} disables it
    */
   public SamplingReclaimer(ConcurrentHashMap<String, V> map, int sampleSize, long maxTrackedKeys) {
+    this(map, sampleSize, maxTrackedKeys, null);
+  }
+
+  /**
+   * Creates a reclaimer over the given map with an optional edge-triggered relief callback.
+   *
+   * @param map            the map to sample
+   * @param sampleSize     the maximum number of entries visited per pass
+   * @param maxTrackedKeys the admission cap; {@code <= 0} disables it
+   * @param onRelief       optional callback invoked outside {@link #lock} when relief flips armed
+   */
+  public SamplingReclaimer(
+    ConcurrentHashMap<String, V> map,
+    int sampleSize,
+    long maxTrackedKeys,
+    @Nullable Runnable onRelief
+  ) {
     this.map = map;
     this.sampleSize = sampleSize;
     this.maxTrackedKeys = maxTrackedKeys;
+    this.onRelief = onRelief;
+  }
+
+  /**
+   * Registers or clears the edge-triggered relief callback invoked outside {@link #lock}.
+   *
+   * @param onRelief callback to schedule a prompt relief sweep, or {@code null} to disable
+   */
+  public void setOnRelief(@Nullable Runnable onRelief) {
+    this.onRelief = onRelief;
   }
 
   /**
@@ -202,10 +250,12 @@ public final class SamplingReclaimer<V> {
     if (isSaturated(until) || !lock.tryLock()) {
       // An open window is the newest evidence; a running pass is refused because admitting here
       // would add the entry it is scanning for. This key retries on its next report.
-      return reject(key);
+      reject(key);
+      return false;
     }
 
     boolean admitted;
+    boolean notifyRelief = false;
     try {
       long count = map.mappingCount();
       if (count < cap) {
@@ -231,7 +281,7 @@ public final class SamplingReclaimer<V> {
             saturatedUntilMs = Long.MIN_VALUE;
           }
           if (afterCount >= cap) {
-            requestRelief();
+            notifyRelief = requestRelief();
           }
           admitted = true;
         }
@@ -239,7 +289,13 @@ public final class SamplingReclaimer<V> {
     } finally {
       lock.unlock();
     }
-    return admitted || reject(key);
+    if (notifyRelief) {
+      notifyRelief();
+    }
+    if (!admitted) {
+      reject(key);
+    }
+    return admitted;
   }
 
   /**
@@ -261,6 +317,7 @@ public final class SamplingReclaimer<V> {
    * @param evict    removes the candidate when it is still idle under its own guard
    * @return the number of entries this pass reclaimed
    */
+  @GuardedBy("lock")
   private int sample(int steps, long nowSlice, IdleEvictor<V> evict) {
     int reclaimed = 0;
     boolean fromHead = false;
@@ -285,7 +342,7 @@ public final class SamplingReclaimer<V> {
       cursor = null;
     }
     if (reclaimed > 0) {
-      capacityEvictions = capacityEvictions + reclaimed;
+      CAPACITY_EVICTIONS.setRelease(this, capacityEvictions + reclaimed);
     }
     return reclaimed;
   }
@@ -303,11 +360,19 @@ public final class SamplingReclaimer<V> {
   }
 
   /**
-   * Arms the periodic relief scan; the read-before-write avoids a needless cache-line bounce.
+   * Arms the relief scan on the {@code false -> true} edge; the read-before-CAS avoids cache-line
+   * bounces while relief is already armed.
+   *
+   * @return {@code true} only for the caller that transitioned relief from {@code false} to {@code true}
    */
-  private void requestRelief() {
-    if (!reliefRequested.getOpaque()) {
-      reliefRequested.set(true);
+  private boolean requestRelief() {
+    return !reliefRequested.getOpaque() && reliefRequested.compareAndSet(false, true);
+  }
+
+  private void notifyRelief() {
+    Runnable callback = onRelief;
+    if (callback != null) {
+      callback.run();
     }
   }
 
@@ -317,10 +382,11 @@ public final class SamplingReclaimer<V> {
    * {@code zeta.worker.max-tracked-keys}; the Worker keeps running either way.
    *
    * @param key the rejected key (used only for the DEBUG line)
-   * @return always {@code false}
    */
-  private boolean reject(String key) {
-    requestRelief();
+  private void reject(String key) {
+    if (requestRelief()) {
+      notifyRelief();
+    }
     rejectedNewKeys.increment();
     if (log.isDebugEnabled()) {
       log.debug(
@@ -330,7 +396,6 @@ public final class SamplingReclaimer<V> {
         key
       );
     }
-    return false;
   }
 
   /**

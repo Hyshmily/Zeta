@@ -19,18 +19,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.cache.cachesupport.policy.*;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.PutPolicy;
+import io.github.hyshmily.zeta.policy.StalePolicy;
+import io.github.hyshmily.zeta.policy.Ttl;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import java.time.Duration;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 /**
- * The closed option records reject a state that cannot describe a real cache
- * operation <em>at construction</em>, rather than several frames deeper where the
- * failure is an NPE or a silently ignored flag.
+ * The closed option records reject a state that cannot describe a real cache operation <em>at
+ * construction</em>, rather than several frames deeper where the failure is an NPE or a silently
+ * ignored flag.
  */
 @DisplayName("Option record validation")
+@ZetaUnitTest
 class OptionRecordsTest {
 
   @Nested
@@ -40,7 +46,7 @@ class OptionRecordsTest {
     @Test
     @DisplayName("a null scope fails at construction, not at first use")
     void nullScopeIsRejectedAtConstruction() {
-      assertThatThrownBy(() -> new InvalidatePolicy(null, false))
+      assertThatThrownBy(() -> InvalidatePolicy.immediate(null))
         .isInstanceOf(NullPointerException.class)
         .hasMessageContaining("scope must not be null");
     }
@@ -50,10 +56,11 @@ class OptionRecordsTest {
     void factoriesKeepScope() {
       assertThat(InvalidatePolicy.defaults().scope()).isEqualTo(InvalidatePolicy.Scope.BOTH);
       assertThat(InvalidatePolicy.localOnly().scope()).isEqualTo(InvalidatePolicy.Scope.LOCAL);
-      assertThat(InvalidatePolicy.bothImmediate()).isEqualTo(InvalidatePolicy.immediate(InvalidatePolicy.Scope.BOTH));
-      assertThat(InvalidatePolicy.bothImmediate().immediate()).isTrue();
-      assertThat(InvalidatePolicy.defaults().withImmediate(true)).isSameAs(InvalidatePolicy.bothImmediate());
-      assertThatCode(() -> InvalidatePolicy.defaults().sync()).doesNotThrowAnyException();
+      assertThat(InvalidatePolicy.remoteOnly().scope()).isEqualTo(InvalidatePolicy.Scope.REMOTE);
+      assertThat(InvalidatePolicy.immediate()).isEqualTo(InvalidatePolicy.immediate(InvalidatePolicy.Scope.BOTH));
+      assertThat(InvalidatePolicy.immediate().isImmediate()).isTrue();
+      assertThat(InvalidatePolicy.defaults().withImmediate(true)).isSameAs(InvalidatePolicy.immediate());
+      assertThatCode(() -> InvalidatePolicy.defaults().isSync()).doesNotThrowAnyException();
     }
 
     @Test
@@ -63,9 +70,9 @@ class OptionRecordsTest {
       InvalidatePolicy localImmediate = base.withScope(InvalidatePolicy.Scope.LOCAL).withImmediate(true);
 
       assertThat(localImmediate.scope()).isEqualTo(InvalidatePolicy.Scope.LOCAL);
-      assertThat(localImmediate.immediate()).isTrue();
+      assertThat(localImmediate.isImmediate()).isTrue();
       assertThat(base.scope()).isEqualTo(InvalidatePolicy.Scope.BOTH);
-      assertThat(base.immediate()).isFalse();
+      assertThat(base.isImmediate()).isFalse();
       assertThatThrownBy(() -> base.withScope(null)).isInstanceOf(NullPointerException.class);
     }
   }
@@ -77,51 +84,71 @@ class OptionRecordsTest {
     @Test
     @DisplayName("a permanent entry is allowed with or without sync: peers drop it, not expire it")
     void permanentEntryIsAllowedRegardlessOfSync() {
-      assertThatCode(() -> new PutPolicy(Long.MAX_VALUE, 0L, false)).doesNotThrowAnyException();
-      assertThatCode(() -> new PutPolicy(Long.MAX_VALUE, 0L, true)).doesNotThrowAnyException();
+      assertThatCode(() -> PutPolicy.fromDeclared(Long.MAX_VALUE, 0L, false, false)).doesNotThrowAnyException();
+      assertThatCode(() -> PutPolicy.fromDeclared(Long.MAX_VALUE, 0L, true, false)).doesNotThrowAnyException();
     }
 
     @Test
     @DisplayName("-1 disables soft; every negative hard TTL and every soft TTL below -1 is rejected")
     void negativeHardAndInvalidSoftDeclarationsAreRejected() {
-      assertThatCode(() -> new PutPolicy(0L, -1L, false)).doesNotThrowAnyException();
-      assertThatThrownBy(() -> new PutPolicy(-1L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(() -> new PutPolicy(-2L, 0L, false)).isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(() -> new PutPolicy(0L, -2L, false)).isInstanceOf(IllegalArgumentException.class);
+      assertThatCode(() -> PutPolicy.fromDeclared(0L, -1L, false, false)).doesNotThrowAnyException();
+      assertThatThrownBy(() -> PutPolicy.fromDeclared(-1L, 0L, false, false)).isInstanceOf(
+        IllegalArgumentException.class
+      );
+      assertThatThrownBy(() -> PutPolicy.fromDeclared(-2L, 0L, false, false)).isInstanceOf(
+        IllegalArgumentException.class
+      );
+      assertThatThrownBy(() -> PutPolicy.fromDeclared(0L, -2L, false, false)).isInstanceOf(
+        IllegalArgumentException.class
+      );
     }
 
     @Test
     @DisplayName("with* copy setters replace one knob, keep the rest and still validate the TTL")
     void copySettersKeepOtherKnobs() {
-      PutPolicy policy = PutPolicy.defaults().withHardTtl(60_000).withSoftTtl(5_000).withSync(true);
+      PutPolicy policy = PutPolicy.defaults()
+        .withHardTtl(Duration.ofSeconds(60))
+        .withSoftTtl(Duration.ofSeconds(5))
+        .withSync(false);
 
       assertThat(policy.hardTtlMs()).isEqualTo(60_000L);
       assertThat(policy.softTtlMs()).isEqualTo(5_000L);
-      assertThat(policy.sync()).isTrue();
-      assertThat(PutPolicy.defaults().sync()).isFalse();
+      assertThat(policy.isSync()).isFalse();
+      assertThat(PutPolicy.defaults().isSync()).isTrue();
       assertThat(PutPolicy.defaults().hardTtlMs()).isZero();
-      assertThatThrownBy(() -> PutPolicy.defaults().withHardTtl(-2L)).isInstanceOf(IllegalArgumentException.class);
+      assertThat(policy.withImmediate(true).isImmediate()).isTrue();
+      assertThatThrownBy(() -> PutPolicy.defaults().withHardTtl(Duration.ofMillis(-2L))).isInstanceOf(
+        IllegalArgumentException.class
+      );
     }
 
     @Test
     @DisplayName("the named factories declare a permanent or a paired lifetime without a sentinel at the call site")
     void namedFactories() {
-      PutPolicy permanent = PutPolicy.permanentHardTtl();
+      PutPolicy permanent = PutPolicy.permanent();
       assertThat(permanent.hardTtlMs()).isEqualTo(Long.MAX_VALUE);
+      assertThat(permanent.softTtlMs()).isEqualTo(-1L);
 
-      PutPolicy paired = PutPolicy.synced(java.time.Duration.ofSeconds(30), null);
-      assertThat(paired.hardTtlMs()).isEqualTo(30_000L);
-      assertThat(paired.softTtlMs()).as("null disables the soft window").isEqualTo(-1L);
-      assertThat(paired.sync()).isTrue();
+      PutPolicy paired = PutPolicy.permanent(Duration.ofSeconds(30));
+      assertThat(paired.hardTtlMs()).isEqualTo(Long.MAX_VALUE);
+      assertThat(paired.softTtlMs()).as("the explicit soft window").isEqualTo(30_000L);
 
-      PutPolicy syncedSingle = PutPolicy.synced(java.time.Duration.ofSeconds(15));
-      assertThat(syncedSingle.hardTtlMs()).isEqualTo(15_000L);
-      assertThat(syncedSingle.softTtlMs()).isZero();
-      assertThat(syncedSingle.sync()).isTrue();
+      PutPolicy ofTtl = PutPolicy.of(Ttl.of(Duration.ofSeconds(30), null));
+      assertThat(ofTtl.hardTtlMs()).isEqualTo(30_000L);
+      assertThat(ofTtl.softTtlMs()).as("null disables the soft window").isEqualTo(-1L);
+      assertThat(ofTtl.isSync()).isTrue();
 
-      assertThat(PutPolicy.ofTtl(java.time.Duration.ofSeconds(5)).hardTtlMs()).isEqualTo(5_000L);
-      assertThatThrownBy(() -> PutPolicy.ofTtl(null)).isInstanceOf(NullPointerException.class);
-      assertThatThrownBy(() -> PutPolicy.synced(null)).isInstanceOf(NullPointerException.class);
+      PutPolicy hardOnly = PutPolicy.hardTtl(Duration.ofSeconds(15));
+      assertThat(hardOnly.hardTtlMs()).isEqualTo(15_000L);
+      assertThat(hardOnly.softTtlMs()).as("hardTtl inherits the pattern soft window").isZero();
+      assertThat(hardOnly.isSync()).isTrue();
+      assertThat(hardOnly.disableSoftTtl().softTtlMs()).isEqualTo(-1L);
+
+      assertThat(PutPolicy.hardTtl(Duration.ofSeconds(5)).hardTtlMs()).isEqualTo(5_000L);
+      assertThatThrownBy(() -> PutPolicy.hardTtl(null)).isInstanceOf(NullPointerException.class);
+      assertThatThrownBy(() -> PutPolicy.permanent(Duration.ofNanos(500L))).isInstanceOf(
+        IllegalArgumentException.class
+      );
     }
   }
 
@@ -132,10 +159,9 @@ class OptionRecordsTest {
     @Test
     @DisplayName("a null stalePolicy is rejected by the canonical constructor and withStalePolicy")
     void nullStalePolicyIsRejected() {
-      assertThatThrownBy(() -> new GetPolicy(null, true, false))
+      assertThatThrownBy(() -> GetPolicy.defaults().withStalePolicy(null))
         .isInstanceOf(NullPointerException.class)
         .hasMessageContaining("stalePolicy must not be null");
-      assertThatThrownBy(() -> GetPolicy.defaults().withStalePolicy(null)).isInstanceOf(NullPointerException.class);
     }
 
     @Test
@@ -162,30 +188,6 @@ class OptionRecordsTest {
       assertThat(strict.report()).isFalse();
       assertThat(GetPolicy.defaults().stalePolicy()).isEqualTo(StalePolicy.SOFT_REFRESH);
       assertThat(GetPolicy.defaults().report()).isTrue();
-    }
-  }
-
-  @Nested
-  @DisplayName("CacheEntry")
-  class Entry {
-
-    @Test
-    @DisplayName("an unresolved or negative duration is rejected before it reaches L1")
-    void negativeOrUnresolvedDurationIsRejected() {
-      assertThatThrownBy(() -> CacheEntry.create("v", 1L, -1L, Long.MAX_VALUE, 0L, Long.MAX_VALUE))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("must be resolved");
-      assertThatThrownBy(() -> CacheEntry.create("v", 1L, 0L, Long.MAX_VALUE, -1L, Long.MAX_VALUE)).isInstanceOf(
-        IllegalArgumentException.class
-      );
-    }
-
-    @Test
-    @DisplayName("a soft TTL beyond the hard one is inert, not rejected")
-    void softBeyondHardIsAccepted() {
-      assertThatCode(() ->
-        CacheEntry.create("v", 1L, 5_000L, Long.MAX_VALUE, 30_000L, Long.MAX_VALUE)
-      ).doesNotThrowAnyException();
     }
   }
 }

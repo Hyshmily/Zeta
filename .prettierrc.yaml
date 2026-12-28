@@ -4,6 +4,6 @@ plugins:
 
 printWidth: 120
 
-# 可选：针对 XML 的个性化设置
+# Optional: XML-specific formatting overrides
 xmlWhitespaceSensitivity: ignore
 xmlQuoteAttributes: double

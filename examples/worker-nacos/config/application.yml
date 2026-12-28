@@ -1,0 +1,59 @@
+# External rules directory mounted at /etc/zeta (read-only); Spring loads /etc/zeta/application.yml
+# at startup via SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/etc/zeta/.
+# WorkerConfigReloader hot-reloads zeta.worker.{defaults,rules}, zeta.transport.auth-tokens, and
+# zeta.transport.tls.allowed-client-identities across atomic directory/ConfigMap updates; omitted
+# transport sections preserve active settings. tls.enabled and PEM file paths apply at startup, while
+# PEM file contents rotate live via FileWatcher.
+# 外部规则目录以只读方式挂载在 /etc/zeta；Spring 启动时通过 SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/etc/zeta/
+# 加载 /etc/zeta/application.yml。WorkerConfigReloader 会在目录或 ConfigMap 原子更新时自动热加载
+# zeta.worker.{defaults,rules}、zeta.transport.auth-tokens 与 zeta.transport.tls.allowed-client-identities；
+# 省略 transport 节点时会保留当前生效配置。tls.enabled 与 PEM 文件路径在启动时生效，而 PEM 文件内容会通过 FileWatcher 实时轮换。
+zeta:
+  worker:
+    # Fallback HOT/COOL thresholds applied to keys that do not match any rule below.
+    # 未命中下方任何显式规则时生效的默认热点（HOT）与冷却（COOL）阈值。
+    defaults:
+      hot-qps: 1000
+      cool-qps: 100
+      cool-for: 30s
+    # Ordered detection rules illustrating prefix QPS, traffic share, sudden surge ratio, and fixed cool-after expiry.
+    # 示例检测规则，依次展示前缀 QPS、流量占比（hot-share）、突增倍率（surge-ratio）以及固定超时冷却（cool-after）。
+    rules:
+      - id: orders-prefix
+        match: "orders:*"
+        priority: 10
+        hot-qps: 2000
+        cool-qps: 200
+        cool-for: 30s
+      - id: feed-share
+        match: "feed:*"
+        priority: 20
+        hot-qps: 200
+        hot-share: 0.05
+      - id: promo-surge
+        match: "promo:*"
+        priority: 30
+        hot-qps: 50
+        surge-ratio: 5.0
+      - id: session-fixed-expire
+        match: "session:*"
+        priority: 10
+        hot-qps: 500
+        cool-after: 10m
+
+  # Production transport security reference (supply tokens and PEM files via Secrets, never commit real keys):
+  # 生产环境传输安全参考配置（请通过 Secret 注入 Token 与 PEM 证书文件，切勿向代码仓库提交真实密钥）：
+  # transport:
+  #   auth-tokens:
+  #     - "replace-with-primary-token"
+  #     - "replace-with-previous-token-during-rotation"
+  #   tls:
+  #     enabled: true
+  #     cert-chain: /etc/zeta/tls/tls.crt
+  #     private-key: /etc/zeta/tls/tls.key
+  #     trust-cert: /etc/zeta/tls/ca.crt
+  #     # Enforce mTLS client SAN/CN allowlist (or configure per tenant under zeta.worker.tenants.<app>.allowed-client-identities):
+  #     # 强制校验 mTLS 客户端证书 SAN/CN 白名单（也可在 zeta.worker.tenants.<app>.allowed-client-identities 中按租户单独配置）：
+  #     allowed-client-identities:
+  #       - "uri:spiffe://cluster.local/ns/orders/sa/order-service"
+  #       - "dns:*.orders.svc.cluster.local"

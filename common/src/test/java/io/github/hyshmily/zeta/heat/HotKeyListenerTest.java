@@ -18,12 +18,14 @@ package io.github.hyshmily.zeta.heat;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.hyshmily.zeta.heat.HotKeyListener.CoolEvent;
-import io.github.hyshmily.zeta.heat.HotKeyListener.HotEvent;
-import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
+import io.github.hyshmily.zeta.heat.HeatListener.CoolEvent;
+import io.github.hyshmily.zeta.heat.HeatListener.HotEvent;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
-/** Pins the event projections and prefix helpers on {@link HotKeyListener}. */
+/** Pins the event projections and prefix helpers on {@link HeatListener}. */
+@ZetaUnitTest
 class HotKeyListenerTest {
 
   private static final DecisionStamp HOT_STAMP = DecisionStamp.hot(9L, "worker-1", 3L);

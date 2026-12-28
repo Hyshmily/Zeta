@@ -18,157 +18,111 @@ package io.github.hyshmily.zeta.util;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
-import java.lang.reflect.Field;
+import io.github.hyshmily.zeta.testkit.junit.AllowRealSleep;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-/**
- * Tests for {@link TimeSource} verifying idempotent start, restart after the
- * clock-cache thread is marked dead, and correct time retrieval.
- */
+/** Tests {@link TimeSource} lifecycle, freeze/unfreeze controls, and live ticker progression. */
+@ZetaContractTest
 class TimeSourceTest {
 
   @AfterEach
-  void tearDown() throws Exception {
-    Field attemptsField = TimeSource.class.getDeclaredField("startAttempts");
-    attemptsField.setAccessible(true);
-    attemptsField.setInt(null, 0);
+  void tearDown() {
+    TimeSource.resetClock();
+  }
 
-    // The ticker lifecycle is the sign of currentMillis: a negative value is
-    // the stopped encoding (~rawFloor), not a separate boolean.
-    Field currentField = TimeSource.class.getDeclaredField("currentMillis");
-    currentField.setAccessible(true);
-    currentField.setLong(null, ~System.currentTimeMillis());
-    Field threadField = TimeSource.class.getDeclaredField("clockThread");
-    threadField.setAccessible(true);
-    threadField.set(null, null);
+  private static void useLiveClock(VirtualClock clock) {
+    clock.close();
+    TimeSource.resetClock();
   }
 
   @Test
-  void start_shouldBeIdempotent() {
+  void start_shouldBeIdempotent(VirtualClock clock) {
+    useLiveClock(clock);
     assertThatCode(TimeSource::start).doesNotThrowAnyException();
+    long first = TimeSource.currentTimeMillis();
     assertThatCode(TimeSource::start).doesNotThrowAnyException();
-  }
-
-  @Test
-  void currentTimeMillis_withStart_shouldReturnPositiveValue() {
-    TimeSource.start();
-    assertThat(TimeSource.currentTimeMillis()).isPositive();
-  }
-
-  /**
-   * A synthetic negative offset must not publish the stopped encoding: the ticker would exit and
-   * the running state would silently become a wall-clock fallback for the rest of the JVM.
-   */
-  @Test
-  void start_withALargeNegativeOffset_keepsTheRunningStatePositive() throws Exception {
-    Field currentField = TimeSource.class.getDeclaredField("currentMillis");
-    currentField.setAccessible(true);
-    currentField.setLong(null, ~System.currentTimeMillis());
-    Field threadField = TimeSource.class.getDeclaredField("clockThread");
-    threadField.setAccessible(true);
-    threadField.set(null, null);
-
-    try {
-      TimeSource.setTimeOffsetForTest(-(System.currentTimeMillis() + 10_000L), 0L);
-      TimeSource.start();
-
-      assertThat(TimeSource.currentTimeMillis()).isPositive();
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
-  }
-
-  @Test
-  void currentTimeMillis_shouldBeCloseToSystemTime() {
-    TimeSource.start();
-    long ts = TimeSource.currentTimeMillis();
-    long sys = System.currentTimeMillis();
-    assertThat(Math.abs(ts - sys)).isLessThan(10_000);
-  }
-
-  @Test
-  void currentTimeMillis_withoutStart_shouldWork() {
-    long ts = TimeSource.currentTimeMillis();
-    assertThat(ts).isPositive();
-  }
-
-  @Test
-  void start_afterThreadMarkedDead_shouldRestartAndKeepReading() throws Exception {
-    // First 3 calls are all idempotent no-ops after the first one starts the thread.
-    for (int i = 0; i < 3; i++) {
-      TimeSource.start();
-    }
-
-    // Simulate thread death so start() can install a replacement: the stopped
-    // encoding is a negative currentMillis plus no installed thread.
-    Field currentField = TimeSource.class.getDeclaredField("currentMillis");
-    currentField.setAccessible(true);
-    currentField.setLong(null, ~System.currentTimeMillis());
-    Field threadField = TimeSource.class.getDeclaredField("clockThread");
-    threadField.setAccessible(true);
-    threadField.set(null, null);
-
-    // start() is restart-capable: a replacement clock thread is started, and reads work
-    // either way (the cached clock falls back to System.currentTimeMillis()).
-    TimeSource.start();
-
+    assertThat(TimeSource.currentTimeMillis()).isGreaterThanOrEqualTo(first);
     assertThat(TimeSource.currentTimeMillis()).isPositive();
   }
 
   @Test
-  void start_duringRestartBackoff_shouldNotInstallASecondTicker() throws Exception {
-    Thread fakeTicker = new Thread(() -> {}, "fake-timesource");
-    fakeTicker.start();
+  void currentTimeMillis_withAndWithoutStart_shouldReturnPositiveValue(VirtualClock clock) {
+    useLiveClock(clock);
+    assertThat(TimeSource.currentTimeMillis()).isPositive();
 
-    Field currentField = TimeSource.class.getDeclaredField("currentMillis");
-    currentField.setAccessible(true);
-    currentField.setLong(null, ~System.currentTimeMillis());
-    Field threadField = TimeSource.class.getDeclaredField("clockThread");
-    threadField.setAccessible(true);
-    threadField.set(null, fakeTicker);
-    try {
-      TimeSource.start();
-
-      assertThat(threadField.get(null)).as("the in-backoff ticker keeps ownership").isSameAs(fakeTicker);
-    } finally {
-      fakeTicker.interrupt();
-      fakeTicker.join(1_000L);
-    }
-  }
-
-  /**
-   * A ticker that has been superseded must not enter the one-second backoff. The stopper's
-   * bounded join would otherwise burn its full timeout waiting for a thread that can never
-   * resurrect the slot.
-   */
-  @Test
-  void resumeAfterBackoff_whenSuperseded_shouldReturnWithoutSleeping() throws Exception {
-    Field currentField = TimeSource.class.getDeclaredField("currentMillis");
-    currentField.setAccessible(true);
-    currentField.setLong(null, ~System.currentTimeMillis());
-    Field threadField = TimeSource.class.getDeclaredField("clockThread");
-    threadField.setAccessible(true);
-    threadField.set(null, new Thread(() -> {}, "superseded-timesource"));
-
-    var resumeAfterBackoff = TimeSource.class.getDeclaredMethod("resumeAfterBackoff");
-    resumeAfterBackoff.setAccessible(true);
-
-    long start = System.nanoTime();
-    boolean resumed = (boolean) resumeAfterBackoff.invoke(null);
-    long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
-
-    assertThat(resumed).isFalse();
-    assertThat(elapsedMs).as("a superseded ticker must not pay the restart backoff").isLessThan(250L);
-  }
-
-  @Test
-  void currentTimeMillis_cachedValue_shouldUpdateOverTime() throws Exception {
     TimeSource.start();
-    // Allow the background thread to advance the clock a few cycles (each sleeps 5 ms)
+    assertThat(TimeSource.currentTimeMillis()).isPositive();
+    assertThat(Math.abs(TimeSource.currentTimeMillis() - System.currentTimeMillis())).isLessThan(10_000L);
+  }
+
+  @Test
+  void lifecycleUserRegistrationAndReleaseKeepTheClockUsable(VirtualClock clock) {
+    useLiveClock(clock);
+    TimeSource.registerLifecycleUser();
+    long started = TimeSource.currentTimeMillis();
+    assertThat(started).isPositive();
+
+    TimeSource.releaseLifecycleUser();
+    assertThat(TimeSource.currentTimeMillis()).isGreaterThanOrEqualTo(started);
+
+    TimeSource.registerLifecycleUser();
+    assertThat(TimeSource.currentTimeMillis()).isPositive();
+    TimeSource.releaseLifecycleUser();
+  }
+
+  @Test
+  void freezeReproducesBothAxesAndCloseRestoresLiveReadings(VirtualClock clock) {
+    assertThat(TimeSource.currentTimeMillis()).isEqualTo(VirtualClock.DEFAULT_WALL_MS);
+    assertThat(TimeSource.monotonicMillis()).isEqualTo(VirtualClock.DEFAULT_MONO_MS);
+
+    TimeSource.freeze(1_234L, -5_000L);
+    assertThat(TimeSource.currentTimeMillis()).isEqualTo(1_234L);
+    assertThat(TimeSource.monotonicMillis()).isEqualTo(-5_000L);
+
+    clock.close();
+    assertThat(TimeSource.currentTimeMillis()).isPositive();
+    assertThat(TimeSource.monotonicMillis()).isGreaterThan(-5_000L);
+  }
+
+  @Test
+  void unfreezeRestoresTheLiveWallClock(VirtualClock clock) {
+    TimeSource.freeze(42L, 7L);
+    assertThat(TimeSource.currentTimeMillis()).isEqualTo(42L);
+
+    TimeSource.unfreeze();
+    assertThat(TimeSource.currentTimeMillis()).isGreaterThan(42L);
+  }
+
+  @Test
+  @AllowRealSleep(reason = "Observes the real TimeSource background ticker advancing currentTimeMillis")
+  void currentTimeMillis_cachedValue_shouldUpdateOverTime(VirtualClock clock) throws Exception {
+    useLiveClock(clock);
+    TimeSource.start();
     long before = TimeSource.currentTimeMillis();
-    Thread.sleep(25);
+    Thread.sleep(25L);
     long after = TimeSource.currentTimeMillis();
     assertThat(after).isGreaterThanOrEqualTo(before);
+  }
+
+  @Test
+  @AllowRealSleep(reason = "Observes live ticker startup after unfreeze and monotonic fallback after release")
+  void freezeWithLifecycleUserStartsTickerOnUnfreezeAndReleaseStaysMonotonic(VirtualClock clock) throws Exception {
+    useLiveClock(clock);
+    TimeSource.freeze(1_000L, 10L);
+    TimeSource.registerLifecycleUser();
+    assertThat(TimeSource.currentTimeMillis()).isEqualTo(1_000L);
+
+    TimeSource.unfreeze();
+    long liveStart = TimeSource.currentTimeMillis();
+    Thread.sleep(20L);
+    long liveAfter = TimeSource.currentTimeMillis();
+    assertThat(liveAfter).isGreaterThanOrEqualTo(liveStart);
+
+    TimeSource.releaseLifecycleUser();
+    long fallbackAfter = TimeSource.currentTimeMillis();
+    assertThat(fallbackAfter).isGreaterThanOrEqualTo(liveAfter);
   }
 }

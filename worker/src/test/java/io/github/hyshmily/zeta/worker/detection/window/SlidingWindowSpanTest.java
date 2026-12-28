@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.detection.window;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import io.github.hyshmily.zeta.util.TimeSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,11 +26,8 @@ import org.junit.jupiter.api.Test;
 /**
  * Pins the {@code windowSize + 1} summation span: exactly one window of silence still reads the
  * last write, and one more slice does not.
- *
- * <p>Time is driven through {@link TimeSource}'s offset hook. The helper advances to an absolute
- * <em>zero-based</em> instant immediately before each read, so class-loading or GC between two
- * statements cannot push the sample into the next slice.
  */
+@ZetaContractTest
 class SlidingWindowSpanTest {
 
   /** 1000ms / 16 slices = 62ms per slice, effective window 992ms. */
@@ -37,32 +35,24 @@ class SlidingWindowSpanTest {
 
   private static final long WINDOW_MS = 16 * SLICE_MS;
 
-  /** Offset currently applied to the monotonic clock; {@code now == raw + offset}. */
-  private long offset;
-
   @BeforeEach
   void resetClock() {
-    offset = 0L;
-    TimeSource.setTimeOffsetForTest(0, 0);
+    TimeSource.freeze(1L, 0L);
   }
 
   @AfterEach
   void clearClock() {
-    TimeSource.setTimeOffsetForTest(0, 0);
+    TimeSource.unfreeze();
   }
 
-  /** Sets the monotonic clock so the next read is exactly {@code target} (zero-based). */
-  private void advanceTo(long target) {
-    long now = TimeSource.monotonicMillis();
-    offset += target - now;
-    TimeSource.setTimeOffsetForTest(0, offset);
+  /** Sets the monotonic clock to {@code target}. */
+  private static void advanceTo(long target) {
+    TimeSource.freeze(1L, target);
   }
 
-  /** Starts the zero-based frame at {@code 0} and returns a detector built on it. */
-  private SlidingWindowDetector detectorAtZero() {
-    long base = TimeSource.monotonicMillis();
-    offset = -base;
-    TimeSource.setTimeOffsetForTest(0, offset);
+  /** Returns a detector created at monotonic instant {@code 0}. */
+  private static SlidingWindowDetector detectorAtZero() {
+    TimeSource.freeze(1L, 0L);
     return new SlidingWindowDetector(WindowGeometry.of(1_000, 16), 0);
   }
 
@@ -116,8 +106,7 @@ class SlidingWindowSpanTest {
       addCount(detector, "phased", 1);
     }
 
-    // Every phase inside the final slice reports the same 100: the summation range is
-    // slice-aligned, so `now % sliceMs` no longer decides whether a threshold is met.
+    // Every phase inside the final slice reports the same 100 because the summation range is slice-aligned.
     for (long phase = 0; phase < SLICE_MS; phase++) {
       advanceTo(WINDOW_MS + phase);
       assertThat(detector.windowSum("phased")).as("phase %d", phase).isEqualTo(100);

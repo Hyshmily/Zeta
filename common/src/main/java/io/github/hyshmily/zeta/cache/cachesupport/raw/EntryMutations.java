@@ -49,8 +49,9 @@ public final class EntryMutations {
   public static @Nullable CacheEntry applyChanged(
     Cache<String, CacheEntry> cache,
     String key,
-    UnaryOperator<CacheEntry> mutation
+    UnaryOperator<@Nullable CacheEntry> mutation
   ) {
+    @Nullable
     CacheEntry[] written = new CacheEntry[1];
     cache
       .asMap()

@@ -16,7 +16,10 @@
 package io.github.hyshmily.zeta.benchmark;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaDetectorProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaLoadProperties;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
@@ -25,10 +28,10 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
+import io.github.hyshmily.zeta.policy.GetPolicy;
 import io.github.hyshmily.zeta.reporting.DefaultKeyReporter;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
@@ -43,6 +46,7 @@ import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.openjdk.jmh.annotations.*;
 
@@ -110,7 +114,7 @@ public class HotHitBenchmark {
     }
 
     private static CircuitBreakerRegistry outOfProcessBreakers() {
-      return new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 1, null);
+      return new CircuitBreakerRegistry(new ZetaCircuitBreakerProperties(), 1, null);
     }
 
     @Override
@@ -138,7 +142,7 @@ public class HotHitBenchmark {
       String cacheKey,
       Supplier<T> reader,
       boolean callerRuns,
-      java.util.function.Consumer<? super T> leaderCommit
+      Consumer<? super T> leaderCommit
     ) {
       throw new AssertionError("SingleFlight.load invoked on an L1 hit");
     }
@@ -185,36 +189,37 @@ public class HotHitBenchmark {
   @Setup(Level.Trial)
   public void setup() {
     scheduler = Executors.newSingleThreadScheduledExecutor();
-    ZetaProperties zetaProps = new ZetaProperties();
+    ZetaCacheProperties cacheProps = new ZetaCacheProperties();
+    ZetaDetectorProperties detectorProps = new ZetaDetectorProperties();
+    ZetaLoadProperties loadProps = new ZetaLoadProperties();
     // Production table shape (recordStats + variable expiry): a bare
     // Caffeine table measures a path production never runs — the table form
     // must mirror ZetaAutoConfiguration (buildL1Table), see HitPathAuditBenchmark.
-    Cache<String, CacheEntry> caffeine = HitPathAuditBenchmark.buildL1Table(zetaProps);
+    Cache<String, CacheEntry> caffeine = HitPathAuditBenchmark.buildL1Table(cacheProps);
     MonotonicStampClock stampClock = new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS);
     HealthView healthView = new ClusterHealth(30_000, 3, false, 0);
     HeavyKeeper sketch = new HeavyKeeper(
-      zetaProps.getTopK(),
-      zetaProps.getWidth(),
-      zetaProps.getDepth(),
-      zetaProps.getDecay(),
-      zetaProps.getMinCount(),
-      zetaProps.getExpelledQueueCapacity(),
-      zetaProps.getSketchWindowCount(),
+      detectorProps.getTopK(),
+      ZetaDetectorProperties.WIDTH,
+      ZetaDetectorProperties.DEPTH,
+      ZetaDetectorProperties.DECAY,
+      detectorProps.getMinCount(),
+      ZetaDetectorProperties.EXPELLED_QUEUE_CAPACITY,
+      ZetaDetectorProperties.SKETCH_WINDOW_COUNT,
       true
     );
     HotKeyDetector detector = new HotKeyDetector(sketch);
-    EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, zetaProps);
+    EntryLifecycle entryLifecycle = new EntryLifecycle(caffeine, cacheProps);
     BackgroundRefresher refresher = new DefaultBackgroundRefresher(
       caffeine,
-      new BackgroundReloader(Runnable::run, Runnable::run, zetaProps.getRefreshTimeoutMs(), null),
+      new BackgroundReloader(Runnable::run, Runnable::run, loadProps.refreshTimeoutMillis(), null),
       entryLifecycle,
       10
     );
     BroadcastBuffer broadcast = new BroadcastBuffer(scheduler, null, 500, null);
     ConsistentHashRing ring = new ConsistentHashRing(150);
-    KeyReporter reporter = new DefaultKeyReporter(new DropPublisher(), "bench", 1000, 100, 1, ring, healthView);
-    reporter.start();
-    this.reporter = reporter;
+    this.reporter = new DefaultKeyReporter(new DropPublisher(), "bench", 1000, 100, 1, ring, healthView);
+    this.reporter.start();
     // design decisions: access counting: one shared access counter feeds detection AND reporting; the
     // per-hit cost under test is exactly one buffered append.
     accessCounter = new AccessCounter(detector, reporter, scheduler, 50L, 500L);
@@ -244,7 +249,7 @@ public class HotHitBenchmark {
       bigKeys[k] = "bench:big:" + k;
       // Real write path, once per key: values are stored exactly as passed (no value
       // codec), so every measured hit below is a plain L1 unwrap with no decode step.
-      cachePlain.putLocal(bigKeys[k], bigValue, 0, 0);
+      cachePlain.put(bigKeys[k], bigValue, 0L, 0L, false, false);
       detector.addDirect(bigKeys[k], 100_000L);
     }
   }

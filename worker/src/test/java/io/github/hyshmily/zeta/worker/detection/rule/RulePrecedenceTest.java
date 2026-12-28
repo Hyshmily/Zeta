@@ -18,10 +18,12 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /** Rule precedence: priority first, then specificity, then pattern length, then config order. */
+@ZetaUnitTest
 class RulePrecedenceTest {
 
   private static HotKeyRule rule(String id, MatchType type, String pattern, int priority, int order) {

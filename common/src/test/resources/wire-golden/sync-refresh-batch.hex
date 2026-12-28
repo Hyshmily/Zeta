@@ -1,0 +1,7 @@
+# WireCodec golden vector: sync-refresh-batch
+# tag: 0x02 (WireFrame.Tag.SYNC), wireCode: 6 (SYNC_WIRE_REFRESH_BATCH)
+# payload: app=order, origin=inst-1, nodeId=7, id=16, entries=[a@7, b@9]
+
+02 06 6F 72 64 65 72 07 69 6E 73 74 2D 31 07 06
+00 00 00 00 00 00 00 10 02 01 61 00 00 00 00 00
+00 00 07 01 62 00 00 00 00 00 00 00 09

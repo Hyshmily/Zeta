@@ -1,0 +1,118 @@
+# Local end-to-end Zeta cluster demo (2 Workers + 2 Spring Boot Apps):
+# exercises HOT detection, peer prewarm, KeepWarm, cross-node invalidation, and COOL transitions.
+# 本地端到端 Zeta 集群演示编排（2 个 Worker + 2 个 Spring Boot App）：
+# 完整演示热点（HOT）检测、对端节点预热、KeepWarm 续期、跨节点失效同步与冷却（COOL）流程。
+# To build the Worker from local source instead of pulling GHCR, pair with docker-compose.local.yml.
+# 如需从本地源码构建 Worker 镜像而非拉取 GHCR 预构建镜像，请叠加使用 docker-compose.local.yml。
+name: zeta-cluster-demo
+
+# Shared hardened Worker container defaults: 30s stop grace period (> 15s Spring shutdown), read-only rootfs,
+# writable /tmp tmpfs, all capabilities dropped, internal ports 8080/9090, and readiness healthcheck.
+# 共享的 Worker 容器安全与运行默认配置：30s 停机宽限期（大于 15s Spring 停机超时）、只读根文件系统、
+# 可写 /tmp 内存盘、移除全部 Capabilities、容器内部端口 8080/9090 与就绪健康检查。
+x-worker: &worker
+  image: ghcr.io/hyshmily/zeta-worker:${ZETA_WORKER_TAG:-2.0.0}
+  restart: unless-stopped
+  stop_grace_period: 30s
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  expose:
+    - "8080"
+    - "9090"
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+    start_period: 15s
+
+# Shared App environment connecting to both Workers with a common bearer auth token.
+# 共享的 App 环境变量：指向全部 Worker gRPC 地址并配置统一的鉴权 Token。
+x-app-env: &app-env
+  ZETA_WORKERS: worker-1:9090,worker-2:9090
+  ZETA_TRANSPORT_AUTH_TOKEN: ${ZETA_TRANSPORT_AUTH_TOKEN:-demo-dev-token}
+
+# Shared hardened App container defaults; Apps wait until both Workers pass readiness healthchecks.
+# 共享的 App 容器安全加固与启动默认配置；App 会等待两个 Worker 均通过就绪健康检查后再启动。
+x-app: &app
+  image: zeta-example-cluster-app:local
+  build: .
+  stop_grace_period: 25s
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  depends_on:
+    worker-1:
+      condition: service_healthy
+    worker-2:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+    start_period: 15s
+
+services:
+  # Worker replica 1: fixed node-id, read-only mounted rules file, and dedicated persistent epoch volume.
+  # Worker 副本 1：固定 node-id，只读挂载外部规则文件，并独占持久化 epoch 数据卷。
+  worker-1:
+    <<: *worker
+    hostname: worker-1
+    environment:
+      ZETA_APP_NAME: demo-cluster
+      ZETA_WORKER_NODE_ID: worker-1
+      ZETA_TRANSPORT_AUTH_TOKENS_0: ${ZETA_TRANSPORT_AUTH_TOKEN:-demo-dev-token}
+    volumes:
+      - ./worker-rules.yml:/etc/zeta/application.yml:ro
+      - worker_1_epoch:/var/lib/zeta
+
+  # Worker replica 2: forms a two-node Worker cluster sharing key-space sharding and HA failover.
+  # Worker 副本 2：与 worker-1 组成双节点 Worker 集群，共同分担 key 分片并提供高可用容错。
+  worker-2:
+    <<: *worker
+    hostname: worker-2
+    environment:
+      ZETA_APP_NAME: demo-cluster
+      ZETA_WORKER_NODE_ID: worker-2
+      ZETA_TRANSPORT_AUTH_TOKENS_0: ${ZETA_TRANSPORT_AUTH_TOKEN:-demo-dev-token}
+    volumes:
+      - ./worker-rules.yml:/etc/zeta/application.yml:ro
+      - worker_2_epoch:/var/lib/zeta
+
+  # App instance 1 exposed on host port 8081 with unique instance/node IDs for distinct dataVersion stamps.
+  # App 实例 1（映射宿主机 8081 端口），配置唯一的实例与节点 ID 以生成全局不冲突的 dataVersion 版本戳。
+  app-1:
+    <<: *app
+    environment:
+      <<: *app-env
+      ZETA_CLUSTER_INSTANCE_ID: app-1
+      ZETA_CLUSTER_NODE_ID: 1
+    ports:
+      - "8081:8080"
+
+  # App instance 2 exposed on host port 8082 to observe peer prewarm and cross-node cache invalidation.
+  # App 实例 2（映射宿主机 8082 端口），用于观察对端节点预热与跨节点缓存失效同步效果。
+  app-2:
+    <<: *app
+    environment:
+      <<: *app-env
+      ZETA_CLUSTER_INSTANCE_ID: app-2
+      ZETA_CLUSTER_NODE_ID: 2
+    ports:
+      - "8082:8080"
+
+# Per-Worker named volumes persisting /var/lib/zeta/epoch monotonically across container restarts.
+# 每个 Worker 独立的命名卷，用于持久化 /var/lib/zeta/epoch，保证重启后 epoch 严格单调递增。
+volumes:
+  worker_1_epoch:
+  worker_2_epoch:

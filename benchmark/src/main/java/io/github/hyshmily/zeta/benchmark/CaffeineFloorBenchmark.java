@@ -18,10 +18,11 @@ package io.github.hyshmily.zeta.benchmark;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.NonNull;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -105,8 +106,8 @@ public class CaffeineFloorBenchmark {
 
     int index;
 
-    int next(int size) {
-      if (++index >= size) {
+    int next() {
+      if (++index >= KEY_SPACE) {
         index = 0;
       }
       return index;
@@ -116,7 +117,7 @@ public class CaffeineFloorBenchmark {
   @Setup(Level.Trial)
   public void setup() {
     TimeSource.start();
-    cache = build(recordStats, variableExpiry, new ZetaProperties().getCache().getMaxSize());
+    cache = build(recordStats, variableExpiry, new ZetaCacheProperties().getMaxSize());
     long now = TimeSource.monotonicMillis();
     keys = new String[KEY_SPACE];
     for (int i = 0; i < KEY_SPACE; i++) {
@@ -126,12 +127,9 @@ public class CaffeineFloorBenchmark {
     }
   }
 
-  @SuppressWarnings("unchecked")
   private static Cache<String, CacheEntry> build(boolean stats, boolean variable, long maxSize) {
-    // Caffeine.newBuilder() is not generic: the builder starts as <Object, Object>
-    // and only expireAfter(...) narrows it. The no-variable cell must NOT install
-    // an Expiry (that branch of hasExpired is one of the cells under test), so the
-    // untyped build is cast here — the cache genuinely is untyped at that point.
+    // Caffeine.newBuilder() starts untyped; expireAfter(...) narrows it, while the fixed-expiry
+    // cell relies on build()'s target-type inference so no Expiry callback is installed.
     Caffeine<Object, Object> builder = Caffeine.newBuilder();
     builder.maximumSize(maxSize);
     if (stats) {
@@ -142,7 +140,7 @@ public class CaffeineFloorBenchmark {
     }
     // The no-variable cell: a fixed write expiry, no per-entry callback.
     builder.expireAfterWrite(1, TimeUnit.DAYS);
-    return (Cache<String, CacheEntry>) (Cache<?, ?>) builder.build();
+    return builder.build();
   }
 
   private static CacheEntry entry(long now, int index) {
@@ -161,7 +159,7 @@ public class CaffeineFloorBenchmark {
   }
 
   private CacheEntry hit(Cursor cursor) {
-    return cache.getIfPresent(keys[cursor.next(KEY_SPACE)]);
+    return cache.getIfPresent(keys[cursor.next()]);
   }
 
   /**
@@ -173,17 +171,27 @@ public class CaffeineFloorBenchmark {
   private static final class ProductionExpiry implements Expiry<String, CacheEntry> {
 
     @Override
-    public long expireAfterCreate(String key, CacheEntry value, long currentTimeNanos) {
+    public long expireAfterCreate(@NonNull String key, @NonNull CacheEntry value, long currentTimeNanos) {
       return remainingHardTtlNanos(value.getHardExpireAtMs());
     }
 
     @Override
-    public long expireAfterUpdate(String key, CacheEntry value, long currentTimeNanos, long currentDuration) {
+    public long expireAfterUpdate(
+      @NonNull String key,
+      @NonNull CacheEntry value,
+      long currentTimeNanos,
+      long currentDuration
+    ) {
       return remainingHardTtlNanos(value.getHardExpireAtMs());
     }
 
     @Override
-    public long expireAfterRead(String key, CacheEntry value, long currentTimeNanos, long currentDuration) {
+    public long expireAfterRead(
+      @NonNull String key,
+      @NonNull CacheEntry value,
+      long currentTimeNanos,
+      long currentDuration
+    ) {
       return currentDuration;
     }
   }

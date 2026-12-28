@@ -209,6 +209,12 @@ public final class TransactionSupport {
   private static final class SpringTxBridge implements Bridge {
 
     /**
+     * Number of threads currently inside an {@code afterCommit} / {@code afterCompletion} callback;
+     * lets the common path skip {@link #runningCallbacks} with one volatile read.
+     */
+    private final AtomicInteger activeCallbacks = new AtomicInteger();
+
+    /**
      * The synchronization whose {@code afterCommit} / {@code afterCompletion} callback this thread
      * is running, or {@code null} outside one. Held as {@link Object} on purpose: a field of a
      * spring-tx type would make this class's own layout depend on the optional artifact.
@@ -217,12 +223,8 @@ public final class TransactionSupport {
      * afterCommit is running" from "a new transaction started from inside it": a {@code REQUIRES_NEW}
      * call suspends this transaction's synchronization list and installs its own, so the recorded
      * instance is no longer part of the current thread's list and deferral applies to the new
-     * transaction again.
-     *
-     * <p>Guarded by {@link #activeCallbacks} so the common path (no callback running anywhere)
-     * checks one volatile int without touching a map or creating a {@code ThreadLocalMap} entry.
+     * transaction again. Guarded by {@link #activeCallbacks}.
      */
-    private final AtomicInteger activeCallbacks = new AtomicInteger();
     private final ConcurrentHashMap<Thread, Object> runningCallbacks = new ConcurrentHashMap<>();
 
     @Override
@@ -302,7 +304,7 @@ public final class TransactionSupport {
       return (
         callback != null &&
         TransactionSynchronizationManager.isSynchronizationActive() &&
-        TransactionSynchronizationManager.getSynchronizations().contains(callback)
+        TransactionSynchronizationManager.getSynchronizations().contains((TransactionSynchronization) callback)
       );
     }
 

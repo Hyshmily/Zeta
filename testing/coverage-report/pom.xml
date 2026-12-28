@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<project
+  xmlns="http://maven.apache.org/POM/4.0.0"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd"
+>
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>io.github.hyshmily</groupId>
+    <artifactId>zeta-parent</artifactId>
+    <version>2.0.0</version>
+    <relativePath>../../pom.xml</relativePath>
+  </parent>
+
+  <artifactId>zeta-coverage-report</artifactId>
+  <packaging>pom</packaging>
+
+  <name>Zeta Coverage Report</name>
+  <description>Aggregated JaCoCo coverage report across Zeta modules (never published)</description>
+
+  <properties>
+    <zeta.publish.skip>true</zeta.publish.skip>
+    <skipTests>true</skipTests>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-transport-grpc</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-worker</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.github.hyshmily</groupId>
+      <artifactId>zeta-integration-tests</artifactId>
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.jacoco</groupId>
+        <artifactId>jacoco-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>report</id>
+            <phase>none</phase>
+          </execution>
+          <!--
+            jacoco:check only inspects a module's own target/classes, so it cannot evaluate the
+            aggregate report of this pom-packaged module. The aggregate floor (0.87 line /
+            0.76 branch) is enforced by `scripts/ci_summary.py` in enforce-aggregate mode after
+            report-aggregate has produced jacoco-aggregate/jacoco.xml.
+          -->
+          <execution>
+            <id>check</id>
+            <phase>none</phase>
+          </execution>
+          <execution>
+            <id>report-aggregate</id>
+            <phase>verify</phase>
+            <goals>
+              <goal>report-aggregate</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

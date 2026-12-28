@@ -1,0 +1,11 @@
+# WireCodec golden vector: report (positive)
+# format: versionless tagged frame (WireFrame v1 layout)
+# tag: 1 (TAG_REPORT)
+# payload: appName="order", id=1, timestamp=1700000000000, targetEpoch=17,
+#          size=2, [("user:42", 5), ("user:43", 9223372036854775807)]
+# expected: ReportMessage matching all fields above
+
+01 05 6F 72 64 65 72 00 00 00 00 00 00 00 01 00
+00 01 8B CF E5 68 00 00 00 00 00 00 00 00 11 02
+07 75 73 65 72 3A 34 32 05 07 75 73 65 72 3A 34
+33 FF FF FF FF FF FF FF FF 7F

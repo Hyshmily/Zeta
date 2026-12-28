@@ -19,7 +19,6 @@ import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jspecify.annotations.NonNull;
-import org.springframework.util.Assert;
 
 /**
  * A named, daemon-mode {@link ThreadFactory} used consistently across all Zeta
@@ -45,11 +44,14 @@ public class ZetaThreadFactory implements ThreadFactory {
    *                   added when absent
    */
   public ZetaThreadFactory(String namePrefix) {
-    Assert.hasText(namePrefix, "namePrefix must not be blank");
+    if (namePrefix == null || namePrefix.isBlank()) {
+      throw new IllegalArgumentException("namePrefix must not be blank");
+    }
     this.namePrefix = namePrefix.endsWith("-") ? namePrefix : namePrefix + "-";
   }
 
   @Override
+  @SuppressWarnings("ThreadPriorityCheck")
   public Thread newThread(@NonNull Runnable task) {
     // New threads inherit the creating thread's daemon flag and priority — both
     // are forced back to the documented daemon/NORM defaults regardless of caller.

@@ -52,7 +52,7 @@ import lombok.extern.slf4j.Slf4j;
  * describes it.
  *
  * <p><b>Every frame fits the transport.</b> A chunk is sized in encoded bytes against both the
- * chunk budget and {@code zeta.transport.max-inbound-message-bytes}; a frame over that limit is
+ * chunk budget and {@code zeta.transport.max-frame-size}; a frame over that limit is
  * refused by the peer with {@code RESOURCE_EXHAUSTED}, which resets the whole bidirectional stream
  * and reconnects into the same oversize snapshot — an endless reconnect loop that also carries every
  * heartbeat, decision and sync frame. A single key that cannot fit one frame alone is skipped and
@@ -106,7 +106,7 @@ public final class HotSnapshotPublisher {
    * @param identity                this process's node id and epoch, stamped on every chunk
    * @param appName                 the tenant this Worker serves
    * @param maxInboundMessageBytes  the largest frame either end accepts ({@code
-   *                                zeta.transport.max-inbound-message-bytes})
+   *                                zeta.transport.max-frame-size})
    */
   public HotSnapshotPublisher(
     HotKeyRegistry registry,
@@ -124,7 +124,7 @@ public final class HotSnapshotPublisher {
     this.chunkBudget = Math.min(CHUNK_BYTES, maxInboundMessageBytes) - headerBytes;
     if (chunkBudget <= 0L) {
       throw new IllegalArgumentException(
-        "zeta.transport.max-inbound-message-bytes (" +
+        "zeta.transport.max-frame-size (" +
           maxInboundMessageBytes +
           ") does not leave room for a HOT snapshot header (" +
           headerBytes +
@@ -134,18 +134,51 @@ public final class HotSnapshotPublisher {
   }
 
   /**
-   * Samples the HOT set and offers its chunks to one session.
+   * Samples the HOT set once and offers its chunks to one session.
    *
-   * <p>A send that no session accepted ends the sequence: the peer is gone and the remaining chunks
-   * would only be encoded to be dropped.
+   * <p>A send that no session accepted ends the sequence for that target.
    *
    * @param target the single session to deliver to
    */
   public void publish(FrameSender target) {
+    publishAll(List.of(target));
+  }
+
+  /**
+   * Samples and encodes the live HOT set once, then offers the shared chunks in order to every
+   * target in {@code targets}. A refusal aborts only the refusing target and continues with the
+   * rest.
+   *
+   * @param targets sessions awaiting a connect-time snapshot
+   */
+  public void publishAll(List<FrameSender> targets) {
+    if (targets.isEmpty()) {
+      return;
+    }
     long nowMs = TimeSource.monotonicMillis();
     long fenceVersion = registry.lastDecisionVersion();
     long snapshotId = snapshotIds.incrementAndGet();
+    List<WireFrame> frames = encodeChunks(nowMs, fenceVersion, snapshotId);
+    int frameCount = frames.size();
+    for (FrameSender target : targets) {
+      for (int i = 0; i < frameCount; i++) {
+        if (target.send(frames.get(i)) > 0) {
+          continue;
+        }
+        boolean lastChunk = i == frameCount - 1;
+        log.warn(
+          "Aborted HOT snapshot {} at {}chunk {}: session outbound queue refused the frame",
+          snapshotId,
+          lastChunk ? "final " : "",
+          i
+        );
+        break;
+      }
+    }
+  }
 
+  private List<WireFrame> encodeChunks(long nowMs, long fenceVersion, long snapshotId) {
+    List<WireFrame> frames = new ArrayList<>(4);
     List<HotSnapshot.Entry> chunk = null;
     long chunkBytes = 0L;
     int chunkIndex = 0;
@@ -169,14 +202,7 @@ public final class HotSnapshotPublisher {
       if (chunk == null) {
         chunk = new ArrayList<>(64);
       } else if (chunkBytes + cost > chunkBudget) {
-        if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, false, chunk))) {
-          log.warn(
-            "Aborted HOT snapshot {} at chunk {}: session outbound queue refused the frame",
-            snapshotId,
-            chunkIndex
-          );
-          return;
-        }
+        frames.add(encodeChunk(snapshotId, fenceVersion, chunkIndex, false, chunk));
         chunkIndex++;
         chunk.clear();
         chunkBytes = 0L;
@@ -184,24 +210,11 @@ public final class HotSnapshotPublisher {
       chunk.add(new HotSnapshot.Entry(key, version));
       chunkBytes += cost;
     }
-    List<HotSnapshot.Entry> finalChunk = chunk == null ? List.of() : chunk;
-    if (!send(target, frame(snapshotId, fenceVersion, chunkIndex, true, finalChunk))) {
-      log.warn(
-        "Aborted HOT snapshot {} at final chunk {}: session outbound queue refused the frame",
-        snapshotId,
-        chunkIndex
-      );
-    }
+    frames.add(encodeChunk(snapshotId, fenceVersion, chunkIndex, true, chunk == null ? List.of() : chunk));
+    return frames;
   }
 
-  /**
-   * @return {@code true} when the session accepted the chunk
-   */
-  private static boolean send(FrameSender target, WireFrame frame) {
-    return target.send(frame) > 0;
-  }
-
-  private WireFrame frame(
+  private WireFrame encodeChunk(
     long snapshotId,
     long fenceVersion,
     int chunkIndex,

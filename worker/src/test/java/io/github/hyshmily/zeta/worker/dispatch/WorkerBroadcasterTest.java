@@ -17,26 +17,24 @@ package io.github.hyshmily.zeta.worker.dispatch;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
-import io.github.hyshmily.zeta.worker.transport.RecordingDecisionSink;
+import io.github.hyshmily.zeta.worker.testkit.RecordingDecisionSink;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/**
- * Tests for {@link WorkerBroadcaster}.
- */
+/** Delivery classification, debounce window, retention tiers, and capacity eviction for {@link WorkerBroadcaster}. */
+@ZetaContractTest
 class WorkerBroadcasterTest {
 
-  /** The node id and epoch every broadcast frame is stamped with. */
   private static final WorkerIdentity IDENTITY = new WorkerIdentity("worker-1", 7L);
-
-  private static final long EPOCH = 7L;
 
   private RecordingDecisionSink sink;
   private WorkerBroadcaster broadcaster;
@@ -47,33 +45,27 @@ class WorkerBroadcasterTest {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 30_000L, 65_536L);
   }
 
-  /**
-   * Verifies that a HOT send hands the decided key, the HOT kind and a positive version to the
-   * decision sink.
-   */
   @Test
   void shouldSendHotWithTheDecidedKeyAndKind() {
     broadcaster.send("myKey", DecisionKind.HOT, 1L, Long.MAX_VALUE);
+
     RecordingDecisionSink.Sent sent = sink.only();
     assertThat(sent.cacheKey()).isEqualTo("myKey");
     assertThat(sent.kind()).isEqualTo(DecisionKind.HOT);
     assertThat(sent.decisionVersion()).isPositive();
   }
 
-  /**
-   * Verifies that a COOL send hands the decided key, the COOL kind and a positive version to the
-   * decision sink.
-   */
   @Test
   void shouldSendCoolWithTheDecidedKeyAndKind() {
     broadcaster.send("myKey", DecisionKind.COOL, 2L, Long.MAX_VALUE);
+
     RecordingDecisionSink.Sent sent = sink.only();
     assertThat(sent.cacheKey()).isEqualTo("myKey");
     assertThat(sent.kind()).isEqualTo(DecisionKind.COOL);
     assertThat(sent.decisionVersion()).isPositive();
   }
 
-  /** The funnel carries the version allocated by the transition; it never mints one. */
+  /** The funnel carries the version allocated by the transition without minting a new one. */
   @Test
   void carriesTheUpstreamDecisionVersion() {
     broadcaster.send("k0", DecisionKind.COOL, 3L, Long.MAX_VALUE);
@@ -88,36 +80,24 @@ class WorkerBroadcasterTest {
     }
   }
 
-  /**
-   * Verifies that broadcasting with an empty key string does not fail.
-   */
   @Test
   void shouldHandleEmptyKey() {
     broadcaster.send("", DecisionKind.HOT, 7L, Long.MAX_VALUE);
     assertThat(sink.only().cacheKey()).isEmpty();
   }
 
-  /**
-   * Verifies that when the sink throws, the error is silently logged and does NOT propagate
-   * (fire-and-forget per design decisions: sync messages).
-   */
   @Test
   void sendBroadcast_whenTheSinkThrows_shouldSwallow() {
     sink.onSend(record -> {
       throw new RuntimeException("connection lost");
     });
 
-    // Should not throw — design decisions: sync messages fire-and-forget
     assertThat(broadcaster.send("key", DecisionKind.HOT, 14L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.FAILED
     );
   }
 
-  /**
-   * A frame no session accepted is not wire truth: it is counted as undelivered rather than sent,
-   * and the key keeps no confirmed record, so the same decision is offered again instead of being
-   * elided as a duplicate.
-   */
+  /** A frame accepted by zero sessions is undelivered and establishes no confirmed wire record. */
   @Test
   void aSendNoSessionAcceptedIsUndeliveredAndNotWireTruth() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
@@ -128,37 +108,42 @@ class WorkerBroadcasterTest {
       assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.UNDELIVERED
       );
-      assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE))
-        .as("no confirmed record, so the replay is offered again")
-        .isEqualTo(WorkerBroadcaster.Delivery.UNDELIVERED);
+      assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE)).isEqualTo(
+        WorkerBroadcaster.Delivery.UNDELIVERED
+      );
 
       assertThat(
-        registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_UNDELIVERED).tag("type", "hot").counter().count()
+        registry
+          .get(WorkerDetectionMetrics.METRIC_DECISIONS)
+          .tag("kind", "hot")
+          .tag("outcome", "undelivered")
+          .functionCounter()
+          .count()
       ).isEqualTo(2.0d);
-      assertThat(registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_HOT).counter().count())
-        .as("nothing reached a session")
-        .isZero();
+      assertThat(
+        registry
+          .get(WorkerDetectionMetrics.METRIC_DECISIONS)
+          .tag("kind", "hot")
+          .tag("outcome", "sent")
+          .functionCounter()
+          .count()
+      ).isZero();
     } finally {
       registry.close();
     }
   }
 
-  /**
-   * Verifies that a COOL send also swallows a failing sink.
-   */
   @Test
   void broadcastCool_whenTheSinkThrows_shouldSwallow() {
     sink.onSend(record -> {
       throw new RuntimeException("connection lost");
     });
 
-    broadcaster.send("key", DecisionKind.COOL, 15L, Long.MAX_VALUE);
+    assertThat(broadcaster.send("key", DecisionKind.COOL, 15L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.FAILED
+    );
   }
 
-  /**
-   * A COOL is sent exactly once: no repeat chain, no scheduler interaction (design decisions:
-   * sync messages).
-   */
   @Test
   void broadcastCool_shouldSendExactlyOnce() {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 16L, Long.MAX_VALUE)).isEqualTo(
@@ -167,18 +152,12 @@ class WorkerBroadcasterTest {
     assertThat(sink.sent()).hasSize(1);
   }
 
-  /**
-   * A decision older than the version the funnel already accepted describes a state every App has
-   * moved past: it is dropped and reported as superseded, so the caller does not roll the promotion
-   * back over a merely obsolete decision (design decisions: decision delivery).
-   */
   @Test
   void broadcast_olderVersionThanAlreadySent_shouldBeDropped() {
     assertThat(broadcaster.send("k", DecisionKind.HOT, 5L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
-
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 3L, Long.MAX_VALUE))
-      .as("superseded decision reports success so no rollback is applied")
-      .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 3L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SUPERSEDED
+    );
 
     assertThat(sink.sent()).hasSize(1);
     RecordingDecisionSink.Sent sent = sink.only();
@@ -186,87 +165,70 @@ class WorkerBroadcasterTest {
     assertThat(sent.kind()).isEqualTo(DecisionKind.HOT);
   }
 
-  /**
-   * A decision whose version is already the watermark is a replay and never reaches the wire,
-   * whatever its type. An ELIDED decision does not change the recorded wire state: the later COOL
-   * at a newer version is a type change and must be sent.
-   */
   @Test
   void broadcast_versionAlreadyAccepted_shouldBeDroppedRegardlessOfType() {
     assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
-
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 7L, Long.MAX_VALUE))
-      .as("the same version is already the state this Worker holds")
-      .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
-
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 8L, Long.MAX_VALUE))
-      .as("the elided COOL did not turn the recorded wire state COOL")
-      .isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 7L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.ELIDED
+    );
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 8L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
     assertThat(sink.sent()).hasSize(2);
     assertThat(sink.sent().get(0).kind()).isEqualTo(DecisionKind.HOT);
     assertThat(sink.sent().get(1).kind()).isEqualTo(DecisionKind.COOL);
   }
 
-  /**
-   * A second COOL inside the 100 ms same-type window is a duplicate of the send that just happened;
-   * its version advances the watermark and it does not reach the wire.
-   */
   @Test
   void broadcast_coolInsideTheDebounceWindowIsElided() {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 20L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
-
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 21L, Long.MAX_VALUE))
-      .as("the same type was sent inside the 100 ms window")
-      .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
-
-    assertThat(broadcaster.acceptedVersion("k")).as("the elided COOL advances only the version").isEqualTo(21L);
-
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 21L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.ELIDED
+    );
+    assertThat(broadcaster.acceptedVersion("k")).isEqualTo(21L);
     assertThat(broadcaster.send("k", DecisionKind.HOT, 22L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+
     assertThat(sink.sent()).hasSize(2);
     assertThat(sink.sent().get(0).kind()).isEqualTo(DecisionKind.COOL);
     assertThat(sink.sent().get(1).kind()).isEqualTo(DecisionKind.HOT);
   }
 
-  /**
-   * The state machine classifies before the age bound: a decision already past its expiry instant
-   * but inside the same-type debounce is elided, not expired. That order keeps the expired meter
-   * free of no-op decisions.
-   */
   @Test
   void aDebouncedDecisionPastItsAgeBoundIsElidedNotExpired() {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 40L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
-
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 41L, 0L))
-      .as("the same-type debounce wins over the already-passed age bound")
-      .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 41L, 0L)).isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
   }
 
-  /** A COOL after a COOL outside the debounce window is a new lifecycle and must travel. */
   @Test
-  void aCoolAfterACoolOutsideTheDebounceWindowIsSent() throws InterruptedException {
+  void aHotPastThe30BitMillisecondAliasBoundaryIsNotDebounced(VirtualClock clock) {
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 60L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+
+    clock.advanceMono(Duration.ofMillis((1L << 30) + 1L));
+
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 61L, Long.MAX_VALUE))
+      .as("the debounce anchor is a full 64-bit monotonic instant")
+      .isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(sink.sent()).hasSize(2);
+  }
+
+  @Test
+  void aCoolAfterACoolOutsideTheDebounceWindowIsSent(VirtualClock clock) {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 30L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
-    Thread.sleep(150L);
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 31L, Long.MAX_VALUE))
-      .as("the App may have promoted locally after the previous COOL")
-      .isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    clock.advanceMono(Duration.ofMillis(150));
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 31L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SENT
+    );
 
     assertThat(sink.sent()).hasSize(2);
   }
 
-  /**
-   * A failed send keeps the last confirmed version as the ordering watermark, but clears the
-   * debounce anchor: a stale replay stays suppressed, while a newer same-type decision travels
-   * immediately instead of inheriting a send the broker may never have received.
-   */
   @Test
-  void aFailedHotKeepsTheConfirmedWatermarkAndClearsTheDebounceAnchor() throws InterruptedException {
+  void aFailedHotKeepsTheConfirmedWatermarkAndClearsTheDebounceAnchor(VirtualClock clock) {
     AtomicInteger sends = new AtomicInteger();
     sink.onSend(record -> {
       if (sends.incrementAndGet() == 2) {
@@ -275,28 +237,20 @@ class WorkerBroadcasterTest {
     });
 
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
-    Thread.sleep(150L);
+    clock.advanceMono(Duration.ofMillis(150));
     assertThat(broadcaster.send("k", DecisionKind.HOT, 2L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.FAILED
     );
-    assertThat(broadcaster.acceptedVersion("k")).as("the last confirmed version survives the failure").isEqualTo(1L);
-
-    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE))
-      .as("a replay at the confirmed watermark is still elided")
-      .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
-
-    assertThat(broadcaster.send("k", DecisionKind.HOT, 3L, Long.MAX_VALUE))
-      .as("the failed send must not anchor the same-type debounce")
-      .isEqualTo(WorkerBroadcaster.Delivery.SENT);
-
+    assertThat(broadcaster.acceptedVersion("k")).isEqualTo(1L);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.ELIDED
+    );
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 3L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+
     assertThat(sink.sent()).hasSize(4);
   }
 
-  /**
-   * A failed COOL after a confirmed HOT must not erase the HOT watermark: an older queued COOL
-   * below it would otherwise travel after the newer transition and regress the cluster.
-   */
   @Test
   void aFailedCoolKeepsTheHotWatermarkAndSuppressesAStaleCool() {
     AtomicInteger sends = new AtomicInteger();
@@ -310,100 +264,67 @@ class WorkerBroadcasterTest {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 11L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.FAILED
     );
-
-    assertThat(broadcaster.acceptedVersion("k")).as("the failed COOL does not erase version 10").isEqualTo(10L);
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 9L, Long.MAX_VALUE))
-      .as("the older COOL is below the surviving watermark")
-      .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
+    assertThat(broadcaster.acceptedVersion("k")).isEqualTo(10L);
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 9L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SUPERSEDED
+    );
 
     assertThat(sink.sent()).hasSize(2);
   }
 
-  /** A HOT record outlives the queue-age bound, so a long hot episode still orders its COOL. */
   @Test
-  void aHotAcceptedRecordOutlivesTheQueueAgeBound() throws InterruptedException {
+  void aHotAcceptedRecordOutlivesTheQueueAgeBound(VirtualClock clock) {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 1L, 65_536L);
 
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
-    Thread.sleep(20L);
-    assertThat(broadcaster.send("k", DecisionKind.COOL, 2L, Long.MAX_VALUE))
-      .as("the cluster still holds the HOT, so the demotion must travel")
-      .isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    clock.advanceMono(Duration.ofMillis(20));
+    assertThat(broadcaster.send("k", DecisionKind.COOL, 2L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
     assertThat(sink.sent()).hasSize(2);
   }
 
-  /**
-   * The cool tier's cached lower bound must survive the removal of the old head: the entry that
-   * becomes the head still expires on its own write instant, not the instant the bound remembered.
-   */
   @Test
-  void aCoolEntryBehindARemovedHeadStillExpiresOnTime() {
+  void aCoolEntryBehindARemovedHeadStillExpiresOnTime(VirtualClock clock) {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 500L, 65_536L);
-    long base = TimeSource.monotonicMillis();
-    TimeSource.setTimeOffsetForTest(0L, -base);
-    try {
-      assertThat(broadcaster.send("oldest", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(
-        WorkerBroadcaster.Delivery.SENT
-      );
-      assertThat(broadcaster.send("second", DecisionKind.COOL, 2L, Long.MAX_VALUE)).isEqualTo(
-        WorkerBroadcaster.Delivery.SENT
-      );
 
-      TimeSource.setTimeOffsetForTest(0L, -base + 250L);
-      assertThat(broadcaster.send("oldest", DecisionKind.COOL, 3L, Long.MAX_VALUE)).isEqualTo(
-        WorkerBroadcaster.Delivery.SENT
-      );
+    assertThat(broadcaster.send("oldest", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SENT
+    );
+    assertThat(broadcaster.send("second", DecisionKind.COOL, 2L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SENT
+    );
 
-      TimeSource.setTimeOffsetForTest(0L, -base + 1_100L);
-      assertThat(broadcaster.acceptedVersion("second"))
-        .as("the new head expired on its own instant, not the removed head's bound")
-        .isZero();
-      assertThat(broadcaster.acceptedVersion("oldest")).isEqualTo(3L);
-    } finally {
-      TimeSource.setTimeOffsetForTest(0L, 0L);
-    }
+    clock.advanceMono(Duration.ofMillis(250));
+    assertThat(broadcaster.send("oldest", DecisionKind.COOL, 3L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SENT
+    );
+
+    clock.advanceMono(Duration.ofMillis(850));
+    assertThat(broadcaster.acceptedVersion("second")).isZero();
+    assertThat(broadcaster.acceptedVersion("oldest")).isEqualTo(3L);
   }
 
-  /**
-   * A COOL that expires before it can be sent must not leave its key's HOT record with the long
-   * retention: the Worker no longer holds the key hot, so the record keeps only the queue-residency
-   * bound and expires with it.
-   */
   @Test
-  void anExpiredCoolGivesUpTheHotRecordsLongRetention() throws InterruptedException {
+  void anExpiredCoolGivesUpTheHotRecordsLongRetention(VirtualClock clock) {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 20L, 65_536L);
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.send("k", DecisionKind.COOL, 2L, 0L)).isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
 
-    Thread.sleep(120L);
+    clock.advanceMono(Duration.ofMillis(120));
 
-    assertThat(broadcaster.acceptedVersion("k"))
-      .as("the record expired on the twice-the-queue-age bound, not the long HOT one")
-      .isZero();
+    assertThat(broadcaster.acceptedVersion("k")).isZero();
   }
 
-  /**
-   * A HOT record keeps its version watermark for the whole hot episode, however long the COOL bound
-   * is: a COOL arriving after it must still be ordered against it.
-   */
   @Test
-  void aHotRecordOutlivesTheCoolRetention() throws InterruptedException {
+  void aHotRecordOutlivesTheCoolRetention(VirtualClock clock) {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 20L, 65_536L);
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
-    Thread.sleep(120L);
+    clock.advanceMono(Duration.ofMillis(120));
 
-    assertThat(broadcaster.acceptedVersion("k")).as("the long HOT retention has no time bound").isEqualTo(1L);
+    assertThat(broadcaster.acceptedVersion("k")).isEqualTo(1L);
   }
 
-  /**
-   * The record ledger is size-bounded: a COOL dropped before the funnel (queue saturation) never
-   * updates its HOT record, so without the cap one-off keys would pin their records forever. The cap
-   * evicts the oldest COOL record first, so the evidence that a long-lived key was told to the
-   * cluster survives a flood of short-lived ones; evicting a live COOL record only costs a redundant
-   * send, which the App's version guard absorbs.
-   */
   @Test
   void theCapEvictsTheOldestCoolRecordBeforeAnyHotRecord() {
     broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 30_000L, 2L);
@@ -414,26 +335,17 @@ class WorkerBroadcasterTest {
     assertThat(broadcaster.send("a", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.send("b", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
-    assertThat(broadcaster.acceptedVersion("keep")).as("the HOT record is not the cap's victim").isEqualTo(1L);
-    assertThat(broadcaster.send("a", DecisionKind.COOL, 1L, Long.MAX_VALUE))
-      .as("the oldest COOL record was evicted, so its replay is a new send")
-      .isEqualTo(WorkerBroadcaster.Delivery.SENT);
-    assertThat(broadcaster.send("keep", DecisionKind.HOT, 1L, Long.MAX_VALUE))
-      .as("the surviving HOT record still suppresses its own replay")
-      .isEqualTo(WorkerBroadcaster.Delivery.ELIDED);
+    assertThat(broadcaster.acceptedVersion("keep")).isEqualTo(1L);
+    assertThat(broadcaster.send("a", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
+    assertThat(broadcaster.send("keep", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.ELIDED
+    );
   }
 
-  /**
-   * A COOL flood cannot displace the HOT evidence: at the cap the ledger takes the oldest COOL record
-   * first, so every silent long-lived HOT key keeps its watermark however many short-lived keys
-   * follow it. Losing one would answer {@code acceptedVersion == 0} and let the next pre-funnel
-   * rollback abort a live HOT seat on every App.
-   */
   @Test
   void aCoolFloodCannotEvictASilentHotRecord() {
     int hotKeys = 100;
     int coolKeys = 50_000;
-    // The ledger is what this test measures; the sink keeps the decisions and asserts nothing.
     broadcaster = new WorkerBroadcaster(
       new RecordingDecisionSink(),
       IDENTITY,
@@ -455,10 +367,9 @@ class WorkerBroadcasterTest {
     for (int i = 0; i < hotKeys; i++) {
       assertThat(broadcaster.acceptedVersion("hot-" + i)).as("hot-%d survived the flood", i).isEqualTo(1L);
     }
-    assertThat(broadcaster.acceptedVersion("cool-0")).as("the oldest COOL records left instead").isZero();
+    assertThat(broadcaster.acceptedVersion("cool-0")).isZero();
   }
 
-  /** The accepted-version probe answers the same question the funnel's supersede check does. */
   @Test
   void acceptedVersionTracksTheFunnelWatermark() {
     assertThat(broadcaster.acceptedVersion("k")).isZero();
@@ -469,66 +380,40 @@ class WorkerBroadcasterTest {
     assertThat(broadcaster.acceptedVersion("other")).isZero();
   }
 
-  /**
-   * The debounce cache keys on the decision type, so a HOT that arrives inside the 100 ms
-   * window of a previous HOT is elided. It still has to mark its version as accepted:
-   * otherwise an older COOL queued ahead of it — the flip-flop the dispatcher's drain can
-   * reorder — passes the supersede check and demotes a key the Worker has since re-promoted.
-   * The split then survives until the next promotion.
-   */
   @Test
   void broadcast_elidedDuplicate_shouldStillAdvanceTheVersionWatermark() {
     assertThat(broadcaster.send("flip", DecisionKind.HOT, 10L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
     );
-
-    // Same type inside the debounce window: nothing is sent, but version 12 is the
-    // decision this Worker now holds for the key.
     assertThat(broadcaster.send("flip", DecisionKind.HOT, 12L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.ELIDED
     );
-
-    // The older COOL is obsolete and must not reach the cluster.
-    assertThat(broadcaster.send("flip", DecisionKind.COOL, 11L, Long.MAX_VALUE))
-      .as("a COOL older than an accepted decision reports success without sending")
-      .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
+    assertThat(broadcaster.send("flip", DecisionKind.COOL, 11L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SUPERSEDED
+    );
 
     assertThat(sink.sent()).hasSize(1);
     assertThat(sink.only().decisionVersion()).isEqualTo(10L);
   }
 
-  /**
-   * A COOL with no accepted record is the only demotion signal a locally promoted App can receive,
-   * so it is sent; the send establishes the version watermark that orders a late HOT.
-   */
   @Test
   void aCoolWithoutAnAcceptedRecordIsSentAndEstablishesTheVersionWatermark() {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(4L);
-
-    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE))
-      .as("the stale HOT is below the COOL state the COOL established")
-      .isEqualTo(WorkerBroadcaster.Delivery.SUPERSEDED);
+    assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SUPERSEDED
+    );
 
     assertThat(sink.sent()).hasSize(1);
   }
 
-  /** The token-starved head's settled elision advances the same version watermark as the send path. */
   @Test
   void settledElidedCoolAdvancesTheWatermark() {
-    // The 100 ms debounce starts inside send(), so everything before the settlement must be warm:
-    // the first AssertJ assertion can take long enough to expire the window on a cold test JVM.
-    assertThat(0).isZero();
-    broadcaster.send("warmup", DecisionKind.COOL, 1L, Long.MAX_VALUE);
-    sink.sent().clear();
-
     assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(4L);
-
     assertThat(broadcaster.settleIfTerminal("k", DecisionKind.COOL, 5L, Long.MAX_VALUE, () -> true)).isEqualTo(
       WorkerBroadcaster.Delivery.ELIDED
     );
-
     assertThat(broadcaster.acceptedVersion("k")).isEqualTo(5L);
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SUPERSEDED
@@ -537,10 +422,6 @@ class WorkerBroadcasterTest {
     assertThat(sink.sent()).hasSize(1);
   }
 
-  /**
-   * A lost claim during settlement reports no outcome and touches neither the accepted record nor the
-   * meters: a submission that withdrew the head owns its terminal outcome.
-   */
   @Test
   void aLostClaimSettlesNothing() {
     assertThat(broadcaster.send("k", DecisionKind.COOL, 4L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
@@ -550,7 +431,6 @@ class WorkerBroadcasterTest {
     assertThat(sink.sent()).hasSize(1);
   }
 
-  /** Every funnel outcome, expiry included, is metered in this one place. */
   @Test
   void anExpiredDecisionIsMeteredByTheFunnel() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
@@ -564,10 +444,20 @@ class WorkerBroadcasterTest {
       );
 
       assertThat(
-        registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED).tag("type", "hot").counter().count()
+        registry
+          .get(WorkerDetectionMetrics.METRIC_DECISIONS)
+          .tag("kind", "hot")
+          .tag("outcome", "expired")
+          .functionCounter()
+          .count()
       ).isEqualTo(1.0d);
       assertThat(
-        registry.get(WorkerDetectionMetrics.METRIC_DECISIONS_EXPIRED).tag("type", "cool").counter().count()
+        registry
+          .get(WorkerDetectionMetrics.METRIC_DECISIONS)
+          .tag("kind", "cool")
+          .tag("outcome", "expired")
+          .functionCounter()
+          .count()
       ).isEqualTo(1.0d);
     } finally {
       registry.close();

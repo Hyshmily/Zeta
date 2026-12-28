@@ -17,19 +17,21 @@ package io.github.hyshmily.zeta.transport.wire;
 
 import static io.github.hyshmily.zeta.cache.CacheKeysPolicy.invalidCacheKey;
 
-import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.DecisionStamp;
+import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.heat.DecisionStamp;
+import io.github.hyshmily.zeta.heat.WorkerDecision;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
+import io.github.hyshmily.zeta.sync.SyncEvent;
+import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
-import io.github.hyshmily.zeta.sync.local.SyncEvent;
-import io.github.hyshmily.zeta.sync.local.SyncType;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
-import io.github.hyshmily.zeta.sync.worker.WorkerDecision;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
@@ -38,7 +40,7 @@ import org.jspecify.annotations.Nullable;
  * and hot snapshot.
  *
  * <p>Every frame starts with its {@link WireFrame#tag()} and the sender's application name, which is
- * a nullable string so an unlabelled sender stays decodable. A report's tenant, incarnation and
+ * non-nullable on report frames and nullable on other frames so unlabelled peers stay decodable. A report's tenant, incarnation and
  * staleness gates run inside the decoder from the frame's fixed header, before the entry count is
  * trusted and long before the keys and counts are allocated: a Worker that is disabled, restarted or
  * serving another application drops the batch without decoding a single key.
@@ -51,9 +53,15 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public final class WireCodec {
 
+  /** Maximum number of inner frames permitted in one {@link WireFrame#TAG_BATCH} bundle. */
+  public static final int MAX_BATCH_FRAMES = 128;
+
   /** Wire operation codes carried in decision frames; explicit values are independent of enum order. */
   private static final byte DECISION_WIRE_HOT = 1;
   private static final byte DECISION_WIRE_COOL = 2;
+
+  /** Bitmask flags carried in the trailing byte of heartbeat frames. */
+  private static final byte HEARTBEAT_FLAG_DRAINING = 1;
 
   /** Wire operation codes carried in sync frames; explicit values are independent of enum order. */
   private static final byte SYNC_WIRE_INVALIDATE = 1;
@@ -61,6 +69,7 @@ public final class WireCodec {
   private static final byte SYNC_WIRE_INVALIDATE_ALL = 3;
   private static final byte SYNC_WIRE_INVALIDATE_PREFIX = 4;
   private static final byte SYNC_WIRE_INVALIDATE_BATCH = 5;
+  private static final byte SYNC_WIRE_REFRESH_BATCH = 6;
 
   private WireCodec() {}
 
@@ -232,13 +241,13 @@ public final class WireCodec {
     if (invalidCacheKey(cacheKey) || reader.remaining() != 0) {
       return null;
     }
-    return new WorkerDecision(id, cacheKey, new DecisionStamp(version, nodeId, epoch, kind));
+    return new WorkerDecision(cacheKey, new DecisionStamp(version, nodeId, epoch, kind), id);
   }
 
   /**
    * Encodes one heartbeat.
    *
-   * <p>Layout: {@code [tag][appName][messageId][epoch][workerId]}.
+   * <p>Layout: {@code [tag][appName][messageId][epoch][workerId][flags]}.
    *
    * @param message the heartbeat
    * @return the frame
@@ -248,22 +257,24 @@ public final class WireCodec {
       1 +
         ByteWriter.encodedNullableStringSize(message.appName()) +
         Long.BYTES * 2 +
-        ByteWriter.encodedStringSize(message.workerId())
+        ByteWriter.encodedStringSize(message.workerId()) +
+        1
     );
     writer.writeByte(WireFrame.TAG_HEARTBEAT);
     writer.writeNullableString(message.appName());
     writer.writeLong(message.id());
     writer.writeLong(message.epoch());
     writer.writeString(message.workerId());
+    writer.writeByte(message.draining() ? HEARTBEAT_FLAG_DRAINING : (byte) 0);
     return new WireFrame(writer.takeBytes());
   }
 
   /**
-   * Decodes one heartbeat. A heartbeat without a Worker identity is dropped: an empty id would enter
-   * the health table and the hash ring as a Worker that cannot exist.
+   * Decodes one heartbeat. A heartbeat without a Worker identity, with a negative epoch, with
+   * unknown flag bits, or with trailing bytes is dropped.
    *
    * @param frame the heartbeat frame
-   * @return the heartbeat, or {@code null} when its Worker identity is missing
+   * @return the heartbeat, or {@code null} when the frame is invalid
    */
   public static @Nullable WorkerHeartbeatMessage decodeHeartbeat(WireFrame frame) {
     ByteReader reader = body(frame);
@@ -271,11 +282,12 @@ public final class WireCodec {
     long id = reader.readLong();
     long epoch = reader.readLong();
     String workerId = reader.readString();
+    byte flags = reader.readByte();
     // A negative epoch is not an incarnation this or any Worker could have minted; letting it into
     // the health table would make every same-node comparison treat the record as the newest.
-    return workerId.isBlank() || epoch < 0L || reader.remaining() != 0
+    return workerId.isBlank() || epoch < 0L || (flags & ~HEARTBEAT_FLAG_DRAINING) != 0 || reader.remaining() != 0
       ? null
-      : new WorkerHeartbeatMessage(id, workerId, epoch, appName);
+      : new WorkerHeartbeatMessage(id, workerId, epoch, appName, (flags & HEARTBEAT_FLAG_DRAINING) != 0);
   }
 
   /**
@@ -289,18 +301,7 @@ public final class WireCodec {
    */
   public static WireFrame encodeHotSnapshot(HotSnapshot snapshot) {
     int size = snapshot.entries().size();
-    int capacity =
-      1 +
-      ByteWriter.encodedNullableStringSize(snapshot.appName()) +
-      Long.BYTES * 3 +
-      ByteWriter.encodedStringSize(snapshot.workerId()) +
-      ByteWriter.varIntSize(snapshot.chunkIndex()) +
-      1 +
-      ByteWriter.varIntSize(size);
-    for (HotSnapshot.Entry entry : snapshot.entries()) {
-      capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
-    }
-    ByteWriter writer = new ByteWriter(capacity);
+    ByteWriter writer = newHotSnapshotWriter(snapshot, size);
     writer.writeByte(WireFrame.TAG_HOT_SNAPSHOT);
     writer.writeNullableString(snapshot.appName());
     writer.writeLong(snapshot.snapshotId());
@@ -315,6 +316,21 @@ public final class WireCodec {
       writer.writeLong(entry.version());
     }
     return new WireFrame(writer.takeBytes());
+  }
+
+  private static ByteWriter newHotSnapshotWriter(HotSnapshot snapshot, int size) {
+    int capacity =
+      1 +
+      ByteWriter.encodedNullableStringSize(snapshot.appName()) +
+      Long.BYTES * 3 +
+      ByteWriter.encodedStringSize(snapshot.workerId()) +
+      ByteWriter.varIntSize(snapshot.chunkIndex()) +
+      1 +
+      ByteWriter.varIntSize(size);
+    for (HotSnapshot.Entry entry : snapshot.entries()) {
+      capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
+    }
+    return new ByteWriter(capacity);
   }
 
   /**
@@ -396,11 +412,125 @@ public final class WireCodec {
   ) implements DecodedSync {}
 
   /**
-   * Per-key invalidations decomposed from one batch frame and the frame's highest stamp.
+   * Bundles {@code count} non-batch frames into one {@link WireFrame#TAG_BATCH} frame.
+   *
+   * <p>Layout: {@code [TAG_BATCH][count:varint]([len:varint][frameBytes])*count}.
+   *
+   * @param frames source array containing at least {@code count} non-null, non-batch frames
+   * @param count  number of frames to bundle, in {@code [1, MAX_BATCH_FRAMES]}
+   * @return the encoded bundle frame
+   * @throws IllegalArgumentException when {@code count} is out of range, an entry is a nested
+   *                                  {@link WireFrame#TAG_BATCH}, or the bundle exceeds
+   *                                  {@link WireFrame#MAX_FRAME_BYTES}
+   */
+  public static WireFrame encodeFrameBatch(WireFrame[] frames, int count) {
+    if (count <= 0 || count > MAX_BATCH_FRAMES || count > frames.length) {
+      throw new IllegalArgumentException("Invalid batch frame count: " + count);
+    }
+    ByteWriter writer = newBatchFrameWriter(frames, count);
+    writer.writeByte(WireFrame.TAG_BATCH);
+    writer.writeVarInt(count);
+    for (int i = 0; i < count; i++) {
+      byte[] raw = frames[i].bytes();
+      writer.writeVarInt(raw.length);
+      writer.writeBytes(raw);
+    }
+    return new WireFrame(writer.takeBytes());
+  }
+
+  private static ByteWriter newBatchFrameWriter(WireFrame[] frames, int count) {
+    long capacity = 1L + ByteWriter.varIntSize(count);
+    for (int i = 0; i < count; i++) {
+      WireFrame frame = Objects.requireNonNull(frames[i], "batch frame must not be null");
+      if (frame.tag() == WireFrame.TAG_BATCH) {
+        throw new IllegalArgumentException("Nested TAG_BATCH frame is forbidden");
+      }
+      int size = frame.size();
+      capacity += ByteWriter.varIntSize(size) + (long) size;
+      if (capacity > WireFrame.MAX_FRAME_BYTES) {
+        throw new IllegalArgumentException("Batch frame exceeds " + WireFrame.MAX_FRAME_BYTES + " bytes");
+      }
+    }
+    return new ByteWriter((int) capacity);
+  }
+
+  /**
+   * Validates and unpacks a {@link WireFrame#TAG_BATCH} frame, emitting inner frames to
+   * {@code consumer} only after every entry length, non-nesting rule, and exact payload consumption
+   * pass validation.
+   *
+   * @param batch    the bundle frame
+   * @param consumer receiver invoked in wire order for each validated inner frame
+   * @throws IllegalArgumentException when the tag, count, varint, entry length, nesting rule, or
+   *                                  trailing bytes are invalid
+   */
+  public static void decodeFrameBatch(WireFrame batch, Consumer<WireFrame> consumer) {
+    if (batch.tag() != WireFrame.TAG_BATCH) {
+      throw new IllegalArgumentException("Expected TAG_BATCH frame, got tag " + batch.tag());
+    }
+    byte[] bytes = batch.bytes();
+    long countState = readBatchVarInt(bytes, 1);
+    int pos = (int) (countState >>> 32);
+    int count = (int) countState;
+    int remaining = bytes.length - pos;
+    // Each entry occupies at least a one-byte length varint and a one-byte frame tag.
+    if (count <= 0 || count > MAX_BATCH_FRAMES || count > remaining / 2) {
+      throw new IllegalArgumentException("Malformed batch frame count: " + count);
+    }
+    long[] spans = new long[count];
+    for (int i = 0; i < count; i++) {
+      long lenState = readBatchVarInt(bytes, pos);
+      pos = (int) (lenState >>> 32);
+      int len = (int) lenState;
+      if (len <= 0 || len > bytes.length - pos) {
+        throw new IllegalArgumentException("Malformed batch entry length: " + len);
+      }
+      if (bytes[pos] == WireFrame.TAG_BATCH) {
+        throw new IllegalArgumentException("Nested TAG_BATCH frame is forbidden");
+      }
+      spans[i] = ((long) pos << 32) | (len & 0xFFFFFFFFL);
+      pos += len;
+    }
+    if (pos != bytes.length) {
+      throw new IllegalArgumentException("Trailing bytes in batch frame");
+    }
+    for (int i = 0; i < count; i++) {
+      long span = spans[i];
+      int start = (int) (span >>> 32);
+      int len = (int) span;
+      consumer.accept(new WireFrame(Arrays.copyOfRange(bytes, start, start + len)));
+    }
+  }
+
+  /**
+   * Reads an unsigned varint at {@code pos}, packing {@code (nextPos << 32) | (value & 0xFFFFFFFFL)}
+   * to avoid cursor allocation.
+   */
+  private static long readBatchVarInt(byte[] bytes, int pos) {
+    int result = 0;
+    for (int shift = 0; shift < Integer.SIZE; shift += 7) {
+      if (pos >= bytes.length) {
+        throw new IllegalArgumentException("Truncated varint in batch frame");
+      }
+      byte next = bytes[pos++];
+      if (shift == 28 && (next & 0xF0) != 0) {
+        throw new IllegalArgumentException("Malformed varint in batch frame");
+      }
+      result |= (next & 0x7F) << shift;
+      if ((next & 0x80) == 0) {
+        return ((long) pos << 32) | (result & 0xFFFFFFFFL);
+      }
+    }
+    throw new IllegalArgumentException("Malformed varint in batch frame");
+  }
+
+  /**
+   * Per-key operations decomposed from one batch frame and the frame's highest stamp.
    *
    * @param originInstance the publishing instance, or {@code null}
    * @param originNodeId   the publishing instance's data-version node id
-   * @param entries        non-empty list of per-key {@link SyncType#INVALIDATE} events
+   * @param entries        non-empty list of per-key {@link SyncType#INVALIDATE} or
+   *                       {@link SyncType#REFRESH} events
    * @param maxVersion     the highest entry version
    */
   public record BatchSync(
@@ -450,10 +580,10 @@ public final class WireCodec {
   }
 
   /**
-   * Encodes one multi-key invalidation.
+   * Encodes one multi-key invalidation batch.
    *
-   * <p>Layout: the sync head with the batch wire code ({@code 5}), then an entry count and
-   * per entry the key and its version.
+   * <p>Layout: the sync head with the invalidate-batch wire code ({@code 5}), then an entry count
+   * and per entry the key and its version.
    *
    * @param appName        the sender's tenant, or {@code null}
    * @param originInstance the publishing instance
@@ -469,12 +599,42 @@ public final class WireCodec {
     long id,
     List<SyncEntry> entries
   ) {
+    return encodeSyncBatch(appName, originInstance, originNodeId, SyncType.INVALIDATE, id, entries);
+  }
+
+  /**
+   * Encodes one multi-key {@link SyncType#INVALIDATE} or {@link SyncType#REFRESH} batch.
+   *
+   * <p>Layout: the sync head with the batch wire code ({@code 5} for invalidation, {@code 6} for
+   * refresh), then an entry count and per entry the key and its version.
+   *
+   * @param appName        the sender's tenant, or {@code null}
+   * @param originInstance the publishing instance
+   * @param originNodeId   the publisher's data-version node id
+   * @param batchType      either {@link SyncType#INVALIDATE} or {@link SyncType#REFRESH}
+   * @param id             the message trace id
+   * @param entries        the non-empty chunk, at most {@link SyncEntry#MAX_BATCH_ENTRIES} long
+   * @return the frame
+   */
+  public static WireFrame encodeSyncBatch(
+    @Nullable String appName,
+    String originInstance,
+    long originNodeId,
+    SyncType batchType,
+    long id,
+    List<SyncEntry> entries
+  ) {
+    byte wireCode = switch (batchType) {
+      case INVALIDATE -> SYNC_WIRE_INVALIDATE_BATCH;
+      case REFRESH -> SYNC_WIRE_REFRESH_BATCH;
+      default -> throw new IllegalArgumentException("Unsupported sync batch type: " + batchType);
+    };
     int capacity = syncHeadSize(appName, originInstance, originNodeId) + ByteWriter.varIntSize(entries.size());
     for (SyncEntry entry : entries) {
       capacity += ByteWriter.encodedStringSize(entry.key()) + Long.BYTES;
     }
     ByteWriter writer = new ByteWriter(capacity);
-    writeSyncHead(writer, appName, originInstance, originNodeId, SYNC_WIRE_INVALIDATE_BATCH, id);
+    writeSyncHead(writer, appName, originInstance, originNodeId, wireCode, id);
     writer.writeVarInt(entries.size());
     for (SyncEntry entry : entries) {
       writer.writeString(entry.key());
@@ -496,6 +656,74 @@ public final class WireCodec {
   }
 
   /**
+   * Encodes a nullable string field once for repeated byte-level comparisons against wire headers.
+   *
+   * @param value the text, or {@code null}
+   * @return the exact wire representation written by {@link ByteWriter#writeNullableString(String)}
+   */
+  public static byte[] encodedNullableString(@Nullable String value) {
+    ByteWriter writer = new ByteWriter(ByteWriter.encodedNullableStringSize(value));
+    writer.writeNullableString(value);
+    return writer.takeBytes();
+  }
+
+  /**
+   * Compares the tenant field of a sync frame directly against pre-encoded bytes without allocating.
+   *
+   * @param frame               the sync frame
+   * @param expectedTenantField bytes produced by {@link #encodedNullableString(String)}
+   * @return {@code true} when the encoded tenant prefix matches exactly
+   */
+  public static boolean matchesSyncTenant(WireFrame frame, byte[] expectedTenantField) {
+    byte[] bytes = frame.bytes();
+    int end = 1 + expectedTenantField.length;
+    return end <= bytes.length && Arrays.equals(bytes, 1, end, expectedTenantField, 0, expectedTenantField.length);
+  }
+
+  /**
+   * Reads a sync frame's origin instance after a matched tenant field, returning
+   * {@code peerInstanceId} without allocation when the wire bytes match its ASCII encoding.
+   *
+   * @param frame             the sync frame whose tenant field already matched
+   * @param tenantFieldLength byte length of the pre-encoded tenant field
+   * @param peerInstanceId    expected peer instance id from call metadata, or {@code null}
+   * @return the origin instance id, or {@code null} when the frame carries none
+   */
+  public static @Nullable String syncOriginInstance(
+    WireFrame frame,
+    int tenantFieldLength,
+    @Nullable String peerInstanceId
+  ) {
+    byte[] bytes = frame.bytes();
+    int originStart = 1 + tenantFieldLength;
+    if (originStart >= bytes.length) {
+      throw new IndexOutOfBoundsException("Truncated sync frame origin");
+    }
+    if (bytes[originStart] == 0) {
+      return null;
+    }
+    if (peerInstanceId != null && matchesAsciiNullableString(bytes, originStart, peerInstanceId)) {
+      return peerInstanceId;
+    }
+    return new ByteReader(bytes, originStart).readNullableString();
+  }
+
+  /** Zero-allocation match of a nullable ASCII wire string against an expected {@link String}. */
+  private static boolean matchesAsciiNullableString(byte[] bytes, int offset, String expected) {
+    int len = expected.length();
+    if (len >= 0x7F || offset + 1 + len > bytes.length || (bytes[offset] & 0xFF) != len + 1) {
+      return false;
+    }
+    for (int i = 0; i < len; i++) {
+      char c = expected.charAt(i);
+      if (c >= 0x80 || bytes[offset + 1 + i] != (byte) c) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * Reads only the two routing fields, for a relay that forwards the frame unchanged.
    *
    * @param frame the sync frame
@@ -510,7 +738,7 @@ public final class WireCodec {
    * Decodes one sync frame.
    *
    * <p>Applies the tenant gate and the self-origin drop before the operation is read, then decodes
-   * either the batch into per-key invalidations or the single operation, straight into the
+   * either the batch into per-key operations or the single operation, straight into the
    * {@link SyncEvent} the policy plane consumes. A batch whose declared count is out of range, whose
    * entries are all unusable, or which leaves bytes behind is rejected whole: a receiver that
    * disagrees with the sender about the entry count must not import part of a batch.
@@ -536,7 +764,10 @@ public final class WireCodec {
     long originNodeId = reader.readVarLong();
     byte wireCode = reader.readByte();
     if (wireCode == SYNC_WIRE_INVALIDATE_BATCH) {
-      return decodeBatch(reader, origin, originNodeId, reader.readLong());
+      return decodeBatch(reader, origin, originNodeId, reader.readLong(), SyncType.INVALIDATE);
+    }
+    if (wireCode == SYNC_WIRE_REFRESH_BATCH) {
+      return decodeBatch(reader, origin, originNodeId, reader.readLong(), SyncType.REFRESH);
     }
     SyncType type = syncTypeFromWire(wireCode);
     if (type == null) {
@@ -552,14 +783,15 @@ public final class WireCodec {
     if ((key != null && invalidCacheKey(key)) || reader.remaining() != 0) {
       return null;
     }
-    return new SingleSync(origin, originNodeId, new SyncEvent(id, key, type, version));
+    return new SingleSync(origin, originNodeId, new SyncEvent(key, type, version, id));
   }
 
   private static @Nullable DecodedSync decodeBatch(
     ByteReader reader,
     @Nullable String origin,
     long originNodeId,
-    long id
+    long id,
+    SyncType entryType
   ) {
     int count = reader.readVarInt();
     // Each entry costs a one-byte key length, an eight-byte version and at least a zero-byte key,
@@ -573,7 +805,7 @@ public final class WireCodec {
       String key = reader.readString();
       long version = reader.readLong();
       if (!invalidCacheKey(key) && version > 0L) {
-        entries.add(new SyncEvent(id, key, SyncType.INVALIDATE, version));
+        entries.add(new SyncEvent(key, entryType, version, id));
         maxVersion = Math.max(maxVersion, version);
       }
     }

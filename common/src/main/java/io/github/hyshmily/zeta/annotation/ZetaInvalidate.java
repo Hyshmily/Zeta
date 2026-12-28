@@ -15,7 +15,7 @@
  */
 package io.github.hyshmily.zeta.annotation;
 
-import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.InvalidatePolicy;
 import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Repeatable;
@@ -27,7 +27,7 @@ import java.lang.annotation.Target;
  * Declares "this call makes that key wrong" — the declarative form of
  * {@link io.github.hyshmily.zeta.Zeta#invalidate(String, InvalidatePolicy)},
  * {@link io.github.hyshmily.zeta.Zeta#invalidateAll(java.util.Collection, InvalidatePolicy)}, or
- * {@link io.github.hyshmily.zeta.Zeta#clearPrefix(String, InvalidatePolicy)}.
+ * {@link io.github.hyshmily.zeta.Zeta#invalidatePrefix(String, InvalidatePolicy)}.
  *
  * <p>
  * Nothing is stored and nothing is loaded: the entry is removed locally
@@ -36,18 +36,24 @@ import java.lang.annotation.Target;
  *
  * <p>
  * <b>Exactly one target.</b> A declaration removes one key ({@link #key()}), a batch of keys from
- * an array or {@code Iterable} ({@link #keys()}), or every key under a prefix ({@link #prefix()}).
+ * an array or {@code Iterable} ({@link #keys()}), or every key under a prefix ({@link #clearPrefix()}).
  * The three are strictly mutually exclusive — mapping to {@code invalidate}, {@code invalidateAll},
- * and {@code clearPrefix} — and a declaration that names none or more than one fails startup:
+ * and {@code invalidatePrefix} — and a declaration that names none or more than one fails startup:
  * "remove nothing" is never what an author meant, and letting it pass would leave a permanently
- * stale entry behind a declaration that looks correct.
+ * stale entry behind a declaration that looks correct. {@link #keyPrefix()} is not a fourth target
+ * form: it is a constant literal prepended to the key(s) resolved from {@link #key()} or
+ * {@link #keys()}, so a batch of bare ids can share one family prefix without a SpEL projection
+ * ({@code @ZetaInvalidate(keys = "#ids", keyPrefix = "users:")}). It is rejected together with
+ * {@link #clearPrefix()}, because a prefix sweep already names its family.
  *
  * <p>
  * <b>Key or prefix, never both.</b> A key is one entry's exact text ({@code "'users:' + #id"}), and
  * a prefix is the family it belongs to ({@code "'users:'"}). The prefix form is the annotation's
- * spelling of {@code clearPrefix}: it sweeps every key of the family, which is why it cannot also
- * name one key. A prefix that stops short of a separator sweeps more than the author may expect —
- * {@code "user"} collects {@code users:1} as well — so a family prefix should end with one.
+ * spelling of {@code invalidatePrefix}: it sweeps every key of the family, which is why it cannot
+ * also name one key. A prefix that stops short of a separator sweeps more than the author may
+ * expect — {@code "user"} collects {@code users:1} as well — so a family prefix should end with
+ * one. {@link #keyPrefix()} has the same text semantics: it is prepended verbatim, so
+ * {@code keyPrefix = "users:"} yields {@code users:42} from {@code key = "#id"}.
  *
  * <p>
  * <b>Ordering.</b> By default the removal runs after the body returns, so a
@@ -65,23 +71,29 @@ import java.lang.annotation.Target;
  * invalidation keyed by an id the body generated. A key that does not read
  * {@code #result} is resolved before the body when no condition is present, so a
  * null argument or evaluation failure surfaces before the business side effect;
- * a present condition gates key resolution and, in the after-the-body form, is
- * itself evaluated after the body.
+ * a present condition gates that removal's key resolution and, in the
+ * after-the-body form, is itself evaluated after the body.
  * {@code beforeInvocation = true}
  * resolves the key before the body runs, where {@code #result} does not exist.
  *
  * <p>
- * <b>A null result is evaluated by SpEL, not special-cased.</b> A key that
- * dereferences a null result — {@code #result.id} on a body that returned
- * {@code null} — fails at evaluation, after the body ran. A key that must
- * tolerate a nullable return writes {@code #result?.id}: safe navigation
- * yields {@code null}, and a null key is a no-op removal. A non-null result
+ * <b>A null key fails fast unless the key reads {@code #result}.</b> The rule is decided by the
+ * key expression, never by whether a {@link #condition()} is present. When a key expression does
+ * <b>not</b> reference {@code #result}, a {@code null} (or blank) resolved key throws
+ * {@link IllegalStateException} whenever the removal would actually run — that is, whenever the
+ * condition is absent or evaluates {@code true}; a {@code false} condition merely skips the removal
+ * as usual, and never turns a null-key mistake into a silent no-op.
+ * Only an expression that references {@code #result} (the post-body form) may resolve to
+ * {@code null} via safe navigation ({@code #result?.id}) and skip the removal; a non-null result
  * whose selected property is null also yields a null key and is skipped. An
  * expression that handles null itself
  * ({@code #result != null ? #result.id : #fallbackId})
- * runs unchanged and removes its fallback key. A key that a pre-body phase
- * resolves treats a null resolution as a configuration error; a post-body key
- * (result-dependent, or resolved after a condition) treats a null as a no-op.
+ * runs unchanged and removes its fallback key. A pre-body phase
+ * ({@code beforeInvocation = true}) never binds {@code #result}, so
+ * every key it resolves treats a null result as the fail-fast configuration error.
+ * Setting {@code immediate = true} without {@code beforeInvocation = true} still runs after the
+ * body (and may read {@code #result}), bypassing only active-transaction {@code afterCommit}
+ * deferral.
  *
  * <p>
  * <b>Repeatable.</b> A method may declare several invalidations, each with its
@@ -89,7 +101,9 @@ import java.lang.annotation.Target;
  * secondary index key. Removals are independent, so their execution order is
  * not a contract; two unrelated views must still declare the same list in the
  * same order to be recognized as one declaration. A read verb ({@link ZetaCached}) may not share
- * the method with an invalidation; a {@link ZetaPut} may.
+ * the method with an invalidation; a {@link ZetaPut} (itself repeatable through
+ * {@link ZetaPuts}) may. Each removal's own {@link #condition()} is the only guard that can skip
+ * it: a co-declared {@code @ZetaPut.condition()} gates only that write.
  *
  * <p>
  * <b>One read or write verb per method</b> — see {@link ZetaCached}.
@@ -100,7 +114,7 @@ import java.lang.annotation.Target;
  *   repository.rename(id, name);
  * }
  *
- * @ZetaInvalidate(prefix = "'users:'")
+ * @ZetaInvalidate(clearPrefix = "'users:'")
  * void importAll(List<User> users) {
  *   repository.insertAll(users);
  * }
@@ -135,20 +149,29 @@ public @interface ZetaInvalidate {
    * SpEL expression resolving the key to remove. The arguments are
    * bound as {@code #p0}/{@code #a0} and by parameter name; {@code #root.*} is
    * always bound, and {@code #result} is bound for the default
-   * after-the-body form (never for {@link #beforeInvocation()}). A key that
-   * does not read {@code #result} is resolved before the body when no
+   * after-the-body form (never when {@link #beforeInvocation()} is {@code true}). A key that does
+   * not read {@code #result} is resolved before the body when no
    * {@link #condition()} is present, so a null argument fails before the side
    * effect; a present condition gates key resolution and, in the after-the-body
-   * form, is itself evaluated after the body. Once a condition defers resolution
-   * past the body, a null key is a no-op removal rather than a pre-body failure.
+   * form, is itself evaluated after the body. Whenever a non-{@code #result}
+   * key resolves to {@code null} while its removal would run (condition absent
+   * or {@code true}), the call fails fast with {@link IllegalStateException} —
+   * a condition never flips a null key into a silent no-op. Only a key that
+   * references {@code #result} may safely navigate to {@code null} and skip.
    *
    * <p>Empty means "this declaration does not target one key", which is legal only when
-   * {@link #keys()} or {@link #prefix()} is declared instead ({@code key}, {@code keys}, and
-   * {@code prefix} are strictly mutually exclusive). A blank resolved key is a configuration error,
-   * exactly as on {@link ZetaCached#key()}.
+   * {@link #keys()} or {@link #clearPrefix()} is declared instead ({@code key}, {@code keys}, and
+   * {@code clearPrefix} are strictly mutually exclusive). A blank resolved key is a configuration error,
+   * exactly as on {@link ZetaCached#key()}. {@link #keyPrefix()} prepends its literal text to the
+   * resolved key.
+   *
+   * <p>The simple {@code "'users:' + #id"} shape fails with the null-key error when {@code #id} is
+   * {@code null} instead of concatenating {@code "users:null"}; declare
+   * {@code keyPrefix = "users:", key = "#id"} for the same key text without the concatenation
+   * footgun.
    *
    * @return the key expression, or empty when the declaration targets {@link #keys()} or
-   *         {@link #prefix()}
+   *         {@link #clearPrefix()}
    */
   String key() default "";
 
@@ -160,24 +183,27 @@ public @interface ZetaInvalidate {
    * under the same rules. It must resolve to an array or an {@link Iterable}; every non-null
    * element is converted to one key and removed in one engine batch call. An empty collection is a
    * no-op; more than 1024 distinct keys fails the call instead of building an unbounded key list. A
-   * top-level {@code null} fails when resolved before the body and is a no-op when resolved after
-   * it.
+   * top-level {@code null} fails whenever the removal runs unless the expression references
+   * {@code #result} (see the null-key rule above). {@link #keyPrefix()} is prepended to every
+   * resolved element.
    *
-   * <p>{@link #key()}, {@code keys}, and {@link #prefix()} are strictly mutually exclusive (mapping
-   * respectively to {@code invalidate}, {@code invalidateAll}, and {@code clearPrefix}).
+   * <p>{@link #key()}, {@code keys}, and {@link #clearPrefix()} are strictly mutually exclusive (mapping
+   * respectively to {@code invalidate}, {@code invalidateAll}, and {@code invalidatePrefix}).
    *
    * @return the keys expression, or empty when the declaration targets {@link #key()} or
-   *         {@link #prefix()}
+   *         {@link #clearPrefix()}
    */
   String keys() default "";
 
   /**
    * SpEL expression resolving the prefix whose whole family is removed — the declarative form of
-   * {@link io.github.hyshmily.zeta.Zeta#clearPrefix(String, InvalidatePolicy)}.
+   * {@link io.github.hyshmily.zeta.Zeta#invalidatePrefix(String, InvalidatePolicy)}.
    *
    * <p>The expression is evaluated in the same phase as a key of the same declaration and may read
-   * {@code #result} under the same rules. {@link #key()}, {@link #keys()}, and {@code prefix} are
-   * strictly mutually exclusive.
+   * {@code #result} under the same rules. {@link #key()}, {@link #keys()}, and {@code clearPrefix} are
+   * strictly mutually exclusive, and {@link #keyPrefix()} cannot be combined with this attribute
+   * (a prefix sweep already names its family; prepend any widening text to this expression
+   * instead).
    *
    * <p><b>Overlapping prefixes.</b> A flat key space has no delimiter discipline, so
    * {@code "'users:'"} also collects {@code users:vip:1} — which is what makes one clear of a wide
@@ -187,7 +213,23 @@ public @interface ZetaInvalidate {
    * @return the prefix expression, or empty when the declaration targets {@link #key()} or
    *         {@link #keys()}
    */
-  String prefix() default "";
+  String clearPrefix() default "";
+
+  /**
+   * Constant literal prefix prepended to every key resolved from {@link #key()} or
+   * {@link #keys()}, so a batch of bare ids can address one key family without a SpEL projection:
+   * {@code @ZetaInvalidate(keys = "#ids", keyPrefix = "users:")} removes {@code users:1},
+   * {@code users:2}, … The text is taken verbatim (no SpEL evaluation; {@code ${...}} placeholders
+   * are resolved like other attributes), and the resulting full key is validated as usual.
+   *
+   * <p>Empty (default) means no prefix. A non-empty value is allowed only with {@link #key()} or
+   * {@link #keys()} and is rejected at resolution when declared with {@link #clearPrefix()} or when the
+   * declaration names no target at all. A {@code #result}-dependent key that resolves to
+   * {@code null} is still skipped rather than turned into the bare prefix.
+   *
+   * @return the literal prefix to prepend, or empty for none
+   */
+  String keyPrefix() default "";
 
   /**
    * SpEL expression deciding whether this removal runs, evaluated in the same
@@ -215,6 +257,14 @@ public @interface ZetaInvalidate {
    * @return {@code true} to invalidate before invoking the method
    */
   boolean beforeInvocation() default false;
+
+  /**
+   * Whether to bypass active-transaction {@code afterCommit} deferral and execute immediately on
+   * the calling thread. Unlike {@link #beforeInvocation()}, this does not move the removal ahead
+   * of the method body or forbid {@code #result}. {@link #beforeInvocation()} {@code = true}
+   * implies {@code immediate = true}.
+   */
+  boolean immediate() default false;
 
   /**
    * Where the invalidation applies: {@link InvalidatePolicy.Scope#BOTH}

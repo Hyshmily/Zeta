@@ -1,0 +1,8 @@
+# WireCodec golden vector: bad-oversized-length (negative)
+# tag: 1 (TAG_REPORT)
+# payload: appName="order", id=1, timestamp=1700000000000, targetEpoch=17, size=100 (exceeds remaining/2)
+# expected: decodeReport throws IllegalArgumentException before invoking ReportGate
+
+01 05 6F 72 64 65 72 00 00 00 00 00 00 00 01 00
+00 01 8B CF E5 68 00 00 00 00 00 00 00 00 11 64
+01 6B 01

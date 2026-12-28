@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
@@ -28,6 +29,7 @@ import org.junit.jupiter.api.Test;
  * Tests for {@link CacheKeysPolicy}: key validity, collection filtering and log rendering. A key is
  * the caller's own string — nothing is prefixed, encoded or decoded.
  */
+@ZetaUnitTest
 class CacheKeysPolicyTest {
 
   @Test
@@ -101,20 +103,30 @@ class CacheKeysPolicyTest {
   }
 
   @Test
-  @DisplayName("distinctValidKeys drops invalid elements, collapses duplicates, and preserves first-seen order")
+  @DisplayName("distinctValidKeys collapses duplicates, preserves order, and rejects null or blank keys")
   void distinctValidKeys_shouldDropInvalidCollapseDuplicatesAndKeepOrder() {
-    assertThat(CacheKeysPolicy.distinctValidKeys(Arrays.asList("k1", null, " ", "k2", "k1", ""))).containsExactly(
-      "k1",
-      "k2"
+    assertThat(CacheKeysPolicy.distinctValidKeys(Arrays.asList("k1", "k2", "k1"))).containsExactly("k1", "k2");
+    assertThatThrownBy(() -> CacheKeysPolicy.distinctValidKeys(Arrays.asList("k1", null, "k2"))).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> CacheKeysPolicy.distinctValidKeys(Arrays.asList("k1", " ", "k2"))).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> CacheKeysPolicy.distinctValidKeys(Arrays.asList("k1", ""))).isInstanceOf(
+      IllegalArgumentException.class
     );
   }
 
   @Test
-  @DisplayName("distinctValidKeys handles singleton, empty, and all-invalid collections")
+  @DisplayName("distinctValidKeys handles singleton and empty collections and rejects all-invalid inputs")
   void distinctValidKeys_singletonEmptyAndAllInvalid() {
     assertThat(CacheKeysPolicy.distinctValidKeys(List.of("only"))).containsExactly("only");
-    assertThat(CacheKeysPolicy.distinctValidKeys(Arrays.asList((String) null))).isEmpty();
-    assertThat(CacheKeysPolicy.distinctValidKeys(Arrays.asList(null, "", "  "))).isEmpty();
+    assertThatThrownBy(() -> CacheKeysPolicy.distinctValidKeys(Arrays.asList((String) null))).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() -> CacheKeysPolicy.distinctValidKeys(Arrays.asList(null, "", "  "))).isInstanceOf(
+      IllegalArgumentException.class
+    );
     assertThat(CacheKeysPolicy.distinctValidKeys(List.of())).isEmpty();
   }
 

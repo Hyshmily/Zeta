@@ -15,24 +15,30 @@
  */
 package io.github.hyshmily.zeta.heat;
 
+import io.github.hyshmily.zeta.CacheLoader;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
-import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
 import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
+import io.github.hyshmily.zeta.policy.Ttl;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.concurrent.CompletionStage;
 import org.jspecify.annotations.Nullable;
 
 /**
  * The single admission path for every proactive async warming action — prewarm and resident
- * renewal — shared by {@link HotKeyContext} and {@code Zeta.Warm}.
+ * renewal — shared by {@link HotContext} and {@code Zeta.Warm}.
  *
  * <p><b>One gate order for every caller.</b> Both entry points apply the exact same cheapest-first
  * checks (global switch, loader presence, optional trigger, residency) and submit directly through
  * {@link HotKeyCache}, returning {@link WarmOutcome} constants on synchronous refusals so neither
  * plane can drift on gate order or outcome classification.
+ *
+ * <p><b>Who consults the trigger.</b> A decision-driven call ({@link HotContext#prewarm()}) passes
+ * the {@link HeatView} so the key's prewarm trigger gets its vote; a direct facade call
+ * ({@code zeta.warm().prewarm(key)}) passes {@code null} because the caller explicitly named the
+ * key. A caller-supplied loader always bypasses the trigger: the caller already decided to spend
+ * the load.
  */
 @Internal
 public final class WarmGate {
@@ -41,10 +47,16 @@ public final class WarmGate {
   private WarmGate() {}
 
   /**
-   * Admits and submits a cold prewarm through the key's resolved pattern loader and TTL contract.
+   * Admits and submits a cold prewarm through the key's resolved pattern loader and TTL baseline.
+   *
+   * <p>Gates run cheapest first: the live global switch ({@link WarmOutcome#DISABLED}), loader
+   * presence ({@link WarmOutcome#NO_LOADER}), an {@code OFF} prewarm trigger, residency
+   * ({@link WarmOutcome#ALREADY_RESIDENT}), and finally the heat signal the trigger accepts
+   * ({@link WarmOutcome#TRIGGER_REJECTED}). A refused request completes immediately with the
+   * cached outcome stage and never touches the source.
    *
    * @param key      the validated business key to warm
-   * @param policies the key policy registry
+   * @param policies the key policy store
    * @param cache    the L1 engine
    * @param heatView the heat query giving the prewarm trigger its vote, or {@code null} when the
    *                 caller named the key directly and bypasses the trigger
@@ -52,7 +64,7 @@ public final class WarmGate {
    */
   public static CompletionStage<WarmOutcome> prewarm(
     String key,
-    KeyPolicyRegistry policies,
+    KeyPolicyStore policies,
     HotKeyCache cache,
     @Nullable HeatView heatView
   ) {
@@ -60,7 +72,7 @@ public final class WarmGate {
       return WarmOutcome.DISABLED.stage();
     }
     ResolvedKeyPolicy policy = policies.resolve(key);
-    CacheLoader<String, Object> loader = policy.loader();
+    CacheLoader<Object> loader = policy.loader();
     if (loader == null) {
       return WarmOutcome.NO_LOADER.stage();
     }
@@ -78,18 +90,19 @@ public final class WarmGate {
 
   /**
    * Admits and submits a cold prewarm through a caller-supplied loader under the key's resolved
-   * TTL contract (its pattern declaration or the global default).
+   * TTL baseline (its pattern declaration or the global default). The prewarm trigger is
+   * deliberately not consulted: the caller already decided to spend the load.
    *
    * @param key      the validated business key to warm
    * @param loader   the validated caller loader
-   * @param policies the key policy registry
+   * @param policies the key policy store
    * @param cache    the L1 engine
-   * @return a stage carrying the terminal outcome
+   * @return a stage carrying the terminal outcome; a refusal completes immediately
    */
   public static CompletionStage<WarmOutcome> prewarm(
     String key,
-    CacheLoader<String, ?> loader,
-    KeyPolicyRegistry policies,
+    CacheLoader<?> loader,
+    KeyPolicyStore policies,
     HotKeyCache cache
   ) {
     if (!policies.isWarmEnabled()) {
@@ -98,24 +111,25 @@ public final class WarmGate {
     if (cache.hasLiveEntry(key)) {
       return WarmOutcome.ALREADY_RESIDENT.stage();
     }
-    TtlContract ttl = policies.resolveTtl(key);
+    Ttl ttl = policies.resolveTtl(key);
     return cache.warmAsync(key, erase(loader), ttl.hardTtlMs(), ttl.softTtlMs());
   }
 
   /**
    * Admits and submits an async resident renewal through the key's resolved pattern loader,
-   * re-arming the resident entry's own declared hard and soft lifetimes.
+   * re-arming the resident entry's own declared hard and soft lifetimes. Absent or hard-expired
+   * keys answer {@link WarmOutcome#ABSENT_OR_EXPIRED} without touching the source.
    *
    * @param key      the validated business key to renew
-   * @param policies the key policy registry
+   * @param policies the key policy store
    * @param cache    the L1 engine
-   * @return a stage carrying the terminal outcome
+   * @return a stage carrying the terminal outcome; a refusal completes immediately
    */
-  public static CompletionStage<WarmOutcome> renew(String key, KeyPolicyRegistry policies, HotKeyCache cache) {
+  public static CompletionStage<WarmOutcome> renew(String key, KeyPolicyStore policies, HotKeyCache cache) {
     if (!policies.isWarmEnabled()) {
       return WarmOutcome.DISABLED.stage();
     }
-    CacheLoader<String, Object> loader = policies.resolve(key).loader();
+    CacheLoader<Object> loader = policies.resolve(key).loader();
     if (loader == null) {
       return WarmOutcome.NO_LOADER.stage();
     }
@@ -128,14 +142,14 @@ public final class WarmGate {
    *
    * @param key      the validated business key to renew
    * @param loader   the validated caller loader
-   * @param policies the key policy registry
+   * @param policies the key policy store
    * @param cache    the L1 engine
-   * @return a stage carrying the terminal outcome
+   * @return a stage carrying the terminal outcome; a refusal completes immediately
    */
   public static CompletionStage<WarmOutcome> renew(
     String key,
-    CacheLoader<String, ?> loader,
-    KeyPolicyRegistry policies,
+    CacheLoader<?> loader,
+    KeyPolicyStore policies,
     HotKeyCache cache
   ) {
     if (!policies.isWarmEnabled()) {
@@ -144,20 +158,30 @@ public final class WarmGate {
     return renewResident(key, erase(loader), cache);
   }
 
-  private static CompletionStage<WarmOutcome> renewResident(
-    String key,
-    CacheLoader<String, Object> loader,
-    HotKeyCache cache
-  ) {
+  /**
+   * Shared renewal gate: answers {@link WarmOutcome#ABSENT_OR_EXPIRED} for a key with no servable
+   * resident (a renewal replaces residents, it never resurrects a key), otherwise submits the
+   * reload through the engine.
+   *
+   * @param key    the validated business key to renew
+   * @param loader the resolved or caller-supplied loader
+   * @param cache  the L1 engine
+   * @return a stage carrying the terminal outcome
+   */
+  private static CompletionStage<WarmOutcome> renewResident(String key, CacheLoader<Object> loader, HotKeyCache cache) {
     if (!cache.hasLiveEntry(key)) {
       return WarmOutcome.ABSENT_OR_EXPIRED.stage();
     }
     return cache.renewAsync(key, loader);
   }
 
-  /** Aligns a caller-typed loader with the L1 table's {@code Object} value type. */
+  /**
+   * Aligns a caller-typed loader with the L1 table's {@code Object} value type. Safe because the
+   * loader is only ever invoked for this key and its result is stored and read back as
+   * {@code Object} until the caller casts it.
+   */
   @SuppressWarnings("unchecked")
-  private static CacheLoader<String, Object> erase(CacheLoader<String, ?> loader) {
-    return (CacheLoader<String, Object>) loader;
+  private static CacheLoader<Object> erase(CacheLoader<?> loader) {
+    return (CacheLoader<Object>) loader;
   }
 }

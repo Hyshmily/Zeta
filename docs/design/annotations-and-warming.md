@@ -2,7 +2,7 @@
 
 [← Design Decisions Index](../design-decisions.md)
 
-Spring AOP cache annotations (`@ZetaCached`, `@ZetaPut`, `@ZetaInvalidate`), SpEL evaluation, key-policy resolution, and background warming (`common/annotation`, `common/scheduler`).
+Spring AOP cache annotations (`@ZetaCached`, `@ZetaPut` / `@ZetaPuts`, `@ZetaInvalidate`), SpEL evaluation, key-policy resolution, and background warming (`common/annotation`, `common/policy`, `common/scheduler`).
 
 ## Contents
 
@@ -17,13 +17,21 @@ Spring AOP cache annotations (`@ZetaCached`, `@ZetaPut`, `@ZetaInvalidate`), SpE
 
 ## Annotations
 
+**`WarmTrigger.INHERIT` vs `OFF` on `@ZetaCached`.** Using a boolean or overloading `OFF` as both
+"not specified" and "explicitly disable" prevented an annotation from vetoing a pattern or global
+warming policy. `WarmTrigger` (`INHERIT`, `OFF`, `LOCAL`, `CLUSTER`, `ANY`) separates leaving
+ownership to `ZetaKeyPolicyConfigurer` / `zeta.warm.overrides` / global defaults (`INHERIT`, the
+default) from explicitly disabling warming (`OFF`), and omitting `pattern` auto-derives it for
+invertible methods. Failure prevented: a method-level `OFF` silently being ignored when global or
+prefix warming is enabled. Owner: `ZetaCached`, `WarmTrigger`, `AnnotatedWarmLoader`.
+
 ### Verb model and refresh bypass
 
 **Three verbs, one annotation each; no Spring Cache abstraction.** `@ZetaCached`, `@ZetaPut` and
 `@ZetaInvalidate` are the declarative form of `get`, `put` and `invalidate`. They replaced a
 Spring Cache adapter — a `CacheManager`/`Cache` pair plus one advice implementing both Spring's
 operation model and six companion annotations (`@CacheTtl`, `@Intercept`, `@Fallback`, `@Preload`,
-`@Tag`, `@SkipSync`) — after the 2026-10 evaluation that narrowed the project's scope. The
+`@Tag`, `@SkipSync`) when narrowing the project's scope to the three cache verbs. The
 companion layer was not one feature but a second product: rate limiting and concurrency isolation
 (`@Intercept` with Bucket4j), exception-to-value degradation (`@Fallback`), a "preload" that
 inflated sketch counts instead of warming values (`@Preload`), and a tagging sugar equal to one
@@ -157,7 +165,7 @@ is removed as soon as the table is published, so the lock lives as long as the s
 the class. Owner: `PlanResolver.lookupOrScanPlanTable`, `PlanResolver.scanUnderLock`.
 
 **A failed scan publishes neither a plan table nor partial warm specs.** `buildPlansForGroups`
-collects every resolved method plan into a local map and every validated `@ZetaCached(warmPattern)`
+collects every resolved method plan into a local map and every validated `@ZetaCached(pattern)`
 spec into a local `List<WarmSpec>`, and `scanRoots` publishes them only after every group of that
 class has resolved: a later method's condition, key, TTL or warm-pattern failure used to leave an
 earlier method's plans or warm specs visible to a concurrent lookup, and nothing rolled them back.
@@ -410,6 +418,18 @@ unwrapped to the object the body should run on. When the target-class table miss
 tries the method's declaring-type table before giving up. Owner: `ZetaCacheInterceptor.resolveProxyPlan`,
 `PlanResolver.cachedTable`, `ProxySupport.unwrap`, `ProxySupport.targetClass`, `PlanResolver.lookupPlanForMethod`;
 `ZetaCacheInterceptor.ReadLoader.invokeTarget`.
+
+**Multi-hop proxy walks detect cycles lazily by object identity.** Both
+`ProxySupport.deepestSingletonTarget` and `ProxySupport.walk` guard against multi-hop `Advised`
+singleton-target cycles (`proxyA -> proxyB -> proxyA`). Previously both checked only
+`next == current` (a direct self-loop), so a two-or-more-hop cycle spun forever in the `while` loop
+during plan resolution, invocation, or refresh-bypass target matching. Both methods now allocate a
+`Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>())` only when the walk actually
+encounters a second `Advised` layer (zero allocation for plain targets and single-layer proxies),
+seed it with `candidate`, and terminate on `!seen.add(next)` — `deepestSingletonTarget` returns
+`null` (matching dynamic target sources) and `walk` returns `current` (the last non-cyclic proxy).
+Identity semantics avoid invoking arbitrary target `equals`/`hashCode` methods while inspecting AOP
+chains. Owner: `ProxySupport.deepestSingletonTarget`, `ProxySupport.walk`.
 
 **A repository hit answers from the proxy view's table without allocating a `ResolvedInvocation`.**
 A Spring Data call is the one steady shape whose receiver cannot answer it: `getThis()` is
@@ -816,14 +836,14 @@ the TTL negative/range guard and the AST inspection are validations a framework 
 
 The removed machinery and its replacement:
 
-| Removed                                                     | Replaced by                                                                                      | Failure mode accepted                                                                                                                                              |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `InvocationArguments` (288 lines)                           | `ParameterBindings.pack`/`varargsTail`/`adaptArgument`/`snapshot`                                | None: the varargs/erased-array shapes are still adapted for `Method.invoke` and `#pN`; the cycle-preserving snapshot keeps its `IdentityHashMap`.                  |
-| `TargetMethodResolver` (337 lines)                          | `PlanResolver.targetMethod` + `findErasedMethod`, memoized per resolver                          | None: the reflective target is resolved once per `(method, target class)`; a second resolver re-resolves it.                                                       |
-| `CacheFailure`/`CacheFailurePolicy`/`CacheVerb` (199 lines) | `log.warn` in `ZetaCacheInterceptor.store` and `ZetaCacheInterceptor.applyInvalidationAfterBody` | A committed write or an after-body removal logs and returns; a failed before-body removal still throws. No pluggable failure policy.                               |
-| SpEL constant-boolean `condition`/`unless` check            | runtime coercion in `CompiledExpression.evalAdmission` / `evalVeto`                              | A non-boolean constant condition/unless coerces at evaluation time instead of failing startup (AST variable, function and mutation checks stay in `AstInspector`). |
-| typed key body + its decoder (`DefaultKey`, `KeyEncoding`)  | `CachePlan.stringifyKey`: `String` verbatim, any other scalar by `String.valueOf`                | `Long 42` and `Integer 42` share one entry; a container result is refused; the caller owns the text.                                                               |
-| final-method startup check (`requireInterceptable`)         | Spring's proxy limitation, documented                                                            | A `final` method on a concrete class is not interceptable by CGLIB; the annotation is inert.                                                                       |
+| Removed                                                     | Replaced by                                                                                               | Failure mode accepted                                                                                                                                                                 |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvocationArguments` (288 lines)                           | `ParameterBindings.pack`/`varargsTail`/`adaptArgument`/`snapshot`                                         | None: the varargs/erased-array shapes are still adapted for `Method.invoke` and `#pN`; the cycle-preserving snapshot keeps its `IdentityHashMap`.                                     |
+| `TargetMethodResolver` (337 lines)                          | `PlanResolver.targetMethod` + `findErasedMethod`, memoized per resolver                                   | None: the reflective target is resolved once per `(method, target class)`; a second resolver re-resolves it.                                                                          |
+| `CacheFailure`/`CacheFailurePolicy`/`CacheVerb` (199 lines) | `TaskErrors.report` in `ZetaCacheInterceptor.store` and `ZetaCacheInterceptor.applyInvalidationAfterBody` | A committed write or an after-body removal reports through `ZetaErrorListener` (or logs at WARN) and returns; a failed before-body removal still throws. No pluggable failure policy. |
+| SpEL constant-boolean `condition`/`unless` check            | runtime coercion in `CompiledExpression.evalAdmission` / `evalVeto`                                       | A non-boolean constant condition/unless coerces at evaluation time instead of failing startup (AST variable, function and mutation checks stay in `AstInspector`).                    |
+| typed key body + its decoder (`DefaultKey`, `KeyEncoding`)  | `CachePlan.stringifyKey`: `String` verbatim, any other scalar by `String.valueOf`                         | `Long 42` and `Integer 42` share one entry; a container result is refused; the caller owns the text.                                                                                  |
+| final-method startup check (`requireInterceptable`)         | Spring's proxy limitation, documented                                                                     | A `final` method on a concrete class is not interceptable by CGLIB; the annotation is inert.                                                                                          |
 
 Owner: `PlanResolver`, `CachePlan`, `ZetaCacheInterceptor`, `ParameterBindings`,
 `CompiledExpression`, `CachePlan.stringifyKey`.
@@ -835,7 +855,7 @@ Owner: `PlanResolver`, `CachePlan`, `ZetaCacheInterceptor`, `ParameterBindings`,
 in any other Spring expression because an annotation attribute is a compile-time constant written
 by the same developer who writes the method body. The external-input boundary is the `${...}`
 placeholder layer, which resolves to plain text (TTL literals, keywords, durations, or
-`warmPattern` text) and never reaches SpEL. Expressions remain strictly read-only — `AstInspector`
+`pattern` text) and never reaches SpEL. Expressions remain strictly read-only — `AstInspector`
 rejects `#fn(...)` and mutations (`=`, `++`, `--`), and `setVariable` throws — and `#root`
 deliberately omits the `Method` object (`target`, `targetClass`, `methodName`, `args` only).
 `ClassNameAccessor` (targeting `Class.class` specifically, placed ahead of
@@ -884,8 +904,8 @@ Caffeine's `getIfPresent` would serve it. Its `report` flag and the partial read
 its caller — the interceptor — keeps its own miss / full-path ownership. Owner: `Zeta`,
 `HotKeyCache.getIfFresh`.
 
-**The cache-only request read is a distinct verb, never a `get` overload.** `lookup(key, report)`
-and `lookupAll(keys, report)` (with a `report = true` default overload) are the public cache-aside
+**The cache-only request read is a distinct verb, never a `get` overload.** `getIfPresent(key, report)`
+and `getAllPresent(keys, report)` (with a `report = true` default overload) are the public cache-aside
 request read: a fresh resident is served and counted exactly like a `get` hit (`requestHits` plus
 an access record; `report` controls only entry into the Worker reporting plane, and the hit stays on
 the table's normal read path so real traffic feeds L1 recency), and every absent, hard-expired,
@@ -901,21 +921,21 @@ partial counting (this counts one outcome per distinct key, including misses), s
 (a soft-expired entry is a miss here, never served stale without a refresh) and ambiguous policy
 semantics (no `GetPolicy`, so no default `SOFT_REFRESH` hole and no write-time TTL pretending to be
 read-time). The double-count trap remains a caller contract, documented and tested: a `null` from
-`lookup` is the caller's cue to load and `put`, not to call `get` on the same key. Owner:
-`Zeta.lookup`, `Zeta.lookupAll`, `DefaultZeta`, `HotKeyCache.lookup`, `HotKeyCache.lookupAll`.
+`getIfPresent` is the caller's cue to load and `put`, not to call `get` on the same key. Owner:
+`Zeta.getIfPresent`, `Zeta.getAllPresent`, `DefaultZeta`, `HotKeyCache.getIfPresent`, `HotKeyCache.getAllPresent`.
 
 **Reads declare no TTL: lifetime is decided when the entry is created.** An explicit `put` /
 `@ZetaPut` declares hard and soft lifetimes through `PutPolicy`; an implicit fill (a read-through
 miss, an absent-key refresh, a prewarm, a cold peer `REFRESH`) uses the declaring read plan's static
-`TtlDeclaration` when it declared one, else the key's pattern `TtlContract`, else the live global
-`zeta.local.hard-ttl-ms` / `soft-ttl-ms`. `GetPolicy` is now `(stalePolicy, report,
+`TtlDeclaration` when it declared one, else the key's pattern `Ttl`, else the live global
+`zeta.cache.hard-ttl` with a disabled soft window. `GetPolicy` is now `(stalePolicy, report,
 callerRunsLoader)` only. `@ZetaCached`'s `hardTtl`/`softTtl` are static plan-time declarations: an
 expression reading invocation arguments/`#root`/a bean fails startup, and when the method declares
-`warmPattern` the folded declaration is registered as that pattern's `TtlContract` so read fill,
+`pattern` the folded declaration is registered as that pattern's `Ttl` so read fill,
 prewarm, refresh and renewal agree. Soft refresh and value-only refresh preserve the resident's
-stored soft/hard durations; the explicit-duration `prewarm`/`prewarmAll`/`HotKeyContext.prewarm`
+stored soft/hard durations; the explicit-duration `prewarm`/`prewarmAll`/`HotContext.prewarm`
 overloads are gone and use the same pattern contract. Per-value TTL (a value that carries its own
-expiry) is cache-aside: `lookup` allows loading and `put(PutPolicy.ofTtl(...))`; a per-class TTL
+expiry) is cache-aside: `getIfPresent` allows loading and `put(PutPolicy.of(Ttl))` / `put(PutPolicy.hardTtl(Duration))`; a per-class TTL
 encodes the class in the key prefix and declares one pattern TTL (or uses `@ZetaPut`). The previous
 shape carried two lazy `LongSupplier` TTLs on `GetPolicy`, evaluated only when a read created or
 rebuilt an entry, so the same key lived under whichever caller won the miss (a concurrent
@@ -931,10 +951,10 @@ would treat a caller-precomputed value as a load result: the pre-read stamp is a
 starts, so a value computed before a concurrent invalidation would be stamped newer and resurrect
 past it; a captured supplier also renews the same stale value under default `SOFT_REFRESH`, and
 SingleFlight silently discards every other caller's value. Callers own values through `put` (or
-`lookup` + load + `put`); sources that must be loaded belong inside the loader so SingleFlight, the
+`getIfPresent` + load + `put`); sources that must be loaded belong inside the loader so SingleFlight, the
 pre-read stamp and refresh stay valid. Owner: `GetPolicy`, `HotKeyCache`,
 `TtlDeclaration`, `CachePlan`, `PlanResolver`, `ZetaCacheInterceptor`, `AnnotatedWarmLoader`,
-`WarmGate`, `Zeta`, `DefaultZeta`, `HotKeyContext`.
+`WarmGate`, `Zeta`, `DefaultZeta`, `HotContext`.
 
 **The batch read honours the same thread affinity.** `DefaultZeta.getAll` forwards the caller's
 `GetPolicy` instance directly to `HotKeyCache.getAll` without rebuilding it (`GetPolicy.create` was
@@ -1119,14 +1139,16 @@ one that reads it resolves after the return — `key = "#result.id"` is the gene
 always resolves after the body because it decides whether that value is stored. TTLs are evaluated
 when the write happens, after the result is non-null, not vetoed, and the resolved key is non-null.
 `sync` decides whether the write converges across instances (fire-and-forget value-less invalidation,
-TTL-bounded); the default is `false`, matching `PutPolicy.defaults()`. A permanent hard TTL can be
+TTL-bounded); the default is `true`, matching `PutPolicy.defaults()`, while `sync = false` is local-only. A permanent hard TTL can be
 synced (`@ZetaPut(hardTtl = "permanent", sync = true)`): peers receive a value-less `INVALIDATE` and
-drop their copy rather than pinning a permanent value shipped over the wire. A `@ZetaPut` method may
+drop their copy rather than pinning a permanent value shipped over the wire. `@ZetaPut` is repeatable (wrapped in `@ZetaPuts` and flattened into writes executed in declaration order), and a `@ZetaPut` method may
 also carry one or more `@ZetaInvalidate` declarations to evict dependent keys or prefixes in the
-same call: if the write's `condition` fails, neither the store nor its attached invalidations run;
-otherwise pre-invocation invalidations run before `proceed()`, the store runs after the return, and
-post-body invalidations still run even if the store fails (with multiple failures combined via
-suppressed exceptions).
+same call: each write's `condition` gates only that store's key resolution and put, never a
+co-declared removal; pre-invocation invalidations run before `proceed()`, the store runs after the
+return, and post-body invalidations still run even if the store fails. Every store and removal is
+attempted independently; a transient store or after-body invalidation failure is reported through
+`ZetaErrorListener` (or logged at WARN by `TaskErrors`) so the committed business result is
+returned, while a declaration/configuration rejection still propagates.
 
 **Invalidation attributes.** `beforeInvocation` decides the ordering; `scope` decides the blast
 radius (`LOCAL`, `REMOTE`, `BOTH`). The interceptor maps them to one prebuilt
@@ -1143,14 +1165,17 @@ yields a null key, which is a no-op removal. A non-null result whose selected pr
 yields a null key and is skipped. An expression that handles null itself
 (`#result != null ? #result.id : #fallbackId`) still runs and can remove its fallback key. A key
 resolved before the body must not be null: that is a configuration error, because failing then
-still precedes the business side effect. A key resolved after the body — whether it reads
-`#result` or was gated by a condition — treats a null key, and a `keys` collection that is null
-or empty, as no removal: the side effect has already committed, so a null argument must not turn a
-successful call into an error.
+still precedes the business side effect. The same fail-fast rule applies whenever a removal would
+run: a key expression that does not read `#result` throws on a `null` or blank resolved key even
+after the body returned and even when gated by a `condition` (a `false` condition skips it as
+usual). Only a `#result`-referencing after-the-body target may navigate to `null` and skip as a
+no-op; a `keys` collection that is `null` or empty behaves the same way per that target rule.
 
-**`condition` is an admission guard, evaluated in the operation's phase.** A read or write evaluates
-it before the body, so `#result` is unavailable; a false result runs the body without touching the
-cache or resolving the key. An invalidation evaluates it in the same phase as the removal: before
+**`condition` is an admission guard, evaluated in the operation's phase.** A read evaluates it
+before the body, so `#result` is unavailable; a false result runs the body without touching the
+cache or resolving the key. On a multi-store write each declaration evaluates its own `condition`
+before the body and a false result gates only that store, leaving other stores and co-declared
+removals to their own guards. An invalidation evaluates it in the same phase as the removal: before
 the body when `beforeInvocation = true`, after the return otherwise, where `#result` is the unwrapped
 domain value. The rule is what lets `condition = "#id != null"` skip a cache whose default key
 rejects a null argument, without weakening the key contract. A `null` result is treated as `false`
@@ -1228,15 +1253,16 @@ removal's, is logged at WARN and swallowed, because the business write already c
 engine failure must not turn it into a 500. A pre-invocation removal/clear failure is rethrown,
 because continuing the body would write with a cache that could not be invalidated and widen the
 dirty-read window. Caller/configuration errors are not cache-side failures: an unencodable/negative
-dynamic TTL or a Worker-only `ZetaModeException` is rethrown by `ZetaCacheInterceptor.store` (the
-removed policy logged them at WARN and returned, telling the caller a write succeeded while the
-facade refused it). An after-body removal splits by cause, not by phase: a transient engine failure
-leaves the committed business result standing, while `IllegalArgumentException` and
-`ZetaModeException` are rethrown exactly as `@ZetaPut` rethrows them. A declaration that can never
-run — a `scope = REMOTE` invalidation in a local-only deployment — used to be logged and skipped,
-so the caller saw success, the entry stayed stale for its whole TTL, and `beforeInvocation = true`
-on the same method threw: one annotation shape had two contracts for the same configuration error.
-Owner: `ZetaCacheInterceptor.write`, `ZetaCacheInterceptor.store`, `CachePlan.Write.policy`,
+dynamic TTL or an invalid scope declaration (`IllegalArgumentException`) is rethrown by
+`ZetaCacheInterceptor.store` (the removed policy logged them at WARN and returned, telling the caller
+a write succeeded while the facade refused it). An after-body removal splits by cause, not by phase: a
+transient engine failure is reported through `ZetaErrorListener` (via `TaskErrors`) and leaves the
+committed business result standing, while `IllegalArgumentException` is rethrown exactly as `@ZetaPut`
+rethrows it. A declaration that can never run — a `scope = REMOTE` invalidation in a local-only
+deployment — used to be logged and skipped, so the caller saw success, the entry stayed stale for its
+whole TTL, and `beforeInvocation = true` on the same method threw: one annotation shape had two
+contracts for the same configuration error.
+Owner: `ZetaCacheInterceptor.write`, `ZetaCacheInterceptor.store`, `CachePlan.Write.Store.policy`,
 `ZetaCacheInterceptor.applyInvalidationAfterBody`, `ZetaCacheInterceptor.invalidate`.
 
 **The advisor holds only the plan source, never the facade.** `ZetaCacheAdvisor` extends
@@ -1278,8 +1304,8 @@ Owner: `ZetaCacheInterceptor`, `ZetaEvaluationContext`, `CompiledExpression`, `C
 **A key pattern is a literal prefix or one exact key, and nothing else is legal.** `KeyPattern.parse`
 accepts `"users:*"` (prefix: `key.startsWith("users:")`) and `"home_banner"` (exact:
 `key.equals(pattern)`). A bare `"*"`, a `*` anywhere but the last character, and a blank pattern
-throw `IllegalArgumentException` while the declaration is read — from a `ZetaWarmConfigurer` and
-from `zeta.local.warm.overrides` alike, because both spell the same rule. Failure it prevents:
+throw `IllegalArgumentException` while the declaration is read — from a `ZetaKeyPolicyConfigurer` and
+from `zeta.warm.overrides` alike, because both spell the same rule. Failure it prevents:
 `"users:*:profile"` is Glob, which this matcher does not implement, so accepting it would register a
 rule that never fires — an operator's emergency `prewarm: OFF` would look applied while the family
 kept warming, and the only evidence would be a source-load graph. A bare `"*"` reads as "every key"
@@ -1288,7 +1314,7 @@ that means "all" would govern almost nothing. Both fail at parse time with the p
 message. Owner: `KeyPattern.parse`, `KeyPolicyRegistry`.
 
 **Settlement is exact match, then the longest matching prefix, then the global default — one rule
-on every plane.** `KeyPolicyRegistry.resolve` probes an exact-key index first (O(1)), walks the
+on every plane.** `KeyPolicyStore.resolve` probes an exact-key index first (O(1)), walks the
 prefix rules longest-literal-first and takes the first `startsWith` hit, then falls back to
 `defaultPolicy()`. Longest wins because flat prefixes nest: `"users:"` is a prefix of `"users:vip:"`,
 so both rules match `users:vip:1`. Failure it prevents: a first-declared or first-scanned match
@@ -1296,7 +1322,7 @@ would let a broad `"users:*"` govern the VIP family, so a narrower rule an opera
 would never take effect — wrong TTL and wrong loader, with no error anywhere. The exact index is not
 an optimisation of the same question: it is what lets a key declared as `"home_banner"` win without
 lengthening every other key's scan, and it is why the scan array holds prefix rules only. Owner:
-`KeyPolicyRegistry.resolve`, `KeyPolicyRegistry.defaultPolicy`.
+`KeyPolicyStore.resolve`, `KeyPolicyStore.defaultPolicy`.
 
 **Each dimension has its own precedence — YAML override, then the Java registration, then the
 nearest wider prefix, then the global default — and freeze resolves parents first.** The dimensions
@@ -1310,12 +1336,12 @@ snapshot's `activeKeepWarm` and `activeLocalPrewarm` aggregates, and YAML overri
 registered patterns alongside prefixes and fallback-loader patterns. Failure it prevents: (1) a YAML
 `"users:vip:*": prewarm: OFF` that declares nothing else would be a pattern with no loader, failing
 at freeze, and a one-off `"home_banner"` naming only a TTL would silently revert to
-`zeta.local.hard-ttl-ms`; (2) aggregating only prefix patterns left an exact-only deployment
+`zeta.cache.hard-ttl`; (2) aggregating only prefix patterns left an exact-only deployment
 (`"home_banner"`) with `activeKeepWarm == false`, short-circuiting `resolveForKeepWarm` to `null`
 so the exact key never renewed; (3) checking only `declaredPrefixes` caused YAML overrides targeting
 a registered exact pattern to fail startup as "unknown pattern"; (4) tying equal literals in
 `PARENTS_FIRST` made exact `"users:"` inheritance from prefix `"users:*"` order-dependent. Owner:
-`KeyPolicyRegistry.validateAndFreeze`, `KeyPolicyRegistry.nearestParent`.
+`KeyPolicyStore.validateAndFreeze`, `KeyPolicyStore.nearestParent`.
 
 **`resolveForKeepWarm` runs the whole lookup before it judges the trigger.** With
 `"users:*": keepWarm: ANY` and `"users:vip:*": keepWarm: OFF`, scanning only the keep-warm-active
@@ -1327,18 +1353,18 @@ keeps warm at all (`activeKeepWarm` false), no answer can be yes, so it returns 
 lookup. The shipped shape could scan only the active prefixes because encoded prefixes were
 mutually exclusive — a key belonged to at most one of them, so no inactive child could shadow an
 active parent. Flat prefixes nest, which turns that scan from a filter into a leak. Owner:
-`KeyPolicyRegistry.resolveForKeepWarm`, `KeyPolicyRegistry.resolve`.
+`KeyPolicyStore.resolveForKeepWarm`, `KeyPolicyStore.resolve`.
 
 **An enabled trigger needs a loader.** Global prewarm and
 keep-warm default to `OFF`, and registering a loader does not opt a pattern into spending background
 loads: `prewarm`, `keepWarm` and `softTtl` are independent, so a soft-TTL edit can never switch
 renewal on. Freeze rejects a pattern that enables either trigger without a loader (its own,
-inherited, the deployment-wide fallback or an annotated `warmPattern` loader), naming the pattern
+inherited, the deployment-wide fallback or an annotated `pattern` loader), naming the pattern
 and the source of the declaration. YAML may change the activation of a pattern the
 application registered (exact or prefix), one a wider declared prefix covers, or one the fallback
 loader serves; it never declares a loader or a TTL, and an override naming a pattern nothing
 declares fails startup, because an emergency stop must not be silently swallowed by a typo. Owner:
-`KeyPolicyRegistry.validateAndFreeze`, `TtlContract`.
+`KeyPolicyStore.validateAndFreeze`, `Ttl`.
 
 **The frozen snapshot is one immutable value, and the diagnostic view reads the same one.**
 `validateAndFreeze()` publishes the resolved policies, the default and the keep-warm aggregates
@@ -1353,33 +1379,35 @@ warmed while the published snapshot never contained it. The view names both stri
 domains, and `resolve("users")` is a well-formed bare key, so a namespace parser answered `null` and
 the registry returned the global default: an operator diagnosing a namespace that declared 30s and
 `CLUSTER` saw 5 minutes and `OFF`, with no exception and no log line. Owner:
-`KeyPolicyRegistry.validateAndFreeze`, `KeyPolicyRegistry.assertNotFrozen`, `KeyPolicyView`.
+`KeyPolicyStore.validateAndFreeze`, `KeyPolicyStore.assertNotFrozen`, `KeyPolicyView`.
 
-**One pattern declares at most one loader and one static TTL, and `ZetaWarmConfigurer` is the one
+**One pattern declares at most one loader and one static TTL, and `ZetaKeyPolicyConfigurer` is the one
 programmatic entry.** A second loader for a pattern is a second owner, not a merge: whichever
 declaration won would be invisible at call time. Repeated identical declarations are idempotent and a
 conflicting pair throws at registration with the pattern in the message.
-`WarmRegistry.pattern("users:*", rule -> ...)` passes a scoped `KeyRegistration` (`prewarm`,
-`keepWarm`, `warm`, `disableWarm`, `ttl`, `ttlPermanent`, `loader(CacheLoader<String, ?>)`,
-`loader(Supplier<?>)`, `suffixLoader(CacheLoader<String, ?>)`) into the configuring lambda,
+`KeyPolicyRegistry.pattern("users:*", rule -> ...)` passes a scoped `KeyRegistration` (`prewarm`,
+`keepWarm`, `warm`, `disableWarm`, `ttl`, `ttlPermanent`, `loader(CacheLoader<?>)`,
+`loader(Supplier<?>)`, `suffixLoader(CacheLoader<?>)`) into the configuring lambda,
 publishes on normal exit, and seals the builder in `finally` so escaped references cannot mutate
 afterward. Because `CacheLoader` is a `@FunctionalInterface`, plain lambdas
 (`key -> repo.load(key)`), method references, and full loaders bind through one method with nothing
 to decode and no scalar type to lock, while `suffixLoader` strips the pattern's literal prefix.
-Implicit `@Bean CacheLoader<String, Object>` auto-wiring (`deploymentLoader` / `clusterLoader`) is
+Implicit `@Bean CacheLoader<Object>` auto-wiring (`deploymentLoader` / `clusterLoader`) is
 gone: any unrelated `CacheLoader` bean in the Spring context previously hijacked peer `REFRESH` and
 cold fallback loads (or made `ObjectProvider` resolution ambiguous); deployment-wide fallback loading
-must be declared explicitly via `WarmRegistry.fallbackLoader(CacheLoader<String, ?>)`. Prewarm,
+must be declared explicitly via `KeyPolicyRegistry.fallbackLoader(CacheLoader<?>)`. Prewarm,
 keep-warm, `zeta.refresh(key)`, and peer `REFRESH` all resolve the same loader.
-Owner: `KeyPolicyRegistry.registerProgrammaticPattern`, `ZetaWarmConfigurer`, `WarmRegistry`,
-`DefaultWarmRegistry`.
+Owner: `KeyPolicyStore.registerProgrammaticPattern`, `ZetaKeyPolicyConfigurer`, `KeyPolicyRegistry`,
+`DefaultKeyPolicyRegistry`.
 
-**`@ZetaCached.warmPattern` opts a method into background loading without inferring patterns or
-carrying triggers.** `@ZetaCached`, `@ZetaPut` and `@ZetaInvalidate` carry no `namespace`, no
-`prewarm`, no `keepWarm` and no `selfWarmLoader`: triggers and pattern TTLs belong to
-`ZetaWarmConfigurer` and `zeta.local.warm.overrides` (`@ZetaCached(warmPattern, hardTtl, softTtl)`
-registers its static lifetime as the pattern contract), so there is never a second trigger owner
-drifting against YAML. When a method explicitly declares `warmPattern`, `PlanResolver` validates
+**`@ZetaCached.pattern` opts a method into background loading without inferring patterns.**
+`@ZetaCached`, `@ZetaPut` and `@ZetaInvalidate` carry no `namespace` and no `selfWarmLoader`:
+`@ZetaCached(pattern, hardTtl, softTtl)` registers its static lifetime as the pattern contract, and
+optional non-`INHERIT` `prewarm` / `keepWarm` triggers register as that pattern's programmatic
+triggers (`WarmTrigger.INHERIT` leaves ownership to `ZetaKeyPolicyConfigurer`, `zeta.warm.overrides`,
+or the global default; `WarmTrigger.OFF` explicitly disables warming; `zeta.warm.overrides` always
+wins; omitting `pattern` with a non-`INHERIT` trigger auto-derives it when the key shape is
+invertible and fails startup otherwise). When a method explicitly declares `pattern`, `PlanResolver` validates
 invertibility at startup across two distinct probes from `AnnotatedWarmLoader.probeValues` (rejecting
 constant keys on prefix patterns, case-folding/lossy expressions, non-reversible `Number` subclasses
 such as `AtomicInteger`, and enums whose `toString()` differs from `name()`), and `AnnotatedWarmLoader.decode`
@@ -1390,37 +1418,46 @@ loader failures on JDK proxies) while publishing a class's `WarmSpec`s atomicall
 failed scan cannot leak earlier methods' specs. Owner: `PlanResolver`, `AnnotatedWarmLoader`,
 `WarmLoaderBinder`, `ZetaCached`.
 
-**One warm startup order.** `ZetaAutoConfiguration.warmRegistryFinalizer` runs the configurers,
-invokes `WarmLoaderBinder` beans (including `AnnotatedWarmLoader`), freezes the registry, and
+**One warm startup order.** `ZetaAutoConfiguration.zetaPolicyFinalizer` runs the configurers,
+invokes `WarmLoaderBinder` beans (including `AnnotatedWarmLoader`), freezes the policy store, and
 only then attaches `KeepWarm` to the cache, access counter and detector. Two independent
 `SmartInitializingSingleton` beans previously ran in registration order, so the renewal scheduler
-could observe the registry before the freeze and a task armed against an unfrozen policy could be
+could observe the store before the freeze and a task armed against an unfrozen policy could be
 cancelled by the first resolution after it. One initializer makes the order a property of the code
 instead of a bean-definition detail, and it is the same reason the downlink planes open from a
 lifecycle callback (see [Transport](transport-and-reporting.md#transport)): nothing may consume a policy before the freeze. Owner:
-`ZetaAutoConfiguration.warmRegistryFinalizer`, `WarmRegistry`.
+`ZetaAutoConfiguration.zetaPolicyFinalizer`, `KeyPolicyStore`.
 
 **What the shipped shape did.** A physical key was `<length>:<name>[<body>]`: `CacheKeysPolicy`
 parsed the length-prefixed name and the body marker, and the policy table was keyed by the resulting
 physical prefix. Encoding a namespace made its letter set reserved (`:` and U+0000 could not appear
 in a name), made two namespaces prefix-free — which is what let a keep-warm fast path scan only
 active prefixes and what made the wider-prefix watermark merge a defensive branch — and made every
-annotation declaration publish a `TtlContract` plus two triggers through `NamespacePolicyRegistry`
+annotation declaration publish a `Ttl` plus two triggers through `NamespacePolicyRegistry`
 at plan time. All of it is withdrawn together: with the encoding went the parser, the reserved
 alphabet, the prefix-free assumption and the annotation contract, and each of those assumptions is
 recorded as the failure it produced beside the mechanism that replaced it. The envelope's own
 justification is recorded once under [Ruled out](ruled-out.md).
 
-Owner: `KeyPattern`, `KeyPolicyRegistry`, `ResolvedKeyPolicy`, `KeyPolicyView`, `TtlContract`,
-`WarmRegistry`,
-`ZetaWarmConfigurer`, `ZetaAutoConfiguration.warmRegistryFinalizer`, `KeepWarm`,
+Owner: `KeyPattern`, `KeyPolicyRegistry`, `KeyPolicyStore`, `ResolvedKeyPolicy`, `KeyPolicyView`, `Ttl`,
+`ZetaKeyPolicyConfigurer`, `ZetaAutoConfiguration.zetaPolicyFinalizer`, `KeepWarm`,
 `CircuitBreakerRegistry`.
 
-**`HotKeyContext` prewarm uses pattern contracts, and the combinator reports its arming.** Explicit-duration
+**Keep-warm renewals disperse backward with one-sided jitter.** `KeepWarm.planRenewal` preserves a
+safety lead `lead = max(leadFloor, min(leadMax, window / 8))` (where `leadMax = min(30s, window / 4)`
+and `leadFloor = min(1s, leadMax)`) and then subtracts a uniform random offset in
+`[0, min(floor(window * keepWarmJitter), max(0, window - lead - 200ms))]` (controlled by
+`zeta.warm.keep-warm-jitter`, default `0.15`, validated finite in `[0.0, 0.5]`; clamped to at least
+`200ms`, with `0.0` disabling jitter deterministically). Failure prevented: a simultaneous DB refresh
+spike when many hot keys share the same TTL or receive the same `HOT` broadcast burst and plan
+identical renewal instants right at `window - lead`. Owner: `KeepWarm.planRenewal`,
+`ZetaWarmProperties`.
+
+**`HotContext` prewarm uses pattern contracts, and the combinator reports its arming.** Explicit-duration
 and raw-`long` `prewarm` forms were removed so every prewarm stores under the key's pattern
-`TtlContract` (three `prewarm` overloads remain: `prewarm()`, `prewarm(CacheLoader)`, and
+`Ttl` (three `prewarm` overloads remain: `prewarm()`, `prewarm(CacheLoader)`, and
 `prewarm(Supplier)`). `prewarmAndArmKeepWarm()` returned a `CompletionStage<WarmOutcome>` that could
 not say whether the renewal was armed — the load can succeed while arming is refused (trigger, warm
 switch, budget, no scheduler) — so its Javadoc had to disclaim the limitation and a handler had to
-re-derive the gates. It now answers `HotKeyContext.WarmArmOutcome(outcome, keepWarmArmed)`. Owner:
-`HotKeyContext`, `HotKeyContextFactory`, `HotKeyContext.WarmArmOutcome`.
+re-derive the gates. It now answers `HotContext.WarmArmOutcome(outcome, keepWarmArmed)`. Owner:
+`HotContext`, `DefaultHeatContextFactory`, `HotContext.WarmArmOutcome`.

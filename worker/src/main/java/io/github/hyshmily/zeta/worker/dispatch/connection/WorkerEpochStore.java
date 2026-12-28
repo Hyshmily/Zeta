@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.ReentrantLock;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -61,6 +62,9 @@ public final class WorkerEpochStore {
    * so a lock held on its old inode would not serialize a process that opens the new file.
    */
   private static final String LOCK_SUFFIX = ".lock";
+
+  /** Serializes epoch file I/O within this JVM without pinning virtual threads. */
+  private static final ReentrantLock FILE_LOCK = new ReentrantLock();
 
   private WorkerEpochStore() {}
 
@@ -108,7 +112,8 @@ public final class WorkerEpochStore {
   public static long initEpoch(String workerId, @Nullable Path epochFile) {
     long floor = System.currentTimeMillis() * 1000L;
     Path path = (epochFile != null ? epochFile : defaultEpochFile(workerId)).toAbsolutePath().normalize();
-    synchronized (WorkerEpochStore.class) {
+    FILE_LOCK.lock();
+    try {
       Path parent = path.getParent();
       if (parent == null) {
         // A filesystem root is not an epoch file, and there is no directory to create or rename
@@ -143,6 +148,8 @@ public final class WorkerEpochStore {
       } catch (Exception e) {
         return fallbackEpoch(floor, path, "read/write", e);
       }
+    } finally {
+      FILE_LOCK.unlock();
     }
   }
 
@@ -182,7 +189,9 @@ public final class WorkerEpochStore {
         ByteBuffer buffer = ByteBuffer.allocate(EPOCH_BYTES).putLong(epoch);
         buffer.flip();
         while (buffer.hasRemaining()) {
-          channel.write(buffer);
+          if (channel.write(buffer) <= 0) {
+            throw new IOException("Short write to epoch file " + temp);
+          }
         }
         channel.force(true);
       }

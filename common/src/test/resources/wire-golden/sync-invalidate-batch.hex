@@ -1,0 +1,10 @@
+# WireCodec golden vector: sync-invalidate-batch (positive)
+# format: versionless tagged frame (WireFrame v1 layout)
+# tag: 2 (TAG_SYNC), wireCode: 5 (INVALIDATE_BATCH)
+# payload: appName="order", originInstance="inst-1", originNodeId=7,
+#          id=15, count=2, [("a", 7), ("b", 9)]
+# expected: BatchSync(origin="inst-1", originNodeId=7, entries=[INVALIDATE "a"@7, INVALIDATE "b"@9], maxVersion=9)
+
+02 06 6F 72 64 65 72 07 69 6E 73 74 2D 31 07 05
+00 00 00 00 00 00 00 0F 02 01 61 00 00 00 00 00
+00 00 07 01 62 00 00 00 00 00 00 00 09

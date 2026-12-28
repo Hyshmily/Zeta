@@ -17,10 +17,10 @@ package io.github.hyshmily.zeta.worker.detection;
 
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
+import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
-import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
 
 /**
  * The detection entry point: window first, rules only when the sum is worth resolving.
@@ -43,8 +43,8 @@ import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
 public class DetectionPipeline {
 
   private final SlidingWindowDetector detector;
-  private final DecisionDispatcher dispatcher;
   private final HotKeyRegistry registry;
+  private final DecisionSink dispatcher;
   private final RuleResolver rules;
 
   private final long retentionMs;
@@ -65,7 +65,7 @@ public class DetectionPipeline {
     SlidingWindowDetector detector,
     RuleResolver rules,
     HotKeyRegistry registry,
-    DecisionDispatcher dispatcher,
+    DecisionSink dispatcher,
     long retentionMs,
     boolean enabled
   ) {
@@ -87,6 +87,11 @@ public class DetectionPipeline {
     return detector.sliceIndex(nowMs);
   }
 
+  /** Captures the active rule-resolution view once per report batch. */
+  public RuleResolver.View snapshotView() {
+    return rules.current();
+  }
+
   /**
    * Feeds one reported count with the batch's precomputed window slice.
    *
@@ -102,26 +107,62 @@ public class DetectionPipeline {
    * @param nowSlice the slice sampled once for the whole batch
    */
   public void onReport(String key, long count, long nowSlice) {
+    onReport(rules.current(), key, count, nowSlice);
+  }
+
+  /**
+   * Feeds one reported count against a batch-captured {@link RuleResolver.View} and precomputed
+   * window slice, eliminating per-key volatile view reads and duplicate exact-rule lookups.
+   */
+  public void onReport(RuleResolver.View view, String key, long count, long nowSlice) {
+    if (!view.hasShareRules() && !view.hasSurgeRules()) {
+      if (registry.isHot(key)) {
+        // The count still feeds the cool-down window; the sum is re-read under the key lock when
+        // the cooling check runs, so computing it here would only be discarded.
+        detector.recordCountAtSlice(key, count, nowSlice);
+        return;
+      }
+
+      // The window sum never exceeds the batch that just entered it, so the maximum only repairs
+      // the two paths that drop the add: a refused admission at the tracked-key cap and a write
+      // that arrived after its slice had slid out of the window.
+      RuleBinding exact = view.exactRule(key);
+      long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, exact != null), count);
+      // Effective EXACT rules are indexed before the floor so a low EXACT threshold cannot pull
+      // every warm key into the match cache.
+      RuleBinding binding = view.resolveIfEligible(key, sum, exact);
+      if (binding == null) {
+        return;
+      }
+      promote(key, binding);
+      return;
+    }
+
+    RuleBinding binding = view.resolveBinding(key);
+    if (binding.hasShare()) {
+      // Count every report (including already-hot and single-hit keys) in the rule's traffic total.
+      binding.recordTraffic(nowSlice, count);
+    }
+    double baseline = binding.hasSurge() ? binding.recordSurge(key, nowSlice, count) : 0.0d;
     if (registry.isHot(key)) {
-      // The count still feeds the cool-down window; the sum is re-read under the key
-      // lock when the cooling check runs,
-      // so computing it here would only be discarded.
       detector.recordCountAtSlice(key, count, nowSlice);
       return;
     }
 
-    // The window sum never exceeds the batch that just entered it, so the maximum only repairs the
-    // two paths that drop the add: a refused admission at the tracked-key cap and a write that
-    // arrived after its slice had slid out of the window. A batch that clears the threshold on its
-    // own is traffic the Worker has already observed; losing it because a cold-key flood filled the
-    // table would blind the one key the table exists to find.
-    long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice), count);
-    // Effective EXACT rules are indexed before the floor so a low EXACT threshold cannot pull every
-    // warm key into the match cache.
-    RuleBinding binding = rules.resolveIfEligible(key, sum);
-    if (binding == null) {
+    boolean bypassGate = binding.rule().type() == MatchType.EXACT;
+    long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, bypassGate), count);
+    if (sum < binding.rule().hotCount()) {
       return;
     }
+    long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
+    if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
+      return;
+    }
+    binding.recordMatch();
+    promote(key, binding);
+  }
+
+  private void promote(String key, RuleBinding binding) {
     HE promoted = registry.promote(key, binding);
     if (promoted != null) {
       // From here the dispatcher owns delivery and returns the seat if the HOT is refused, dropped

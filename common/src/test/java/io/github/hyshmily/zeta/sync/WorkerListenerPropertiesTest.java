@@ -17,29 +17,19 @@ package io.github.hyshmily.zeta.sync;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.sync.worker.WorkerListenerProperties;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
-/** Tests for {@link WorkerListenerProperties} verifying its default configuration values. */
+/** Tests for {@link DecisionProperties} defaults and internal constants. */
+@ZetaUnitTest
 class WorkerListenerPropertiesTest {
 
-  /**
-   * Verifies that WorkerListenerProperties initializes with expected default values.
-   */
   @Test
-  void shouldHaveDefaultValues() {
-    WorkerListenerProperties props = new WorkerListenerProperties();
-    assertThat(props.isEnabled()).isFalse();
-    assertThat(props.getJitterMs()).isEqualTo(50);
-  }
-
-  /**
-   * Verifies all remaining default values.
-   */
-  @Test
-  void shouldHaveAllDefaultValues() {
-    WorkerListenerProperties props = new WorkerListenerProperties();
-    assertThat(props.getSchedulerPoolSize()).isEqualTo(4);
-    assertThat(props.getMaxPendingUnits()).isEqualTo(200_000);
+  void shouldHaveDefaultValuesAndConstants() {
+    DecisionProperties props = new DecisionProperties();
+    assertThat(props.getEnabled()).isNull();
+    assertThat(props.jitterMillis()).isEqualTo(50L);
+    assertThat(DecisionProperties.SCHEDULER_POOL_SIZE).isEqualTo(4);
+    assertThat(DecisionProperties.MAX_PENDING_UNITS).isEqualTo(200_000);
   }
 }

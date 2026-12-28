@@ -1,0 +1,10 @@
+# WireCodec golden vector: sync-invalidate-prefix (positive)
+# format: versionless tagged frame (WireFrame v1 layout)
+# tag: 2 (TAG_SYNC), wireCode: 4 (INVALIDATE_PREFIX)
+# payload: appName="order", originInstance="inst-1", originNodeId=7,
+#          id=14, version=8, key="users:"
+# expected: SingleSync(origin="inst-1", originNodeId=7, SyncEvent(14, "users:", INVALIDATE_PREFIX, 8))
+
+02 06 6F 72 64 65 72 07 69 6E 73 74 2D 31 07 04
+00 00 00 00 00 00 00 0E 00 00 00 00 00 00 00 08
+06 75 73 65 72 73 3A

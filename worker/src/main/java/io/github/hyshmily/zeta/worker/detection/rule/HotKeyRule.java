@@ -45,6 +45,10 @@ import org.jspecify.annotations.Nullable;
  * @param checkIntervalMs LOW_QPS re-check period, or the fixed HOT lifetime for EXPIRE
  * @param regex           compiled {@code pattern} for {@link MatchType#REGEX} (compiled in the
  *                        constructor when {@code null}), or {@code null} for non-regex matchers
+ * @param hotShare        minimum relative traffic share in {@code (0.0, 1.0]} required alongside
+ *                        {@code hotCount}; {@code 0.0} disables share mode
+ * @param surgeRatio      minimum ratio against the key's prior EWMA window baseline ({@code > 1.0})
+ *                        required alongside {@code hotCount}; {@code 0.0} disables surge mode
  */
 public record HotKeyRule(
   String id,
@@ -56,8 +60,43 @@ public record HotKeyRule(
   long coolCount,
   long lowQpsForMs,
   long checkIntervalMs,
-  @Nullable Pattern regex
+  @Nullable Pattern regex,
+  double hotShare,
+  double surgeRatio
 ) implements Comparable<HotKeyRule> {
+  /** Creates a static-threshold rule ({@code hotShare == 0.0, surgeRatio == 0.0}). */
+  public HotKeyRule(
+    String id,
+    MatchType type,
+    String pattern,
+    int priority,
+    int order,
+    long hotCount,
+    long coolCount,
+    long lowQpsForMs,
+    long checkIntervalMs,
+    @Nullable Pattern regex
+  ) {
+    this(id, type, pattern, priority, order, hotCount, coolCount, lowQpsForMs, checkIntervalMs, regex, 0.0d, 0.0d);
+  }
+
+  /** Creates a rule without surge gating ({@code surgeRatio == 0.0}). */
+  public HotKeyRule(
+    String id,
+    MatchType type,
+    String pattern,
+    int priority,
+    int order,
+    long hotCount,
+    long coolCount,
+    long lowQpsForMs,
+    long checkIntervalMs,
+    @Nullable Pattern regex,
+    double hotShare
+  ) {
+    this(id, type, pattern, priority, order, hotCount, coolCount, lowQpsForMs, checkIntervalMs, regex, hotShare, 0.0d);
+  }
+
   /**
    * Precedence order: priority descending, match specificity ascending, pattern length descending,
    * then configuration declaration order ascending.
@@ -103,6 +142,22 @@ public record HotKeyRule(
     if (coolCount == 0L && lowQpsForMs != 0L) {
       throw new IllegalArgumentException("rule '" + id + "' encodes COOL_FOR_EXPIRE but carries a low-QPS duration");
     }
+    if (!Double.isFinite(hotShare) || hotShare < 0.0d || hotShare > 1.0d) {
+      throw new IllegalArgumentException("rule '" + id + "' has invalid hotShare: " + hotShare);
+    }
+    if (hotShare == 0.0d) {
+      // Canonicalize -0.0 to +0.0 so equals/hashCode match numeric zero.
+      hotShare = 0.0d;
+    }
+    if (type == MatchType.EXACT && hotShare > 0.0d) {
+      throw new IllegalArgumentException("rule '" + id + "' cannot set hotShare on an exact rule");
+    }
+    if (!Double.isFinite(surgeRatio) || (surgeRatio != 0.0d && surgeRatio <= 1.0d)) {
+      throw new IllegalArgumentException("rule '" + id + "' has invalid surgeRatio: " + surgeRatio);
+    }
+    if (surgeRatio == 0.0d) {
+      surgeRatio = 0.0d;
+    }
     switch (type) {
       case REGEX -> {
         // Reuse a pre-compiled Pattern from configuration validation when supplied; compile here
@@ -127,6 +182,53 @@ public record HotKeyRule(
   /** Returns {@code true} if {@code windowSum} meets or exceeds {@link #hotCount()}. */
   public boolean eligible(long windowSum) {
     return windowSum >= hotCount;
+  }
+
+  /**
+   * Returns {@code true} if {@code windowSum} clears {@link #hotCount()} and, when enabled,
+   * {@code ruleTotal * hotShare}.
+   */
+  public boolean eligible(long windowSum, long ruleTotal) {
+    return eligible(windowSum, ruleTotal, 0.0d);
+  }
+
+  /**
+   * Returns {@code true} if {@code windowSum} clears {@link #hotCount()}, {@code ruleTotal *
+   * hotShare} when share mode is enabled, and {@code baseline * surgeRatio} when surge mode is
+   * enabled.
+   */
+  public boolean eligible(long windowSum, long ruleTotal, double baseline) {
+    return (
+      windowSum >= hotCount &&
+      (hotShare <= 0.0d || (double) windowSum >= (double) ruleTotal * hotShare) &&
+      (surgeRatio <= 0.0d || (double) windowSum >= baseline * surgeRatio)
+    );
+  }
+
+  /** Returns {@code true} when relative traffic-share gating is enabled. */
+  public boolean hasShare() {
+    return hotShare > 0.0d;
+  }
+
+  /** Returns {@code true} when EWMA baseline surge gating is enabled. */
+  public boolean hasSurge() {
+    return surgeRatio > 0.0d;
+  }
+
+  /** Returns the derived cool-down share proportional to {@code coolCount / hotCount}, or {@code 0.0}. */
+  public double coolShare() {
+    return hotShare > 0.0d && coolCount > 0L ? (hotShare * (double) coolCount) / (double) hotCount : 0.0d;
+  }
+
+  /**
+   * Returns {@code true} if a LOW_QPS key sits below either {@link #coolCount()} or, in share mode
+   * with positive rule traffic, {@code ruleTotal * coolShare()}.
+   */
+  public boolean belowCoolBand(long windowSum, long ruleTotal) {
+    return (
+      windowSum < coolCount ||
+      (hotShare > 0.0d && ruleTotal > 0L && (double) windowSum < (double) ruleTotal * coolShare())
+    );
   }
 
   /** Returns {@code true} if this rule cools on a fixed lifetime rather than a low-QPS dwell. */
@@ -174,6 +276,8 @@ public record HotKeyRule(
    * (excluding {@code order}, which is already encoded by the ordered list in {@link RuleSet}).
    */
   String definition() {
+    String share = hasShare() ? "share:" + hotShare : "static";
+    String surge = hasSurge() ? "surge:" + surgeRatio : "no-surge";
     return String.join(
       "|",
       id.length() + ":" + id,
@@ -181,7 +285,9 @@ public record HotKeyRule(
       pattern.length() + ":" + pattern,
       Integer.toString(priority),
       Long.toString(hotCount),
-      describeCool()
+      describeCool(),
+      share,
+      surge
     );
   }
 
@@ -216,6 +322,8 @@ public record HotKeyRule(
         coolCount == that.coolCount &&
         lowQpsForMs == that.lowQpsForMs &&
         checkIntervalMs == that.checkIntervalMs &&
+        Double.compare(hotShare, that.hotShare) == 0 &&
+        Double.compare(surgeRatio, that.surgeRatio) == 0 &&
         type == that.type &&
         id.equals(that.id) &&
         pattern.equals(that.pattern))
@@ -234,6 +342,8 @@ public record HotKeyRule(
     result = 31 * result + Long.hashCode(coolCount);
     result = 31 * result + Long.hashCode(lowQpsForMs);
     result = 31 * result + Long.hashCode(checkIntervalMs);
+    result = 31 * result + Double.hashCode(hotShare);
+    result = 31 * result + Double.hashCode(surgeRatio);
     return result;
   }
 }

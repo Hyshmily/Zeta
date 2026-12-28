@@ -16,8 +16,8 @@
 package io.github.hyshmily.zeta.cache.cachesupport.lifecycle;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
-import io.github.hyshmily.zeta.cache.EntryView;
+import io.github.hyshmily.zeta.EntryView;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -45,14 +45,20 @@ public final class TtlPolicy {
   /** Upper cap on the random jitter bound so {@code bound + 1} never overflows {@code long}. */
   private static final long MAX_JITTER_MS = Long.MAX_VALUE / 2;
 
-  private final ZetaProperties ttlConfig;
+  /** Maximum magnitude representable in a packed TTL field. */
+  public static final long TTL_MAGNITUDE_MAX = CacheEntry.TTL_MAGNITUDE_MAX;
+
+  /** Maximum finite TTL duration representable in {@link CacheEntry}'s packed storage. */
+  public static final long TTL_MAX_MS = CacheEntry.TTL_MAX_MS;
+
+  private final ZetaCacheProperties ttlConfig;
 
   /**
    * Creates a TTL policy backed by live configuration properties.
    *
-   * @param ttlConfig the live configuration supplying global TTL and jitter defaults
+   * @param ttlConfig the live cache properties supplying global TTL and jitter defaults
    */
-  public TtlPolicy(ZetaProperties ttlConfig) {
+  public TtlPolicy(ZetaCacheProperties ttlConfig) {
     this.ttlConfig = ttlConfig;
   }
 
@@ -82,7 +88,7 @@ public final class TtlPolicy {
   /**
    * Whether the entry is servable now: present and not past its hard deadline. The null-safe pair
    * every plane needs before renewing, snapshotting or keeping a resident; {@link
-   * io.github.hyshmily.zeta.cache.EntryView#isLive} is the snapshot-side form of the same rule.
+   * EntryView#isLive} is the snapshot-side form of the same rule.
    *
    * @param entry the resident entry, or {@code null} for an absent key
    * @return whether the entry is servable
@@ -149,8 +155,8 @@ public final class TtlPolicy {
       return null;
     }
     return new EntryView(
-      entry.getValue(),
-      entry.getDataVersion(),
+      entry.value(),
+      entry.dataVersion(),
       entry.getSoftExpireAtMs(),
       entry.getHardExpireAtMs(),
       isSoftExpired(entry, now),
@@ -176,20 +182,7 @@ public final class TtlPolicy {
    * @return the positive default hard TTL in milliseconds
    */
   public long effectiveHardTtlMs() {
-    return ttlConfig.getHardTtlMs();
-  }
-
-  /**
-   * Resolves a per-call hard TTL override against this policy's configured default.
-   *
-   * @param hardTtlMs the declared hard TTL in milliseconds ({@code 0} inherits the default)
-   * @return the resolved hard TTL in milliseconds
-   * @throws IllegalArgumentException when {@code hardTtlMs} is negative: a hard TTL has no disabled
-   *                                  state, so the soft window's {@code -1} sentinel is not a value
-   *                                  this role can carry
-   */
-  public long resolveHardTtl(long hardTtlMs) {
-    return resolveHardTtl(hardTtlMs, effectiveHardTtlMs());
+    return ttlConfig.resolvedHardTtlMs();
   }
 
   /**
@@ -212,26 +205,6 @@ public final class TtlPolicy {
       );
     }
     return declared > 0L ? declared : configured;
-  }
-
-  /**
-   * Returns the configured default soft TTL in milliseconds.
-   *
-   * @return the default soft TTL in milliseconds, or {@code 0} when soft expiry is disabled
-   */
-  public long effectiveSoftTtlMs() {
-    return ttlConfig.getSoftTtlMs();
-  }
-
-  /**
-   * Resolves a per-call soft TTL override against this policy's configured default.
-   *
-   * @param softTtlMs the declared soft TTL in milliseconds ({@code < 0} disables, {@code 0}
-   *                  inherits the default)
-   * @return the resolved soft TTL in milliseconds, or {@code 0} when disabled
-   */
-  public long resolveSoftTtl(long softTtlMs) {
-    return resolveSoftTtl(softTtlMs, effectiveSoftTtlMs());
   }
 
   /**
@@ -281,8 +254,45 @@ public final class TtlPolicy {
         role + " must be at least 1ms, but got: " + ttl + "; it carries a duration, not the inherit/disabled sentinel"
       );
     }
-    CacheEntry.requireEncodableTtl(millis, role);
+    requireEncodableTtl(millis, role);
     return millis;
+  }
+
+  /** Validates a declared hard TTL at a public boundary ({@code 0} inherits, positive or permanent). */
+  public static void requireDeclaredHardTtl(long ttlMs, String fieldName) {
+    requireEncodableTtl(ttlMs, fieldName);
+  }
+
+  /** Validates a declared soft TTL at a public boundary ({@code -1} disables, {@code 0} inherits). */
+  public static void requireDeclaredSoftTtl(long ttlMs, String fieldName) {
+    if (ttlMs == -1L) {
+      return;
+    }
+    requireEncodableTtl(ttlMs, fieldName);
+  }
+
+  /** Validates that a resolved TTL duration fits {@link CacheEntry}'s packed storage or is permanent. */
+  public static void requireEncodableTtl(long ttlMs, String fieldName) {
+    if (!isEncodableTtl(ttlMs)) {
+      throw new IllegalArgumentException(
+        fieldName + " out of range [0, " + TTL_MAX_MS + "] or Long.MAX_VALUE: " + ttlMs
+      );
+    }
+  }
+
+  /** Whether a resolved TTL fits {@link CacheEntry}'s packed storage or is permanent. */
+  public static boolean isEncodableTtl(long ttlMs) {
+    return ttlMs == Long.MAX_VALUE || (ttlMs >= 0L && ttlMs <= TTL_MAX_MS);
+  }
+
+  /** Validates a resolved hard TTL: strictly positive or {@link Long#MAX_VALUE}. */
+  public static void requireResolvedHardTtl(long ttlMs, String fieldName) {
+    if (ttlMs <= 0L) {
+      throw new IllegalArgumentException(
+        fieldName + " must be resolved before it reaches an entry (positive or Long.MAX_VALUE): " + ttlMs
+      );
+    }
+    requireEncodableTtl(ttlMs, fieldName);
   }
 
   /**
@@ -342,7 +352,7 @@ public final class TtlPolicy {
    * @return a non-positive offset in milliseconds
    */
   private long jitterOffset(long ttlMs) {
-    double ratio = ttlConfig.getTtlJitterRatio();
+    double ratio = ttlConfig.getTtlJitter();
     if (ttlMs <= 0L || !(ratio > 0.0d)) {
       return 0L;
     }

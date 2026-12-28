@@ -1,0 +1,43 @@
+# Spring Boot configuration for the cluster-compose demo App instances (app-1 and app-2).
+# cluster-compose 集群演示示例应用实例（app-1 与 app-2）的 Spring Boot 配置文件。
+spring:
+  lifecycle:
+    # Allow up to 15s per shutdown phase to flush pending reports and close gRPC streams cleanly.
+    # 每个停机阶段最多等待 15s，确保待发送的上报数据刷出并优雅关闭 gRPC 流。
+    timeout-per-shutdown-phase: 15s
+
+server:
+  # Container HTTP port for demo REST endpoints and Actuator (mapped to host 8081/8082 in Docker Compose).
+  # 容器内 HTTP 端口，承载示例 REST 接口与 Actuator（Docker Compose 中分别映射到宿主机 8081 与 8082）。
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # Expose health for container probes and demo readiness, and zeta for interactive cache, lease, and cluster diagnostics.
+        # 暴露 health 端点用于容器探针与演示就绪检查，暴露 zeta 端点用于交互式查看本地缓存、热键租约与集群诊断状态。
+        include: health,zeta
+  endpoint:
+    health:
+      # Enable liveness and readiness probe groups used by Docker/Kubernetes healthchecks.
+      # 启用存活与就绪探针分组，供 Docker 或 Kubernetes 健康检查使用。
+      probes:
+        enabled: true
+
+zeta:
+  # Logical application name; must match every Worker's ZETA_APP_NAME.
+  # 逻辑应用名，须与集群中所有 Worker 的 ZETA_APP_NAME 保持一致。
+  app-name: demo-cluster
+  # Comma-separated Worker gRPC endpoints (host:port) connected directly by each App instance.
+  # 以逗号分隔的 Worker gRPC 地址列表（host:port），每个 App 实例都会与其全部建立直连。
+  workers: ${ZETA_WORKERS:worker-1:9090,worker-2:9090}
+  transport:
+    # Local development fallback only; inject a strong non-empty secret in production (never pass "").
+    # 仅限本地开发回退使用；生产环境务必注入高强度非空密钥（切勿传入空字符串 ""）。
+    auth-tokens:
+      - ${ZETA_TRANSPORT_AUTH_TOKEN:demo-dev-token}
+  monitor:
+    # Demo sets false so /actuator/zeta prints readable keys; production defaults to true.
+    # 示例默认设为 false 以便 /actuator/zeta 输出可读的原始 key；生产环境默认值为 true（脱敏显示）。
+    redact-keys: ${ZETA_REDACT_KEYS:false}

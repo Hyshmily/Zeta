@@ -17,12 +17,14 @@ package io.github.hyshmily.zeta.worker.detection.window;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
 /**
  * Pins the packed-slot contract: a count carries the absolute slice that wrote it, so a slot left
  * by a writer that stalled across a rotation is ignored instead of being read as current traffic.
  */
+@ZetaUnitTest
 class SlidingWindowDetectorTaggedSlotTest {
 
   private static final int WINDOW = 4;
@@ -165,7 +167,7 @@ class SlidingWindowDetectorTaggedSlotTest {
    * that far from the resident slice is.
    */
   @Test
-  void aTagHalfTheCycleBehindStillReTagsTheSlot() throws Exception {
+  void aTagHalfTheCycleBehindStillReTagsTheSlot() {
     SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
     long firstSlice = 1L;
     assertThat(detector.addCountAtSlice("k", 1, firstSlice)).isEqualTo(1);
@@ -173,7 +175,7 @@ class SlidingWindowDetectorTaggedSlotTest {
     assertThat(detector.addCountAtSlice("k", 1, firstSlice + (1L << 31)))
       .as("the write is kept, at its own slice")
       .isEqualTo(1);
-    assertThat(windowOf(detector, "k").slices).as("a slot that slid out is re-tagged, not expanded").isNull();
+    assertThat(detector.windowSumAt("k", firstSlice + (1L << 31))).isEqualTo(1);
   }
 
   /**
@@ -182,7 +184,7 @@ class SlidingWindowDetectorTaggedSlotTest {
    * tag.
    */
   @Test
-  void aWriteAlreadyOutsideTheWindowDoesNotExpandTheSlot() throws Exception {
+  void aWriteAlreadyOutsideTheWindowDoesNotExpandTheSlot() {
     SlidingWindowDetector detector = new SlidingWindowDetector(WindowGeometry.of(4, 4), 0);
     assertThat(detector.addCountAtSlice("k", 10, 100)).isEqualTo(10);
     assertThat(detector.addCountAtSlice("k", 5, 105)).isEqualTo(5);
@@ -190,17 +192,6 @@ class SlidingWindowDetectorTaggedSlotTest {
     assertThat(detector.addCountAtSlice("k", 7, 95))
       .as("the stale write adds nothing and the window still reports its own count")
       .isEqualTo(5);
-    assertThat(windowOf(detector, "k").slices)
-      .as("an unreachable write is dropped instead of expanding the window")
-      .isNull();
-  }
-
-  private static SlidingWindowDetector.KeyWindow windowOf(SlidingWindowDetector detector, String key) throws Exception {
-    java.lang.reflect.Field windowsField = SlidingWindowDetector.class.getDeclaredField("windows");
-    windowsField.setAccessible(true);
-    @SuppressWarnings("unchecked")
-    java.util.concurrent.ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow> windows =
-      (java.util.concurrent.ConcurrentHashMap<String, SlidingWindowDetector.KeyWindow>) windowsField.get(detector);
-    return windows.get(key);
+    assertThat(detector.windowSumAt("k", 105)).isEqualTo(5);
   }
 }

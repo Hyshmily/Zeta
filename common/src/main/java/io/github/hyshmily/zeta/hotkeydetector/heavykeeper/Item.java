@@ -15,6 +15,8 @@
  */
 package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
 
+import io.github.hyshmily.zeta.util.Internal;
+
 /**
  * A hot-key item with its estimated access count.
  *
@@ -31,4 +33,5 @@ package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
  * @param count the estimated access count (approximate, subject to sketch
  *              decay and periodic re-synchronisation)
  */
+@Internal
 public record Item(String key, long count) {}

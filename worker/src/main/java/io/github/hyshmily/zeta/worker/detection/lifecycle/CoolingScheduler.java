@@ -16,15 +16,17 @@
 package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.heat.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
-import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
+import io.github.hyshmily.zeta.worker.detection.DecisionSink;
+import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 import org.springframework.context.SmartLifecycle;
 
 /**
@@ -33,8 +35,8 @@ import org.springframework.context.SmartLifecycle;
  *
  * <p>The schedule's operations are O(1) and allocation-free: a key's check is its
  * {@link HE} node, so a re-arm moves that node and a cool-down unlinks it. A
- * {@link TimerWheel} is advanced by a single owner, so {@code detection.cooling.threads} splits the
- * key space into independent wheels instead of sizing a pool of pollers
+ * {@link TimerWheel} is advanced by a single owner; {@code DetectionSettings} auto-sizes the
+ * wheel count from available CPU cores to split the key space into independent wheels
  * (design decisions: worker cooling).
  *
  * <p>The owners start in {@link #start()} and stop exactly once in {@link #shutdown()}, so the
@@ -44,8 +46,8 @@ import org.springframework.context.SmartLifecycle;
 @Slf4j
 public class CoolingScheduler implements SmartLifecycle {
 
-  private final DecisionDispatcher dispatcher;
-  private final HotKeyRegistry registry;
+  private final @Nullable DecisionSink dispatcher;
+  private final @Nullable HotKeyRegistry registry;
   private final CoolingWheels wheels;
 
   @GuardedBy("this")
@@ -58,14 +60,24 @@ public class CoolingScheduler implements SmartLifecycle {
   private boolean stopped;
 
   /**
-   * Creates the scheduler. The advancing threads start with the context lifecycle, so no wheel is
-   * advanced while the remaining Worker beans are still being initialized.
+   * Creates a shared scheduler that routes each fired entry through its binding's
+   * {@link CoolingTarget}.
+   *
+   * @param wheels the striped cool-down wheels shared across all tenants
+   */
+  public CoolingScheduler(CoolingWheels wheels) {
+    this(wheels, null, null);
+  }
+
+  /**
+   * Creates the scheduler with a fallback target for standalone entries whose bindings carry no
+   * {@link CoolingTarget}.
    *
    * @param wheels     the striped cool-down wheels
-   * @param registry   the HOT set the checks drive
-   * @param dispatcher the single submission point for the resulting COOL decisions
+   * @param registry   fallback HOT set when a binding carries no target
+   * @param dispatcher fallback submission sink when a binding carries no target
    */
-  public CoolingScheduler(CoolingWheels wheels, HotKeyRegistry registry, DecisionDispatcher dispatcher) {
+  public CoolingScheduler(CoolingWheels wheels, @Nullable HotKeyRegistry registry, @Nullable DecisionSink dispatcher) {
     this.wheels = wheels;
     this.registry = registry;
     this.dispatcher = dispatcher;
@@ -122,11 +134,18 @@ public class CoolingScheduler implements SmartLifecycle {
    * @param entry the due entry
    */
   private void evaluate(TimerWheel wheel, HE entry) {
-    // The entry came off this owner's wheel, so the registry evaluates it on that same wheel
-    // instead of re-selecting one from the key's hash; the stripe lock is still the key's own.
-    ZetaDecision decision = registry.evaluate(entry, wheel);
+    // Route via the binding's owning tenant target when attached; fall back to the standalone
+    // constructor pair otherwise. No extra field is placed on HE.
+    RuleBinding binding = entry.binding();
+    CoolingTarget target = binding != null ? binding.coolingTarget() : null;
+    HotKeyRegistry activeRegistry = target != null ? target.registry() : registry;
+    DecisionSink activeDispatcher = target != null ? target.dispatcher() : dispatcher;
+    if (activeRegistry == null || activeDispatcher == null) {
+      throw new IllegalStateException("No CoolingTarget configured for key '" + entry.key() + "'");
+    }
+    ZetaDecision decision = activeRegistry.evaluate(entry, wheel);
     if (decision != null) {
-      dispatcher.submit(decision);
+      activeDispatcher.submit(decision);
     }
   }
 
@@ -178,7 +197,7 @@ public class CoolingScheduler implements SmartLifecycle {
    *
    * <p>The stop is recorded even when no thread was ever started: a {@code @PreDestroy} that runs
    * before {@link #start()} — a context that failed while initializing — must leave this scheduler
-   * permanently stopped, exactly as {@link DecisionDispatcher#shutdown()} does, instead of leaving a
+   * permanently stopped, exactly as {@code DecisionDispatcher.shutdown()} does, instead of leaving a
    * silent restart available. The thread list is cleared with the snapshot, so the finished threads
    * are not retained for the life of the process.
    */
@@ -196,9 +215,7 @@ public class CoolingScheduler implements SmartLifecycle {
     }
 
     wheels.signalAll();
-    for (Thread thread : toJoin) {
-      thread.interrupt();
-    }
+    toJoin.forEach(Thread::interrupt);
 
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1L);
     boolean interrupted = false;

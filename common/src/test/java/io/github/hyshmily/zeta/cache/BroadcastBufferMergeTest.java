@@ -15,15 +15,16 @@
  */
 package io.github.hyshmily.zeta.cache;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -39,24 +40,34 @@ import org.junit.jupiter.api.Test;
  * <p>Kept separate from {@code BroadcastBufferTest} so this deterministic merge coverage
  * is not mixed with that class's timing tests.
  */
+@ZetaUnitTest
 class BroadcastBufferMergeTest {
 
   private ScheduledExecutorService scheduler;
   private CacheSyncPublisher publisher;
 
+  private final List<SyncEntry> sentRefreshes = new ArrayList<>();
+
   @BeforeEach
   void setUp() {
-    scheduler = Executors.newSingleThreadScheduledExecutor();
+    scheduler = mock(ScheduledExecutorService.class);
     publisher = mock(CacheSyncPublisher.class);
-  }
-
-  @AfterEach
-  void tearDown() {
-    scheduler.shutdownNow();
+    sentRefreshes.clear();
+    doAnswer(inv -> {
+      sentRefreshes.addAll(inv.getArgument(0));
+      return 0;
+    })
+      .when(publisher)
+      .broadcastRefreshBatch(anyList());
   }
 
   private BroadcastBuffer buffer() {
     return new BroadcastBuffer(scheduler, publisher, 5000L, null);
+  }
+
+  private List<SyncEntry> captureRefreshes() {
+    verify(publisher, times(1)).broadcastRefreshBatch(anyList());
+    return sentRefreshes;
   }
 
   /**
@@ -70,7 +81,7 @@ class BroadcastBufferMergeTest {
     buf.record("key", 5L, null);
     buf.flush();
 
-    verify(publisher).broadcastRefresh("key", 6L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("key", 6L));
     verifyNoMoreInteractions(publisher);
   }
 
@@ -83,7 +94,7 @@ class BroadcastBufferMergeTest {
     buf.record("key", 7L, null);
     buf.flush();
 
-    verify(publisher).broadcastRefresh("key", 7L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("key", 7L));
     verifyNoMoreInteractions(publisher);
   }
 
@@ -95,7 +106,7 @@ class BroadcastBufferMergeTest {
     buf.record("key", 5L, null);
     buf.flush();
 
-    verify(publisher, times(1)).broadcastRefresh("key", 5L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("key", 5L));
   }
 
   // ------------------------------------------------------------------
@@ -121,7 +132,7 @@ class BroadcastBufferMergeTest {
     verify(publisher).broadcastInvalidate("old", 5L);
     verify(publisher).broadcastInvalidate("absent", 10L);
     verify(publisher).broadcastInvalidate("new", 6L);
-    verify(publisher).broadcastRefresh("new", 7L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("new", 7L));
     verifyNoMoreInteractions(publisher);
   }
 
@@ -137,7 +148,7 @@ class BroadcastBufferMergeTest {
     buf.flush();
 
     verify(publisher).broadcastInvalidateBatch(entries);
-    verify(publisher, never()).broadcastRefresh(anyString(), anyLong());
+    verify(publisher, never()).broadcastRefreshBatch(anyList());
     verifyNoMoreInteractions(publisher);
   }
 
@@ -153,8 +164,7 @@ class BroadcastBufferMergeTest {
     buf.flush();
 
     verify(publisher).broadcastInvalidatePrefix("ns:", 5L);
-    verify(publisher).broadcastRefresh("ns:b", 9L);
-    verify(publisher).broadcastRefresh("other", 1L);
+    assertThat(captureRefreshes()).containsExactlyInAnyOrder(new SyncEntry("ns:b", 9L), new SyncEntry("other", 1L));
     verifyNoMoreInteractions(publisher);
   }
 
@@ -169,7 +179,7 @@ class BroadcastBufferMergeTest {
     buf.flush();
 
     verify(publisher).broadcastInvalidateAll(5L);
-    verify(publisher).broadcastRefresh("ns:b", 9L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("ns:b", 9L));
     verifyNoMoreInteractions(publisher);
   }
 
@@ -200,7 +210,7 @@ class BroadcastBufferMergeTest {
     buf.record("key", 6L, version -> version == 6L);
     buf.flush();
 
-    verify(publisher).broadcastRefresh("key", 6L);
+    assertThat(captureRefreshes()).containsExactly(new SyncEntry("key", 6L));
     verifyNoMoreInteractions(publisher);
   }
 

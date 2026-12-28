@@ -15,20 +15,20 @@
  */
 package io.github.hyshmily.zeta.cache.cachesupport.lifecycle;
 
-import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
+import io.github.hyshmily.zeta.policy.Ttl;
 import io.github.hyshmily.zeta.util.Internal;
 import org.jspecify.annotations.Nullable;
 
 /**
  * A static lifetime declaration in the declaration vocabulary ({@code hardTtlMs} {@code 0} =
- * inherit the key's pattern contract or live global default, {@code softTtlMs} {@code 0} = inherit,
- * {@code -1} = disabled).
+ * inherit the key's pattern contract or live global hard default, {@code softTtlMs} {@code 0} =
+ * inherit the pattern contract and stay disabled without one, {@code -1} = disabled).
  *
  * <p>The declarative read path ({@code @ZetaCached}'s static {@code hardTtl}/{@code softTtl}) carries
  * its lifetime through this record instead of an option record: the declaration is a property of
  * the key family resolved at startup, not a per-invocation read knob. Any {@code 0} side is
- * resolved against the key's pattern {@link TtlContract} (or live global defaults) when an entry
- * is created, through {@link #resolve(TtlContract)}.
+ * resolved against the key's pattern {@link Ttl} (or the live global hard default) when an entry
+ * is created, through {@link #resolve(Ttl)}.
  *
  * @param hardTtlMs the declared hard TTL in milliseconds ({@code 0} inherits)
  * @param softTtlMs the declared soft TTL in milliseconds ({@code 0} inherits, {@code -1} disables)
@@ -42,14 +42,14 @@ public record TtlDeclaration(long hardTtlMs, long softTtlMs) {
    *                                  exceeds the packed maximum
    */
   public TtlDeclaration {
-    CacheEntry.requireDeclaredHardTtl(hardTtlMs, "hardTtlMs");
-    CacheEntry.requireDeclaredSoftTtl(softTtlMs, "softTtlMs");
+    TtlPolicy.requireDeclaredHardTtl(hardTtlMs, "hardTtlMs");
+    TtlPolicy.requireDeclaredSoftTtl(softTtlMs, "softTtlMs");
   }
 
   /**
    * Returns the declaration for a read plan's folded TTL attributes, or {@code null} when both
    * attributes inherit (the plan declares no lifetime of its own and resolves the key's pattern
-   * contract or the global default instead).
+   * contract and the global hard default instead).
    *
    * @param hardTtlMs the folded hard TTL declaration ({@code 0} inherits)
    * @param softTtlMs the folded soft TTL declaration ({@code 0} inherits, {@code -1} disables)
@@ -80,15 +80,15 @@ public record TtlDeclaration(long hardTtlMs, long softTtlMs) {
   }
 
   /**
-   * Resolves this declaration against {@code fallback} (the key's pattern contract or live global
-   * defaults) for any inheriting ({@code 0}) side.
+   * Resolves this declaration against {@code fallback} (the key's pattern contract or the global
+   * hard default with no soft window) for any inheriting ({@code 0}) side.
    *
    * @param fallback the contract supplying defaults for undeclared ({@code 0}) sides
    * @return the resolved contract
    */
-  public TtlContract resolve(TtlContract fallback) {
+  public Ttl resolve(Ttl fallback) {
     long hard = hardTtlMs > 0L ? hardTtlMs : fallback.hardTtlMs();
     long soft = softTtlMs < 0L ? 0L : (softTtlMs > 0L ? softTtlMs : fallback.softTtlMs());
-    return new TtlContract(hard, soft);
+    return Ttl.fromMillis(hard, soft);
   }
 }

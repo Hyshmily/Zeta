@@ -1,0 +1,10 @@
+# Local build overlay: builds the Worker image from worker/Dockerfile instead of pulling GHCR.
+# 本地构建覆盖文件：从 worker/Dockerfile 本地构建镜像，而非拉取 GHCR 预构建镜像。
+# Prerequisite: run `mvn clean package -pl worker -am` first, then:
+# 前置步骤：先执行 `mvn clean package -pl worker -am` 生成 exec JAR，再执行：
+#   docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build
+services:
+  worker:
+    build: .
+  worker-2:
+    build: .

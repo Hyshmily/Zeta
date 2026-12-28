@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.reporting;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
  * transport refuses whole, so every frame is also bounded by encoded bytes — header included.
  */
 @DisplayName("Report frame budget")
+@ZetaUnitTest
 class KeyReporterFrameBudgetTest {
 
   private static final String APP = "my-app";

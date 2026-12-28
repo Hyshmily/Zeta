@@ -18,17 +18,19 @@ package io.github.hyshmily.zeta.worker.detection.window;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
 /** The factory aligns the slice count and derives the effective window from it. */
+@ZetaUnitTest
 class WindowGeometryTest {
 
   @Test
-  void aConsistentGeometryIsAccepted() {
-    WindowGeometry geometry = new WindowGeometry(4, 2, 8, 8);
+  void toWindowCountRoundsUpAndSaturatesOnOverflow() {
+    WindowGeometry geometry = WindowGeometry.of(1_000L, 16);
 
-    assertThat(geometry.alignedSlices()).isEqualTo(4);
-    assertThat(geometry.windowMs()).isEqualTo(8L);
+    assertThat(geometry.toWindowCount(100L)).isEqualTo(100L);
+    assertThat(geometry.toWindowCount(Long.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
   }
 
   @Test

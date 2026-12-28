@@ -18,6 +18,9 @@ package io.github.hyshmily.zeta.cache.cachesupport.loader;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.BatchCacheLoader;
+import io.github.hyshmily.zeta.CacheLoader;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -26,12 +29,13 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /** The static loader factories on {@link CacheLoader} and {@link BatchCacheLoader}. */
+@ZetaUnitTest
 class CacheLoaderFactoriesTest {
 
   @Test
   @DisplayName("admitting keeps load as the reload seam and applies the keyed predicate to admission")
   void admittingCombinesLoadAndAdmission() {
-    CacheLoader<String, String> loader = CacheLoader.admitting(
+    CacheLoader<String> loader = CacheLoader.admitting(
       key -> "v-" + key,
       (key, value) -> key.equals("a") && value.startsWith("v-")
     );
@@ -46,7 +50,7 @@ class CacheLoaderFactoriesTest {
   @Test
   @DisplayName("value-only admitting ignores null values, delegates reload to load, and checks predicate")
   void valueOnlyAdmittingRejectsNullValues() {
-    CacheLoader<String, String> loader = CacheLoader.admitting(key -> "v-" + key, value -> value.startsWith("v-"));
+    CacheLoader<String> loader = CacheLoader.admitting(key -> "v-" + key, value -> value.startsWith("v-"));
 
     assertThat(loader.load("a")).isEqualTo("v-a");
     assertThat(loader.reload("a")).isEqualTo("v-a");
@@ -58,7 +62,7 @@ class CacheLoaderFactoriesTest {
   @Test
   @DisplayName("reloading keeps the two seams apart and admits everything by default")
   void reloadingCombinesBothSeams() {
-    CacheLoader<String, String> loader = CacheLoader.reloading(key -> "load-" + key, key -> "reload-" + key);
+    CacheLoader<String> loader = CacheLoader.reloading(key -> "load-" + key, key -> "reload-" + key);
 
     assertThat(loader.load("a")).isEqualTo("load-a");
     assertThat(loader.reload("a")).isEqualTo("reload-a");
@@ -68,7 +72,7 @@ class CacheLoaderFactoriesTest {
   @Test
   @DisplayName("reloading with an admission predicate combines all three seams")
   void reloadingCombinesAllThreeSeams() {
-    CacheLoader<String, String> loader = CacheLoader.reloading(
+    CacheLoader<String> loader = CacheLoader.reloading(
       key -> "load-" + key,
       key -> "reload-" + key,
       (key, value) -> value.startsWith("reload-")
@@ -84,7 +88,7 @@ class CacheLoaderFactoriesTest {
   @DisplayName("supplying adapts a key-free supplier to both load and reload and admits everything")
   void supplyingAdaptsAKeyFreeSupplier() {
     AtomicInteger calls = new AtomicInteger();
-    CacheLoader<String, String> loader = CacheLoader.supplying(() -> "v-" + calls.incrementAndGet());
+    CacheLoader<String> loader = CacheLoader.supplying(() -> "v-" + calls.incrementAndGet());
 
     assertThat(loader.load("a")).isEqualTo("v-1");
     assertThat(loader.reload("ignored")).as("reload still runs the same supplier").isEqualTo("v-2");
@@ -96,7 +100,7 @@ class CacheLoaderFactoriesTest {
   @DisplayName("supplying with a predicate checks non-null values and never admits null")
   void supplyingWithPredicateRejectsNullValues() {
     AtomicInteger calls = new AtomicInteger();
-    CacheLoader<String, String> loader = CacheLoader.supplying(
+    CacheLoader<String> loader = CacheLoader.supplying(
       () -> "v-" + calls.incrementAndGet(),
       value -> value.endsWith("-1")
     );
@@ -117,11 +121,11 @@ class CacheLoaderFactoriesTest {
     assertThatThrownBy(() -> CacheLoader.admitting(null, (Predicate<String>) value -> true)).isInstanceOf(
       NullPointerException.class
     );
-    assertThatThrownBy(() -> CacheLoader.<String, String>admitting(key -> key, (Predicate<String>) null)).isInstanceOf(
+    assertThatThrownBy(() -> CacheLoader.<String>admitting(key -> key, (Predicate<String>) null)).isInstanceOf(
       NullPointerException.class
     );
     assertThatThrownBy(() -> CacheLoader.reloading(key -> key, null)).isInstanceOf(NullPointerException.class);
-    assertThatThrownBy(() -> CacheLoader.reloading(key -> key, key -> key, null))
+    assertThatThrownBy(() -> CacheLoader.reloading(key -> key, key -> key, (Predicate<String>) null))
       .as("the three-seam form takes a real predicate, not a null shortcut")
       .isInstanceOf(NullPointerException.class);
     assertThatThrownBy(() -> CacheLoader.supplying(null)).isInstanceOf(NullPointerException.class);
@@ -132,7 +136,7 @@ class CacheLoaderFactoriesTest {
   @Test
   @DisplayName("batch admitting keeps loadBatch as reloadBatch and applies per-key admission")
   void batchAdmittingCombinesLoadAndAdmission() {
-    BatchCacheLoader<String, String> loader = BatchCacheLoader.admitting(
+    BatchCacheLoader<String> loader = BatchCacheLoader.admitting(
       keys -> Map.of("a", "v-a", "b", "v-b"),
       (key, value) -> key.equals("a") && value.startsWith("v-")
     );
@@ -146,7 +150,7 @@ class CacheLoaderFactoriesTest {
   @Test
   @DisplayName("batch value-only admitting filters on value while keeping loadBatch as reloadBatch")
   void batchValueOnlyAdmittingChecksValuePredicate() {
-    BatchCacheLoader<String, String> loader = BatchCacheLoader.admitting(
+    BatchCacheLoader<String> loader = BatchCacheLoader.admitting(
       keys -> Map.of("a", "v-a", "b", "skip"),
       value -> value.startsWith("v-")
     );
@@ -160,11 +164,11 @@ class CacheLoaderFactoriesTest {
   @Test
   @DisplayName("batch reloading separates loadBatch and reloadBatch and wires optional admission")
   void batchReloadingCombinesAllSeams() {
-    BatchCacheLoader<String, String> twoSeam = BatchCacheLoader.reloading(
+    BatchCacheLoader<String> twoSeam = BatchCacheLoader.reloading(
       keys -> Map.of("a", "load-a"),
       keys -> Map.of("a", "reload-a")
     );
-    BatchCacheLoader<String, String> threeSeam = BatchCacheLoader.reloading(
+    BatchCacheLoader<String> threeSeam = BatchCacheLoader.reloading(
       keys -> Map.of("a", "load-a"),
       keys -> Map.of("a", "reload-a"),
       (key, value) -> value.startsWith("reload-")
@@ -192,8 +196,8 @@ class CacheLoaderFactoriesTest {
     assertThatThrownBy(() -> BatchCacheLoader.reloading(keys -> Map.of(), null)).isInstanceOf(
       NullPointerException.class
     );
-    assertThatThrownBy(() -> BatchCacheLoader.reloading(keys -> Map.of(), keys -> Map.of(), null)).isInstanceOf(
-      NullPointerException.class
-    );
+    assertThatThrownBy(() ->
+      BatchCacheLoader.reloading(keys -> Map.of(), keys -> Map.of(), (Predicate<String>) null)
+    ).isInstanceOf(NullPointerException.class);
   }
 }

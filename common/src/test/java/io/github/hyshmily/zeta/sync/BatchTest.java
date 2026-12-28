@@ -17,21 +17,23 @@ package io.github.hyshmily.zeta.sync;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.sync.SyncEvent;
+import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.Batch;
-import io.github.hyshmily.zeta.sync.local.SyncEvent;
-import io.github.hyshmily.zeta.sync.local.SyncType;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 @DisplayName("Batch")
+@ZetaUnitTest
 class BatchTest {
 
   @Test
   @DisplayName("a clear batch keeps every clear and carries no winner")
   void clearBatchKeepsEveryClear() {
-    SyncEvent prefix = new SyncEvent(1L, "users:", SyncType.INVALIDATE_PREFIX, 9L);
-    SyncEvent all = new SyncEvent(2L, null, SyncType.INVALIDATE_ALL, 5L);
+    SyncEvent prefix = SyncEvent.of("users:", SyncType.INVALIDATE_PREFIX, 9L);
+    SyncEvent all = SyncEvent.of(null, SyncType.INVALIDATE_ALL, 5L);
 
     Batch.Clear batch = (Batch.Clear) Batch.reduce(List.of(prefix, all));
 
@@ -41,8 +43,8 @@ class BatchTest {
   @Test
   @DisplayName("a covered INVALIDATE is retained so the sync context hard-removes")
   void coveredInvalidateForbidsSoftExpire() {
-    SyncEvent invalidate = new SyncEvent(1L, "key", SyncType.INVALIDATE, 1L);
-    SyncEvent refresh = new SyncEvent(2L, "key", SyncType.REFRESH, 2L);
+    SyncEvent invalidate = SyncEvent.of("key", SyncType.INVALIDATE, 1L);
+    SyncEvent refresh = SyncEvent.of("key", SyncType.REFRESH, 2L);
 
     Batch.Value batch = (Batch.Value) Batch.reduce(List.of(invalidate, refresh));
 
@@ -53,9 +55,9 @@ class BatchTest {
   @Test
   @DisplayName("every covered INVALIDATE is retained and the highest one is the fallback")
   void everyCoveredInvalidateIsRetained() {
-    SyncEvent invalidate8 = new SyncEvent(1L, "key", SyncType.INVALIDATE, 8L);
-    SyncEvent invalidate9 = new SyncEvent(2L, "key", SyncType.INVALIDATE, 9L);
-    SyncEvent refresh = new SyncEvent(3L, "key", SyncType.REFRESH, 12L);
+    SyncEvent invalidate8 = SyncEvent.of("key", SyncType.INVALIDATE, 8L);
+    SyncEvent invalidate9 = SyncEvent.of("key", SyncType.INVALIDATE, 9L);
+    SyncEvent refresh = SyncEvent.of("key", SyncType.REFRESH, 12L);
 
     Batch.Value batch = (Batch.Value) Batch.reduce(List.of(invalidate8, invalidate9, refresh));
 
@@ -68,8 +70,8 @@ class BatchTest {
   @Test
   @DisplayName("at the same version an INVALIDATE outranks a REFRESH in either arrival order")
   void sameVersionInvalidateOutranksRefresh() {
-    SyncEvent invalidate = new SyncEvent(1L, "key", SyncType.INVALIDATE, 5L);
-    SyncEvent refresh = new SyncEvent(2L, "key", SyncType.REFRESH, 5L);
+    SyncEvent invalidate = SyncEvent.of("key", SyncType.INVALIDATE, 5L);
+    SyncEvent refresh = SyncEvent.of("key", SyncType.REFRESH, 5L);
 
     for (List<SyncEvent> messages : List.of(List.of(refresh, invalidate), List.of(invalidate, refresh))) {
       Batch.Value batch = (Batch.Value) Batch.reduce(messages);
@@ -82,7 +84,7 @@ class BatchTest {
   @Test
   @DisplayName("a single-message batch carries no covered work")
   void singleMessageBatch() {
-    SyncEvent message = new SyncEvent(1L, "key", SyncType.REFRESH, 3L);
+    SyncEvent message = SyncEvent.of("key", SyncType.REFRESH, 3L);
 
     Batch.Value batch = (Batch.Value) Batch.reduce(List.of(message));
 

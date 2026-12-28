@@ -23,10 +23,11 @@ import io.github.hyshmily.zeta.annotation.CachePlan.Invalidate.Phase;
 import io.github.hyshmily.zeta.annotation.support.CompiledExpression;
 import io.github.hyshmily.zeta.annotation.support.ParameterBindings;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.PutPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.PutPolicy;
+import io.github.hyshmily.zeta.policy.StalePolicy;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -36,6 +37,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 
+@ZetaUnitTest
 @DisplayName("CachePlan")
 class CachePlanTest {
 
@@ -76,7 +78,8 @@ class CachePlanTest {
       method,
       compiled("T(java.lang.Math).max(1, 2)", method),
       bindings(method),
-      "cache key"
+      "cache key",
+      null
     );
 
     assertThat(key.needsContext()).isFalse();
@@ -87,7 +90,13 @@ class CachePlanTest {
   @DisplayName("a constant key folds at resolution and every call returns the same text")
   void constantKeyFoldsWithoutAContext() {
     Method method = method("noArgs");
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("'users:' + (1 + 1)", method), bindings(method), "cache key");
+    CachePlan.Key key = CachePlan.Key.of(
+      method,
+      compiled("'users:' + (1 + 1)", method),
+      bindings(method),
+      "cache key",
+      null
+    );
 
     assertThat(key.needsContext()).isFalse();
     assertThat(key.resultDependent()).isFalse();
@@ -208,7 +217,7 @@ class CachePlanTest {
   @DisplayName("a literal key folds even when the method has parameters")
   void literalKeyFoldsWithParameters() {
     Method method = method("twoArgs", String.class, String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("'global'", method), bindings(method), "cache key");
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("'global'", method), bindings(method), "cache key", null);
 
     assertThat(key.resolve(new Object[] { "a", "b" }, null)).isEqualTo("global");
   }
@@ -218,7 +227,7 @@ class CachePlanTest {
   void nullConstantKeyFails() {
     Method method = method("noArgs");
 
-    assertThatThrownBy(() -> CachePlan.Key.of(method, compiled("null", method), bindings(method), "cache key"))
+    assertThatThrownBy(() -> CachePlan.Key.of(method, compiled("null", method), bindings(method), "cache key", null))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("resolved to null");
   }
@@ -228,7 +237,7 @@ class CachePlanTest {
   void absentKeyExpressionFails() {
     Method method = method("oneArg", String.class);
 
-    assertThatThrownBy(() -> CachePlan.Key.of(method, CompiledExpression.ABSENT, bindings(method), "cache key"))
+    assertThatThrownBy(() -> CachePlan.Key.of(method, CompiledExpression.ABSENT, bindings(method), "cache key", null))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("no key expression");
   }
@@ -237,7 +246,7 @@ class CachePlanTest {
   @DisplayName("a null argument yields a null key and only the resolving caller decides it is fatal")
   void nullArgumentYieldsANullKey() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key", null);
 
     assertThat(key.resolveOrNull(new Object[] { null }, null)).isNull();
     assertThatThrownBy(() -> key.resolve(new Object[] { null }, null))
@@ -249,7 +258,7 @@ class CachePlanTest {
   @DisplayName("a container key result is refused instead of stringified into an identity hash")
   void containerKeyIsRefused() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key", null);
 
     assertThatThrownBy(() -> key.resolve(new Object[] { List.of("a") }, null))
       .isInstanceOf(IllegalStateException.class)
@@ -266,7 +275,7 @@ class CachePlanTest {
   @DisplayName("a blank key result is refused instead of addressing one shared entry")
   void blankKeyIsRefused() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key", null);
 
     assertThatThrownBy(() -> key.resolve(new Object[] { "   " }, null))
       .isInstanceOf(IllegalStateException.class)
@@ -277,7 +286,7 @@ class CachePlanTest {
   @DisplayName("a Long and an Integer that print the same address one flat key")
   void numbersShareOneTextKey() {
     Method method = method("oneArg", String.class);
-    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key");
+    CachePlan.Key key = CachePlan.Key.of(method, compiled("#p0", method), bindings(method), "cache key", null);
 
     assertThat(key.resolve(new Object[] { 42L }, null)).isEqualTo("42");
     assertThat(key.resolve(new Object[] { 42 }, null)).isEqualTo("42");
@@ -302,19 +311,18 @@ class CachePlanTest {
     assertThat(dynamicHard.evaluate(context)).isEqualTo(120_000L);
     assertThat(dynamicSoft.evaluate(null)).isEqualTo(5_000L);
 
-    CachePlan.Write write = CachePlan.Write.of(
-      method,
-      bindings(method),
-      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method), "cache key"),
+    CachePlan.Write.Store store = CachePlan.Write.Store.of(
+      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method), "cache key", null),
       CompiledExpression.ABSENT,
       CompiledExpression.ABSENT,
       dynamicHard,
       dynamicSoft,
       true,
-      List.of(),
       false
     );
-    assertThat(write.policy(context)).isEqualTo(new PutPolicy(120_000L, 5_000L, true));
+    CachePlan.Write write = CachePlan.Write.of(method, bindings(method), List.of(store), List.of(), false);
+    assertThat(write.stores()).hasSize(1);
+    assertThat(store.policy(context)).isEqualTo(PutPolicy.fromDeclared(120_000L, 5_000L, true, false));
   }
 
   @Test
@@ -353,28 +361,42 @@ class CachePlanTest {
     Method method = method("oneArg", String.class);
 
     Operation immediate = Operation.prefix(
-      CachePlan.Key.of(method, compiled("'users:'", method), bindings(method), "cache key"),
-      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, true),
-      CompiledExpression.ABSENT
+      CachePlan.Key.of(method, compiled("'users:'", method), bindings(method), "cache key", null),
+      InvalidatePolicy.immediate(),
+      CompiledExpression.ABSENT,
+      true
+    );
+    Operation immediatePostBody = Operation.single(
+      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method), "cache key", null),
+      InvalidatePolicy.immediate(),
+      CompiledExpression.ABSENT,
+      false
     );
     Operation preResolve = Operation.single(
-      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method), "cache key"),
-      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
-      CompiledExpression.ABSENT
+      CachePlan.Key.of(method, compiled("'users:' + #p0", method), bindings(method), "cache key", null),
+      InvalidatePolicy.defaults(),
+      CompiledExpression.ABSENT,
+      false
     );
     Operation afterBody = Operation.single(
-      CachePlan.Key.of(method, compiled("'users:' + #result.id", method), bindings(method), "cache key"),
-      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
-      CompiledExpression.ABSENT
+      CachePlan.Key.of(method, compiled("'users:' + #result.id", method), bindings(method), "cache key", null),
+      InvalidatePolicy.defaults(),
+      CompiledExpression.ABSENT,
+      false
     );
     Operation conditioned = Operation.keys(
       compiled("#p0", method),
       0,
-      new InvalidatePolicy(InvalidatePolicy.Scope.BOTH, false),
-      compiled("#p0 != null", method)
+      InvalidatePolicy.defaults(),
+      compiled("#p0 != null", method),
+      null,
+      false
     );
 
     assertThat(immediate.phase()).as("beforeInvocation runs before the body").isEqualTo(Phase.BEFORE_BODY);
+    assertThat(immediatePostBody.phase())
+      .as("immediate without beforeInvocation stays post-body")
+      .isEqualTo(Phase.PRE_RESOLVE_POST_APPLY);
     assertThat(preResolve.phase())
       .as("a result-independent key resolves before the body and applies after it")
       .isEqualTo(Phase.PRE_RESOLVE_POST_APPLY);
@@ -388,8 +410,10 @@ class CachePlanTest {
     return Operation.keys(
       compiled("#p0", method),
       0,
-      new InvalidatePolicy(InvalidatePolicy.Scope.LOCAL, false),
-      CompiledExpression.ABSENT
+      InvalidatePolicy.localOnly(),
+      CompiledExpression.ABSENT,
+      null,
+      false
     );
   }
 
@@ -416,19 +440,19 @@ class CachePlanTest {
 
   private static Method method(String name, Class<?>... parameterTypes) {
     try {
-      return Fixture.class.getDeclaredMethod(name, parameterTypes);
+      return Fixture.class.getMethod(name, parameterTypes);
     } catch (NoSuchMethodException e) {
       throw new AssertionError(e);
     }
   }
 
   @SuppressWarnings("unused")
-  private static final class Fixture {
+  public static final class Fixture {
 
-    private void noArgs() {}
+    public void noArgs() {}
 
-    private void oneArg(String id) {}
+    public void oneArg(String id) {}
 
-    private void twoArgs(String id, String name) {}
+    public void twoArgs(String id, String name) {}
   }
 }

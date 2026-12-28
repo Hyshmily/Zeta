@@ -16,118 +16,50 @@
 package io.github.hyshmily.zeta.cache;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
-import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
-import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
-import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
-import io.github.hyshmily.zeta.util.clock.MonotonicStampClock;
-import java.util.concurrent.CountDownLatch;
+import io.github.hyshmily.zeta.CacheLoader;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.testkit.ZetaFixture;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
+import io.github.hyshmily.zeta.testkit.sync.RaceGate;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
+import java.time.Duration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
- * Converged SingleFlight lifecycle: the read path pins its dedup future and
- * drops it conditionally immediately after the L1 commit (L1 first, then dedup
- * removal), so a declined admission is never replayed as a phantom cache.
+ * SingleFlight lifecycle invariants inside {@link HotKeyCache}: transactional loads never store,
+ * declined admissions leave no phantom flight, hard expiry forgets dedup state, raw removals pair
+ * with {@code forgetDedup}, and concurrent reads coalesce onto one loader before hitting L1.
  */
+@ZetaContractTest
 class HotKeyCacheSingleFlightLifecycleTest {
-
-  private HotKeyCache hotKeyCache;
-  private Cache<String, CacheEntry> l1;
-  private TestSingleFlight singleFlight;
-  private ExecutorService flightExecutor;
-  private ScheduledExecutorService scheduler;
-
-  @BeforeEach
-  @SuppressWarnings("unchecked")
-  void setUp() {
-    hotKeyCache = buildCache(new ZetaProperties());
-  }
-
-  /**
-   * Assembles a real {@link HotKeyCache} around the given TTL configuration —
-   * the shared fixture for every lifecycle test here, so a case can pin its
-   * own expiry scale (the hard-expiry forget test uses a 150 ms hard TTL).
-   */
-  @SuppressWarnings("unchecked")
-  private HotKeyCache buildCache(ZetaProperties props) {
-    HotKeyDetector detector = mock(HotKeyDetector.class);
-    when(detector.contains(anyString())).thenReturn(false);
-    l1 = Caffeine.newBuilder().maximumSize(100).build();
-    flightExecutor = Executors.newCachedThreadPool();
-    singleFlight = new TestSingleFlight(
-      1000,
-      5,
-      5,
-      flightExecutor,
-      // Production wiring shape: a registry whose default (disabled) config keeps every shard closed.
-      new CircuitBreakerRegistry(new ZetaProperties.CircuitBreaker(), 64, null)
-    );
-    scheduler = Executors.newSingleThreadScheduledExecutor();
-    EntryLifecycle lifecycle = new EntryLifecycle(l1, props);
-    return new HotKeyCache(
-      l1,
-      singleFlight,
-      lifecycle,
-      new DefaultBackgroundRefresher(
-        l1,
-        new BackgroundReloader(Runnable::run, Runnable::run, props.getRefreshTimeoutMs(), null),
-        lifecycle,
-        10
-      ),
-      new AccessCounter(detector, null, scheduler, 50L, AccessCounter.DEFAULT_DETECTOR_INTERVAL_MS),
-      new BroadcastBuffer(scheduler, null, 500, null),
-      new MonotonicStampClock(1L, MonotonicStampClock.DEFAULT_MAX_FORWARD_DRIFT_MS),
-      null
-    );
-  }
-
-  @AfterEach
-  void tearDown() {
-    flightExecutor.shutdownNow();
-    scheduler.shutdownNow();
-  }
 
   @Test
   @DisplayName("a caller-affine load inside a read-write transaction never stores, even after commit")
   void transactionalLoadDoesNotStore() {
-    GetPolicy policy = new GetPolicy(StalePolicy.SOFT_REFRESH, true, true);
+    GetPolicy policy = GetPolicy.defaults().callerRuns();
     TransactionSynchronizationManager.initSynchronization();
     TransactionSynchronizationManager.setActualTransactionActive(true);
-    try {
-      String value = hotKeyCache.get("tx", () -> "v", policy);
+    try (ZetaFixture fixture = ZetaFixture.create()) {
+      String value = fixture.cache().get("tx", () -> "v", policy);
 
       assertThat(value).isEqualTo("v");
-      assertThat(l1.getIfPresent("tx")).as("an uncommitted load must not enter L1").isNull();
+      assertThat(fixture.rawCache().getIfPresent("tx")).isNull();
 
       TransactionSynchronizationManager.getSynchronizations().forEach(TransactionSynchronization::afterCommit);
 
-      assertThat(l1.getIfPresent("tx"))
-        .as("the isolated load registers no store, because its value may still roll back")
-        .isNull();
+      assertThat(fixture.rawCache().getIfPresent("tx")).isNull();
     } finally {
       TransactionSynchronizationManager.clear();
     }
@@ -137,7 +69,7 @@ class HotKeyCacheSingleFlightLifecycleTest {
   @DisplayName("isCacheable=false leaves no L1 entry and no phantom future: the second get re-invokes the loader")
   void isCacheableFalse_secondGetReinvokesLoader() {
     AtomicInteger calls = new AtomicInteger();
-    CacheLoader<String, String> loader = new CacheLoader<>() {
+    CacheLoader<String> loader = new CacheLoader<>() {
       @Override
       public String load(String key) {
         return "v" + calls.incrementAndGet();
@@ -148,184 +80,140 @@ class HotKeyCacheSingleFlightLifecycleTest {
         return false;
       }
     };
+    try (ZetaFixture fixture = ZetaFixture.create()) {
+      String first = fixture.cache().get("k", loader, GetPolicy.defaults());
+      String second = fixture.cache().get("k", loader, GetPolicy.defaults());
 
-    String first = hotKeyCache.get("k", loader, GetPolicy.defaults());
-    String second = hotKeyCache.get("k", loader, GetPolicy.defaults());
-
-    assertThat(first).isEqualTo("v1");
-    assertThat(second).isEqualTo("v2");
-    assertThat(calls.get()).as("declined admission must not be replayed from dedup").isEqualTo(2);
-    assertThat(l1.getIfPresent("k")).as("declined admission writes no L1 entry").isNull();
-    assertThat(singleFlight.estimatedInFlightSize()).as("no phantom in-flight after settled loads").isZero();
+      assertThat(first).isEqualTo("v1");
+      assertThat(second).isEqualTo("v2");
+      assertThat(calls).hasValue(2);
+      assertThat(fixture.rawCache().getIfPresent("k")).isNull();
+      assertThat(fixture.singleFlight().estimatedInFlightSize()).isZero();
+    }
   }
 
-  /**
-   * design decisions: dedup lifecycle residual, closed: the read path's hard-expiry removal now
-   * forgets the dedup entry (singleflight Forget semantics), so a read that
-   * arrives after the hard expiry — but well inside the 5 s dedup window —
-   * must reload through the source instead of replaying the dead entry's
-   * completed future.
-   */
   @Test
   @DisplayName("hard expiry forgets the dedup entry: a post-expiry read reloads, never replays the dead future")
-  void hardExpiry_forgetsDedupEntry() throws Exception {
-    ZetaProperties props = new ZetaProperties();
-    props.setHardTtlMs(150);
-    props.setSoftTtlMs(0);
-    HotKeyCache shortLived = buildCache(props);
-
+  void hardExpiry_forgetsDedupEntry(VirtualClock clock) {
     AtomicInteger calls = new AtomicInteger();
-    String first = shortLived.get("k", key -> "v" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
-    assertThat(first).isEqualTo("v1");
+    try (
+      ZetaFixture fixture = ZetaFixture.builder()
+        .clock(clock)
+        .cacheProperties(props -> props.setHardTtl("150ms"))
+        .build()
+    ) {
+      HotKeyCache cache = fixture.cache();
 
-    // Outlive the 150 ms hard TTL (±5 % jitter) while staying far inside the
-    // 5 s dedup retention: exactly the window in which a replayed completed
-    // future would serve the stale value.
-    Thread.sleep(400);
+      String first = cache.get("k", key -> "v" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
+      assertThat(first).isEqualTo("v1");
 
-    String second = shortLived.get("k", key -> "v" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
-    assertThat(second).as("the expired entry's completed future must not be replayed").isEqualTo("v2");
-    assertThat(calls.get()).isEqualTo(2);
+      // Advance past the 150 ms hard TTL (+5% jitter) while staying inside the 5 s dedup window.
+      clock.advance(Duration.ofMillis(400));
+
+      String second = cache.get("k", key -> "v" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
+      assertThat(second).isEqualTo("v2");
+      assertThat(calls).hasValue(2);
+    }
   }
 
-  /**
-   * design decisions: dedup lifecycle — the raw-mutation half. A raw removal skips every
-   * guarantee the verbs carry; the one the caller cannot uphold alone is the
-   * dedup forget. The read path pins its future and drops it after the L1
-   * commit, so a <em>retained</em> future only exists while a load is in
-   * flight (or was left by a producer that does not unpin) —
-   * {@code forgetDedup} hands the raw mutator the engine's own tool, and the
-   * drop also arms the {@code !isCurrent} guard: the in-flight load serves
-   * its waiters but no longer re-populates the mutated key.
-   */
   @Test
   @DisplayName("a raw removal + forgetDedup: the in-flight load serves but never re-populates, the next get reloads")
   void rawRemoval_withForgetDedup_armsTheInFlightGuard() throws Exception {
-    CountDownLatch loadEntered = new CountDownLatch(1);
-    CountDownLatch releaseLoad = new CountDownLatch(1);
+    ExecutorService callers = Executors.newSingleThreadExecutor();
+    ExecutorService flightExecutor = Executors.newCachedThreadPool();
     AtomicInteger calls = new AtomicInteger();
+    try (RaceGate gate = new RaceGate(); ZetaFixture fixture = ZetaFixture.builder().executor(flightExecutor).build()) {
+      HotKeyCache cache = fixture.cache();
+      fixture.rawCache().asMap().remove("guarded");
 
-    // The raw mutator's own step: the entry disappears outside the verbs.
-    l1.asMap().remove("guarded");
-
-    ExecutorService callers = Executors.newFixedThreadPool(1);
-    try {
       Future<String> inFlight = callers.submit(() ->
-        hotKeyCache.get(
+        cache.get(
           "guarded",
           () -> {
-            loadEntered.countDown();
-            try {
-              releaseLoad.await(5, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt();
-              throw new RuntimeException(e);
-            }
+            gate.arriveAndWait("load-entered");
             return "v" + calls.incrementAndGet();
           },
           GetPolicy.defaults().returnStale()
         )
       );
-      assertThat(loadEntered.await(5, TimeUnit.SECONDS))
-        .as("the reader runs on the flight executor — the dedup future is live")
-        .isTrue();
+      gate.awaitArrivals("load-entered", 1);
 
-      // The half of the contract the raw mutator cannot uphold alone.
-      hotKeyCache.forgetDedup("guarded");
+      cache.forgetDedup("guarded");
+      gate.release("load-entered");
 
-      releaseLoad.countDown();
-      String served = inFlight.get(5, TimeUnit.SECONDS);
-      assertThat(served).as("the in-flight load still serves its waiter").isEqualTo("v1");
+      assertThat(inFlight.get(5, TimeUnit.SECONDS)).isEqualTo("v1");
+      assertThat(fixture.rawCache().getIfPresent("guarded")).isNull();
 
-      assertThat(l1.getIfPresent("guarded"))
-        .as("the !isCurrent guard must refuse the in-flight load's re-populate after the forget")
-        .isNull();
-
-      // The next read is a clean miss: fresh load, no replay of v1.
-      String next = hotKeyCache.get("guarded", () -> "w" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
+      String next = cache.get("guarded", () -> "w" + calls.incrementAndGet(), GetPolicy.defaults().returnStale());
       assertThat(next).isEqualTo("w2");
-      assertThat(calls.get()).isEqualTo(2);
+      assertThat(calls).hasValue(2);
     } finally {
-      callers.shutdownNow();
+      shutdownAndAwait(callers);
+      shutdownAndAwait(flightExecutor);
     }
   }
 
-  /**
-   * A retained completed future (a producer that does not unpin — e.g. a
-   * direct SingleFlight user) is dropped by {@code forgetDedup}: the next
-   * load re-executes the reader instead of replaying the outcome.
-   */
   @Test
-  @DisplayName("forgetDedup drops a retained completed dedup entry")
-  void forgetDedup_dropsRetainedCompletedEntry() {
+  @DisplayName("forgetDedup clears a settled key so the next load invokes the reader fresh")
+  void forgetDedup_allowsFreshLoadAfterSettlement() {
     AtomicInteger calls = new AtomicInteger();
-    java.util.function.Supplier<Object> first = () -> "x" + calls.incrementAndGet();
-    singleFlight.loadOutcome("retained", first);
-    assertThat(calls.get()).isOne();
+    try (ZetaFixture fixture = ZetaFixture.create()) {
+      fixture.singleFlight().load("retained", () -> "x" + calls.incrementAndGet(), false, v -> {});
+      assertThat(calls).hasValue(1);
 
-    hotKeyCache.forgetDedup("retained");
+      fixture.cache().forgetDedup("retained");
 
-    java.util.function.Supplier<Object> second = () -> "y" + calls.incrementAndGet();
-    singleFlight.loadOutcome("retained", second);
-    assertThat(calls.get()).as("the retained completed future must not be replayed after forgetDedup").isEqualTo(2);
+      fixture.singleFlight().load("retained", () -> "y" + calls.incrementAndGet(), false, v -> {});
+      assertThat(calls).hasValue(2);
+    }
   }
 
   @Test
   @DisplayName("concurrent T1/T2 merge onto one loader execution; T3 after the commit hits L1")
   void concurrentLoaders_mergeOnceThenHitL1() throws Exception {
-    AtomicInteger calls = new AtomicInteger();
-    CountDownLatch entered = new CountDownLatch(1);
-    CountDownLatch entered2 = new CountDownLatch(1);
-    CountDownLatch release = new CountDownLatch(1);
-
     ExecutorService callers = Executors.newFixedThreadPool(2);
-    try {
+    ExecutorService flightExecutor = Executors.newCachedThreadPool();
+    AtomicReference<Thread> t2Thread = new AtomicReference<>();
+    AtomicBoolean t2LoaderRan = new AtomicBoolean();
+    AtomicInteger calls = new AtomicInteger();
+    try (RaceGate gate = new RaceGate(); ZetaFixture fixture = ZetaFixture.builder().executor(flightExecutor).build()) {
+      HotKeyCache cache = fixture.cache();
+
       Future<String> t1 = callers.submit(() ->
-        hotKeyCache.get(
+        cache.get(
           "k",
           () -> {
             calls.incrementAndGet();
-            entered.countDown();
-            try {
-              release.await(10, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-              Thread.currentThread().interrupt();
-            }
+            gate.arriveAndWait("t1-in-loader");
             return "v";
           },
           GetPolicy.defaults()
         )
       );
-      assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
-      Future<String> t2 = callers.submit(() ->
-        hotKeyCache.get(
+      gate.awaitArrivals("t1-in-loader", 1);
+
+      Future<String> t2 = callers.submit(() -> {
+        t2Thread.set(Thread.currentThread());
+        return cache.get(
           "k",
           () -> {
+            t2LoaderRan.set(true);
             calls.incrementAndGet();
-            entered2.countDown();
             return "v-duplicate";
           },
           GetPolicy.defaults()
-        )
-      );
-      // Deterministic merge precondition: T2's get() must reach the dedup
-      // election while T1's future is still pinned. The converged lifecycle
-      // (L1 commit, then dedup removal) narrows but cannot close the classic
-      // miss/elect interleave — a T2 electing after T1's commit+removal
-      // re-runs the loader by design (the residual stampede window every
-      // singleflight has). Give T2 a generous scheduling margin and assert
-      // its loader never fired inside the window: if it did, the merge
-      // premise is broken and the test fails here with a clear signal.
-      assertThat(entered2.await(200, TimeUnit.MILLISECONDS))
-        .as("T2 must merge onto T1's in-flight load, not run its own loader")
-        .isFalse();
-      release.countDown();
+        );
+      });
+      Await.until(() -> isParked(t2Thread.get()));
 
-      assertThat(t1.get(15, TimeUnit.SECONDS)).isEqualTo("v");
-      assertThat(t2.get(15, TimeUnit.SECONDS)).isEqualTo("v");
-      assertThat(calls.get()).as("T1/T2 must merge onto one loader execution").isEqualTo(1);
+      assertThat(t2LoaderRan).isFalse();
+      gate.release("t1-in-loader");
 
-      String third = hotKeyCache.get(
+      assertThat(t1.get(5, TimeUnit.SECONDS)).isEqualTo("v");
+      assertThat(t2.get(5, TimeUnit.SECONDS)).isEqualTo("v");
+      assertThat(calls).hasValue(1);
+
+      String third = cache.get(
         "k",
         () -> {
           calls.incrementAndGet();
@@ -334,9 +222,27 @@ class HotKeyCacheSingleFlightLifecycleTest {
         GetPolicy.defaults()
       );
       assertThat(third).isEqualTo("v");
-      assertThat(calls.get()).as("T3 must hit L1, not re-invoke the loader").isEqualTo(1);
+      assertThat(calls).hasValue(1);
     } finally {
-      callers.shutdownNow();
+      shutdownAndAwait(callers);
+      shutdownAndAwait(flightExecutor);
+    }
+  }
+
+  private static boolean isParked(@org.jspecify.annotations.Nullable Thread thread) {
+    if (thread == null) {
+      return false;
+    }
+    Thread.State state = thread.getState();
+    return state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING;
+  }
+
+  private static void shutdownAndAwait(ExecutorService pool) {
+    pool.shutdownNow();
+    try {
+      pool.awaitTermination(5, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
   }
 }

@@ -17,86 +17,50 @@ package io.github.hyshmily.zeta.tests;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.AllowRealSleep;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
+import java.time.Duration;
 import org.junit.jupiter.api.Test;
 
-/**
- * Regression tests for wall-clock jump resilience (I27): NTP steps and container
- * clock drift must not break delta or deadline computations. Every duration-based
- * component — heartbeat timeouts, TTL deadlines, keep-warm windows — runs on
- * {@link TimeSource#monotonicMillis()}, which ignores wall-clock jumps; the cached wall
- * clock is left to time-sortable stamps and trace IDs.
- */
+/** Regression tests ensuring NTP wall-clock jumps never distort monotonic deadlines or liveness. */
+@ZetaContractTest
 class TimeJumpTest {
-
-  /**
-   * Starts every test from the unsynthesized axis. The offsets are absolute and JVM-global, so an
-   * offset left behind by another class in the same fork would be the baseline every heartbeat below
-   * is recorded against, and the steps this class applies would land relative to it.
-   */
-  @BeforeEach
-  void resetClock() {
-    TimeSource.setTimeOffsetForTest(0, 0);
-  }
-
-  /** Hands the clock back unsynthesized so this class cannot leak its own offsets into later classes. */
-  @AfterEach
-  void tearDown() {
-    TimeSource.setTimeOffsetForTest(0, 0);
-  }
 
   private static WorkerHeartbeatMessage heartbeat(String workerId, long epoch) {
     return new WorkerHeartbeatMessage(0L, workerId, epoch, null);
   }
 
-  // ── TimeSource semantics ──
-
-  /**
-   * Verifies that a wall-clock offset does not move the monotonic axis — this is
-   * the core guarantee all delta computations rely on.
-   */
   @Test
-  void monotonicMillis_shouldIgnoreWallJump() throws InterruptedException {
-    TimeSource.setTimeOffsetForTest(60_000, 0);
+  @AllowRealSleep(reason = "Verifies live monotonic axis ignores a wall-clock jump while real time elapses")
+  void monotonicMillis_shouldIgnoreWallJump(VirtualClock clock) throws InterruptedException {
+    clock.close();
     long before = TimeSource.monotonicMillis();
-    Thread.sleep(20);
+    Thread.sleep(20L);
     long after = TimeSource.monotonicMillis();
 
     assertThat(after).isGreaterThanOrEqualTo(before);
-    assertThat(Math.abs(after - before)).isLessThan(1_000);
+    assertThat(Math.abs(after - before)).isLessThan(1_000L);
   }
 
-  /**
-   * Verifies that the wall-clock axis still moves with a forward jump — it is the
-   * axis stamps and trace IDs need, and the one no TTL deadline depends on.
-   */
   @Test
-  void currentTimeMillis_shouldReflectWallJump() {
-    TimeSource.setTimeOffsetForTest(60_000, 0);
-    long ts = TimeSource.currentTimeMillis();
-    assertThat(Math.abs(ts - System.currentTimeMillis())).isGreaterThan(50_000);
+  void currentTimeMillis_shouldReflectWallJump(VirtualClock clock) {
+    long before = TimeSource.currentTimeMillis();
+    clock.skewWall(Duration.ofSeconds(60));
+    assertThat(TimeSource.currentTimeMillis() - before).isEqualTo(60_000L);
   }
 
-  // ── TTL deadlines ──
-
-  /**
-   * Verifies that a deadline is minted on the monotonic axis: with a +60 s wall offset already in
-   * place, a 30 s deadline must still land inside the monotonic window, not 60 s later on the wall
-   * clock. A wall-clock mint here is the silent half of a mixed-axis regression — every deadline
-   * would be offset by the machine's uptime relative to the wall clock.
-   */
   @Test
-  void ttlDeadline_shouldBeMintedOnTheMonotonicAxis() {
-    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
-    TimeSource.setTimeOffsetForTest(60_000, 0);
+  void ttlDeadline_shouldBeMintedOnTheMonotonicAxis(VirtualClock clock) {
+    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaCacheProperties());
+    clock.skewWall(Duration.ofSeconds(60));
     long mono = TimeSource.monotonicMillis();
 
     CacheEntry entry = CacheEntry.create("v", 1L, 30_000L, ttlPolicy.hardExpireAt(30_000L), 0L, Long.MAX_VALUE);
@@ -105,80 +69,57 @@ class TimeJumpTest {
     assertThat(entry.getHardExpireAtMs()).isLessThan(TimeSource.currentTimeMillis());
   }
 
-  /**
-   * Verifies that a wall step after the entry exists cannot expire it: a +60 s jump puts the 30 s
-   * deadline behind the wall clock, and the entry must still be live. A wall-clock judgment here is
-   * the other half of the regression — an NTP step silently rewriting every resident's lifetime.
-   */
   @Test
-  void wallJumpAfterTheBuild_shouldNotExpireAStoredEntry() {
-    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaProperties());
+  void wallJumpAfterTheBuild_shouldNotExpireAStoredEntry(VirtualClock clock) {
+    TtlPolicy ttlPolicy = new TtlPolicy(new ZetaCacheProperties());
     CacheEntry entry = CacheEntry.create("v", 1L, 30_000L, ttlPolicy.hardExpireAt(30_000L), 0L, Long.MAX_VALUE);
 
-    TimeSource.setTimeOffsetForTest(60_000, 0);
+    clock.skewWall(Duration.ofSeconds(60));
 
     assertThat(entry.getHardExpireAtMs()).isLessThan(TimeSource.currentTimeMillis());
     assertThat(ttlPolicy.isLogicallyExpired(entry)).isFalse();
     assertThat(ttlPolicy.isLive(entry)).isTrue();
   }
 
-  // ── Heartbeat health ──
-
-  /**
-   * Verifies that a +60s NTP forward jump does not kill alive Workers: the
-   * heartbeat timeout uses monotonic time, so only real elapsed time matters.
-   */
   @Test
-  void forwardWallJump_shouldNotKillAliveWorkers() {
-    HealthView view = new ClusterHealth(5000);
+  void forwardWallJump_shouldNotKillAliveWorkers(VirtualClock clock) {
+    HealthView view = new ClusterHealth(5_000L);
     view.onHeartbeat(heartbeat("w1", 1L));
 
-    TimeSource.setTimeOffsetForTest(60_000, 0);
+    clock.skewWall(Duration.ofSeconds(60));
 
     assertThat(view.getAliveWorkerIds()).contains("w1");
     assertThat(view.isClusterHealthy()).isTrue();
   }
 
-  /**
-   * Verifies that a -60s NTP backward jump does not revive dead Workers: once
-   * real (monotonic) time has exceeded the timeout, a wall-clock step backwards
-   * must not resurrect the record.
-   */
   @Test
-  void backwardWallJump_shouldNotReviveDeadWorkers() {
-    HealthView view = new ClusterHealth(5000);
+  void backwardWallJump_shouldNotReviveDeadWorkers(VirtualClock clock) {
+    HealthView view = new ClusterHealth(5_000L);
     view.onHeartbeat(heartbeat("w1", 1L));
 
-    TimeSource.setTimeOffsetForTest(0, 10_000);
+    clock.advanceMono(Duration.ofSeconds(10));
     assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
 
-    TimeSource.setTimeOffsetForTest(-60_000, 10_000);
+    clock.skewWall(Duration.ofSeconds(-60));
     assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
   }
 
-  /**
-   * Verifies that a monotonic axis anchored below zero still answers liveness correctly, and that the
-   * cached cluster verdict expires there. The record holds the evidence instant as a signed
-   * monotonic value, and the health cache stores its computation instant against this view's own
-   * base: a negative sample must not be mistaken for anything but an instant, and must not pin a
-   * stale "healthy" answer for the life of the process.
-   */
   @Test
   void negativeMonotonicAxis_shouldKeepLivenessAndTheHealthCacheHonest() {
-    long base = -TimeSource.monotonicMillis() - 1_000L;
-    TimeSource.setTimeOffsetForTest(0, base);
+    TimeSource.freeze(VirtualClock.DEFAULT_WALL_MS, -1_000L);
+    try {
+      HealthView view = new ClusterHealth(5_000L);
+      view.onHeartbeat(heartbeat("w1", 1L));
 
-    HealthView view = new ClusterHealth(5_000);
-    view.onHeartbeat(heartbeat("w1", 1L));
+      assertThat(view.getAliveWorkerIds()).containsExactly("w1");
+      assertThat(view.isClusterHealthy()).isTrue();
 
-    assertThat(view.getAliveWorkerIds()).as("a negative instant is a real evidence stamp").containsExactly("w1");
-    assertThat(view.isClusterHealthy()).isTrue();
+      TimeSource.freeze(VirtualClock.DEFAULT_WALL_MS, 6_000L);
 
-    TimeSource.setTimeOffsetForTest(0, base + 7_000L);
-
-    assertThat(view.getAliveWorkerIds()).as("the heartbeat window elapsed").doesNotContain("w1");
-    assertThat(view.isClusterHealthy())
-      .as("a cached verdict expires after its TTL on a negative axis instead of pinning itself")
-      .isFalse();
+      assertThat(view.getAliveWorkerIds()).doesNotContain("w1");
+      assertThat(view.isClusterHealthy()).isFalse();
+    } finally {
+      TimeSource.unfreeze();
+    }
   }
 }

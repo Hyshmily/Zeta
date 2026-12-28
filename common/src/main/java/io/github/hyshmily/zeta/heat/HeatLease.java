@@ -16,7 +16,6 @@
 package io.github.hyshmily.zeta.heat;
 
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
-import io.github.hyshmily.zeta.model.DecisionStamp;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.time.Duration;
 import java.util.Objects;
@@ -28,8 +27,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><b>Only HOT leases leave the lease table.</b> A COOL decision writes a short tombstone so a
  * late HOT at a lower version cannot resurrect the key, but a tombstone is table bookkeeping: every
- * public API that hands a {@code HeatLease} out — {@link HotKeyContext#lease()},
- * {@link HotKeyContext#endedLease()}, {@link HotKeyListener}, {@link HeatView#clusterLease(String)}
+ * public API that hands a {@code HeatLease} out — {@link HotContext#lease()},
+ * {@link CoolContext#endedLease()}, {@link HeatListener}, {@link HeatView#clusterLease(String)}
  * — names a lease that was really hot. A caller therefore reads {@link #key()} and
  * {@link #stamp()} without a "is this one real" test, and the tombstone's existence stays an
  * implementation detail of {@link HeatDirectory}.

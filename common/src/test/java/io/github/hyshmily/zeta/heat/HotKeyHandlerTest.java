@@ -20,19 +20,21 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-/** Pins the default {@link HotKeyHandler#onHot} split between a fresh grant and a rebroadcast. */
+/** Pins the default {@link HeatPolicy#onHot} split between a fresh grant and a rebroadcast. */
 @DisplayName("default hot key handler")
+@ZetaUnitTest
 class HotKeyHandlerTest {
 
-  private static final HotKeyHandler HANDLER = new HotKeyHandler() {};
+  private static final HeatPolicy HANDLER = new HeatPolicy() {};
 
   @Test
   @DisplayName("a new grant on a live resident arms the renewal and loads nothing")
   void aNewGrantOnALiveResidentArmsTheRenewal() {
-    HotKeyContext context = context(true, true);
+    HotContext context = context(true, true);
 
     HANDLER.onHot(context);
 
@@ -43,7 +45,7 @@ class HotKeyHandlerTest {
   @Test
   @DisplayName("a new grant without a resident prewarms")
   void aNewGrantWithoutAResidentPrewarms() {
-    HotKeyContext context = context(true, false);
+    HotContext context = context(true, false);
 
     HANDLER.onHot(context);
 
@@ -54,7 +56,7 @@ class HotKeyHandlerTest {
   @Test
   @DisplayName("a rebroadcast over a live lease does nothing")
   void aRebroadcastOverALiveLeaseDoesNothing() {
-    HotKeyContext context = context(false, true);
+    HotContext context = context(false, true);
 
     HANDLER.onHot(context);
 
@@ -66,7 +68,7 @@ class HotKeyHandlerTest {
   @DisplayName("a rebroadcast with no resident must not cold-load the key")
   void aRebroadcastWithoutAResidentDoesNotColdLoad() {
     // The key expired under a live lease: a repeat broadcast is not a new heat event.
-    HotKeyContext context = context(false, false);
+    HotContext context = context(false, false);
 
     HANDLER.onHot(context);
 
@@ -81,7 +83,7 @@ class HotKeyHandlerTest {
   @Test
   @DisplayName("a snapshot grant with a live resident arms the renewal and loads nothing")
   void aSnapshotGrantWithALiveResidentArmsTheRenewal() {
-    HotKeyContext context = context(true, true, true);
+    HotContext context = context(true, true, true);
 
     HANDLER.onHot(context);
 
@@ -92,7 +94,7 @@ class HotKeyHandlerTest {
   @Test
   @DisplayName("a snapshot grant without a resident loads nothing")
   void aSnapshotGrantWithoutAResidentLoadsNothing() {
-    HotKeyContext context = context(true, false, true);
+    HotContext context = context(true, false, true);
 
     HANDLER.onHot(context);
 
@@ -100,12 +102,12 @@ class HotKeyHandlerTest {
     verify(context, never()).prewarm();
   }
 
-  private static HotKeyContext context(boolean newlyHot, boolean liveEntry) {
+  private static HotContext context(boolean newlyHot, boolean liveEntry) {
     return context(newlyHot, liveEntry, false);
   }
 
-  private static HotKeyContext context(boolean newlyHot, boolean liveEntry, boolean fromSnapshot) {
-    HotKeyContext context = mock(HotKeyContext.class);
+  private static HotContext context(boolean newlyHot, boolean liveEntry, boolean fromSnapshot) {
+    HotContext context = mock(HotContext.class);
     when(context.newlyHot()).thenReturn(newlyHot);
     when(context.hasLiveEntry()).thenReturn(liveEntry);
     when(context.fromSnapshot()).thenReturn(fromSnapshot);

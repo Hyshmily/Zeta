@@ -15,36 +15,65 @@
  */
 package io.github.hyshmily.zeta.worker;
 
-import io.github.hyshmily.zeta.autoconfigure.ZetaActuatorAutoConfiguration;
-import io.github.hyshmily.zeta.worker.config.WorkerDetectionDefaults;
+import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.core.env.EnumerablePropertySource;
+import org.springframework.core.env.PropertySource;
+import org.springframework.core.io.ClassPathResource;
 
 /**
  * Entry point for the standalone HotKey Worker server.
  *
- * <p>Listens for batched reports from application instances, evaluates the sliding window against
- * the configured rules, and broadcasts HOT/COOL decisions back to the tenant's connected apps over
- * the stream transport.
+ * <p>Consumes batched reports from application instances, evaluates the shared sliding window
+ * against configured rules, and broadcasts HOT/COOL decisions to connected sessions.
  *
- * <p>The App-only {@code /actuator/hotkey} and {@code /actuator/hotkeyring} endpoint
- * auto-configuration is excluded: this process exposes health and, only when an operator opts in,
- * the Worker's own detection view.
- *
- * <p>{@link WorkerDetectionDefaults} is registered here rather than declared as a bean: it decides
- * whether the deployment configured a default rule while the environment is still being prepared.
+ * <p>Standalone defaults live under {@code META-INF/zeta-worker/} rather than the classpath root so
+ * embedding applications keep full control over their own {@code application.yml} and {@code
+ * logback-spring.xml}.
  */
-@SpringBootApplication(exclude = ZetaActuatorAutoConfiguration.class)
+@SpringBootApplication
 public class WorkerApplication {
 
-  /**
-   * Starts the standalone HotKey Worker server.
-   *
-   * @param args command-line arguments
-   */
+  static final String STANDALONE_CONFIG_RESOURCE = "META-INF/zeta-worker/application.yml";
+  static final String STANDALONE_LOGGING_CONFIG = "classpath:META-INF/zeta-worker/logback-spring.xml";
+
   public static void main(String[] args) {
+    createApplication().run(args);
+  }
+
+  static SpringApplication createApplication() {
     SpringApplication application = new SpringApplication(WorkerApplication.class);
-    application.addListeners(new WorkerDetectionDefaults());
-    application.run(args);
+    application.setDefaultProperties(loadStandaloneDefaults());
+    return application;
+  }
+
+  /**
+   * Loads standalone Worker defaults at {@code defaultProperties} precedence so application config,
+   * environment variables, and command-line arguments override them.
+   */
+  static Map<String, Object> loadStandaloneDefaults() {
+    ClassPathResource resource = new ClassPathResource(STANDALONE_CONFIG_RESOURCE);
+    YamlPropertySourceLoader loader = new YamlPropertySourceLoader();
+    Map<String, Object> defaults = new LinkedHashMap<>();
+    defaults.put("logging.config", STANDALONE_LOGGING_CONFIG);
+    try {
+      for (PropertySource<?> source : loader.load("zeta-worker-defaults", resource)) {
+        if (source instanceof EnumerablePropertySource<?> enumerable) {
+          for (String name : enumerable.getPropertyNames()) {
+            Object value = enumerable.getProperty(name);
+            if (value != null) {
+              defaults.put(name, value);
+            }
+          }
+        }
+      }
+    } catch (IOException ex) {
+      throw new IllegalStateException("Failed to load " + STANDALONE_CONFIG_RESOURCE, ex);
+    }
+    return defaults;
   }
 }

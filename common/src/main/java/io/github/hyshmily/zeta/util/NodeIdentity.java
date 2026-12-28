@@ -22,17 +22,18 @@ import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Identity of one application instance: the stable {@code instanceId} used in queue names and
- * message origin headers, and the 10-bit {@code nodeId} embedded in {@code dataVersion} stamps.
+ * Identity of one application instance: the stable {@code instanceId} used in direct-stream
+ * session naming and message origin headers, and the 10-bit {@code nodeId} embedded in
+ * {@code dataVersion} stamps.
  *
  * <p>Supplied as a Spring bean per context rather than a process-global mutable singleton, so
- * multiple contexts in the same JVM receive distinct instance IDs and queue names.
+ * multiple contexts in the same JVM receive distinct instance IDs and stream identities.
  *
  * <p><b>Resolution order:</b>
  * <ul>
- *   <li>{@code instanceId}: {@code zeta.local.instance-id} when non-blank; otherwise
+ *   <li>{@code instanceId}: {@code zeta.cluster.instance-id} when non-blank; otherwise
  *       {@code <server.port|SERVER_PORT|instance>-<HOSTNAME|local>-<8-char hex>}.</li>
- *   <li>{@code nodeId}: {@code zeta.local.node-id} ({@code 0..1023}) when set; otherwise a stable
+ *   <li>{@code nodeId}: {@code zeta.cluster.node-id} ({@code 0..1023}) when set; otherwise a stable
  *       CRC32 hash of {@code instanceId} masked to 10 bits.</li>
  * </ul>
  *
@@ -40,7 +41,7 @@ import org.jspecify.annotations.Nullable;
  * causing equal-version guards to skip updates in both directions. The {@code nodeId} is therefore
  * mutable: {@link #reassignNodeId(long)} lets the sync plane move this instance to an unoccupied id
  * when a collision is observed, without replacing the bean every collaborator holds. A heal is
- * process-local — it is re-derived on the next boot, and a pinned {@code zeta.local.node-id} is the
+ * process-local — it is re-derived on the next boot, and a pinned {@code zeta.cluster.node-id} is the
  * only way to keep a fleet off a colliding pair across restarts.
  */
 @Internal
@@ -56,12 +57,6 @@ public final class NodeIdentity {
   private static final String DEFAULT_PORT_SEGMENT = "instance";
   private static final String DEFAULT_HOST_SEGMENT = "local";
   private static final int AUTO_ID_SUFFIX_LENGTH = 8;
-
-  /**
-   * Non-negative process-wide JVM identifier exposed via Actuator. Never used in instance IDs
-   * because a process-wide value cannot distinguish multiple Spring contexts in one JVM.
-   */
-  private static final long JVM_ID = UUID.randomUUID().getMostSignificantBits() & Long.MAX_VALUE;
 
   private final String instanceId;
 
@@ -136,10 +131,10 @@ public final class NodeIdentity {
    * settings hold the same id — and a restart reproduces the id the previous process booted on,
    * including one the sync plane healed away from. That is the point of a pin: above the 10-bit
    * birthday bound (~38 instances) a derived collision is the normal state, and only
-   * {@code zeta.local.node-id} keeps a fleet off it.
+   * {@code zeta.cluster.node-id} keeps a fleet off it.
    *
-   * @param configuredInstanceId configured {@code zeta.local.instance-id}, or {@code null}/blank
-   * @param configuredNodeId     configured {@code zeta.local.node-id}, or {@code null} to derive
+   * @param configuredInstanceId configured {@code zeta.cluster.instance-id}, or {@code null}/blank
+   * @param configuredNodeId     configured {@code zeta.cluster.node-id}, or {@code null} to derive
    * @return the resolved {@link NodeIdentity}
    * @throws IllegalArgumentException if {@code configuredNodeId} is outside {@code [0, MAX_NODE_ID]}
    */
@@ -151,11 +146,11 @@ public final class NodeIdentity {
     long resolvedNode;
     if (configuredNodeId != null) {
       resolvedNode = configuredNodeId;
-      source = " from zeta.local.node-id";
+      source = " from zeta.cluster.node-id";
     } else {
       resolvedNode = deriveNodeId(resolvedInstance);
       source =
-        " derived from the instance id; set zeta.local.node-id explicitly for clusters above ~30 " +
+        " derived from the instance id; set zeta.cluster.node-id explicitly for clusters above ~30 " +
         "instances (10-bit collision risk)";
     }
 
@@ -167,11 +162,6 @@ public final class NodeIdentity {
       source
     );
     return identity;
-  }
-
-  /** Returns the stable non-negative process-wide JVM identifier for Actuator diagnostics. */
-  public static long getJvmId() {
-    return JVM_ID;
   }
 
   /**
@@ -187,7 +177,7 @@ public final class NodeIdentity {
     String hostname = System.getenv("HOSTNAME");
     String hostPart = (hostname != null && !hostname.isBlank()) ? hostname : DEFAULT_HOST_SEGMENT;
 
-    // Fresh per-context random suffix: the first 8 UUID chars are hex digits, short and safe in queue names.
+    // Fresh per-context random suffix: the first 8 UUID chars are hex digits, short and safe in stream identifiers.
     String suffix = UUID.randomUUID().toString().substring(0, AUTO_ID_SUFFIX_LENGTH);
     return portPart + "-" + hostPart + "-" + suffix;
   }

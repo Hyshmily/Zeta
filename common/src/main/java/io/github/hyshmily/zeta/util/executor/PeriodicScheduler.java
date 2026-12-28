@@ -15,15 +15,16 @@
  */
 package io.github.hyshmily.zeta.util.executor;
 
-import io.github.hyshmily.zeta.exception.ZetaExceptionHandler;
+import io.github.hyshmily.zeta.ZetaErrorListener;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.*;
+import java.util.function.LongSupplier;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
-import org.springframework.util.Assert;
 
 /**
  * A {@link ScheduledThreadPoolExecutor} whose periodic tasks are exception-safe and never overlap.
@@ -44,7 +45,7 @@ import org.springframework.util.Assert;
  *       back-to-back catch-up behaviour, which would burst heartbeat and window-sliding tasks
  *       after a slow run.</li>
  *   <li><b>Exception tolerance.</b> If a task throws {@link Throwable}, the exception is routed
- *       through {@link ZetaExceptionHandler} (WARN log by default, injectable handler chain) and
+ *       through the injected {@link ZetaErrorListener} (WARN log when absent) and
  *       the periodic chain continues. The JDK permanently cancels a periodic task after the
  *       first uncaught exception, which would silently kill cluster heartbeats, window sliding,
  *       and buffer flushes.</li>
@@ -101,6 +102,8 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
    * (cancellation, shutdown, or replacement by a re-registered command).
    */
   private final ConcurrentHashMap<Runnable, PeriodicChain> chains = new ConcurrentHashMap<>();
+  private final @Nullable ZetaErrorListener errorListener;
+  private final LongSupplier nanoSource;
 
   /**
    * Set before the registry sweep in {@link #shutdown()} and {@link #shutdownNow()}. A
@@ -116,7 +119,45 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
    * @param threadFactory the factory used when creating new threads
    */
   public PeriodicScheduler(int corePoolSize, ThreadFactory threadFactory) {
+    this(corePoolSize, threadFactory, System::nanoTime, null);
+  }
+
+  /**
+   * Creates a safe scheduled executor driven by {@code nanoSource} for its monotonic clock.
+   *
+   * @param corePoolSize  the number of threads to keep in the pool
+   * @param threadFactory the factory used when creating new threads
+   * @param nanoSource    the monotonic nanosecond clock source
+   */
+  public PeriodicScheduler(int corePoolSize, ThreadFactory threadFactory, LongSupplier nanoSource) {
+    this(corePoolSize, threadFactory, nanoSource, null);
+  }
+
+  /**
+   * Creates a safe scheduled executor reporting periodic task failures to {@code errorListener}.
+   */
+  public PeriodicScheduler(int corePoolSize, ThreadFactory threadFactory, @Nullable ZetaErrorListener errorListener) {
+    this(corePoolSize, threadFactory, System::nanoTime, errorListener);
+  }
+
+  /**
+   * Creates a safe scheduled executor driven by {@code nanoSource} and reporting periodic task
+   * failures to {@code errorListener}.
+   *
+   * @param corePoolSize  the number of threads to keep in the pool
+   * @param threadFactory the factory used when creating new threads
+   * @param nanoSource    the monotonic nanosecond clock source
+   * @param errorListener optional failure listener; {@code null} falls back to logging
+   */
+  public PeriodicScheduler(
+    int corePoolSize,
+    ThreadFactory threadFactory,
+    LongSupplier nanoSource,
+    @Nullable ZetaErrorListener errorListener
+  ) {
     super(corePoolSize, threadFactory);
+    this.nanoSource = Objects.requireNonNull(nanoSource, "nanoSource");
+    this.errorListener = errorListener;
     // Cancelled chain links must leave the delay queue immediately. Without this the JDK keeps
     // the cancelled ScheduledFutureTask — and every object the link closes over — queued for its
     // full delay, and a link cancelled concurrently with shutdown() keeps the pool from reaching
@@ -177,7 +218,9 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
   ) {
     // Matches JDK validation. A non-positive interval would otherwise produce a busy
     // self-rescheduling loop inside the chain.
-    Assert.isTrue(interval > 0, intervalName + " must be greater than zero");
+    if (interval <= 0) {
+      throw new IllegalArgumentException(intervalName + " must be greater than zero");
+    }
     if (closing || isShutdown()) {
       // A chain created after shutdown has no one to run it; the JDK contract is to refuse it here
       // rather than hand back a future that is already done.
@@ -290,7 +333,7 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
   // internals), and `nextRunTimeNanos` is read/written exclusively along the chain's serialized
   // execution path where the schedule() submission establishes the happens-before edge.
   @SuppressWarnings({ "java:S3077", "java:S3078" })
-  private final class PeriodicChain implements ScheduledFuture<Void>, Runnable {
+  final class PeriodicChain implements ScheduledFuture<Void>, Runnable {
 
     /** Positive = phase-anchored rate; negative = completion-relative delay. */
     private final long gapNanos;
@@ -310,7 +353,7 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
     private volatile @Nullable ScheduledFuture<?> current;
 
     /**
-     * Absolute slot of the next run, in {@link System#nanoTime()} scale. Only meaningful in rate
+     * Absolute slot of the next run, in {@link #nanoSource} scale. Only meaningful in rate
      * mode. It is read and written exclusively along the chain's own serialized execution path
      * (the {@code schedule()} submission establishes a happens-before edge between links), so a
      * plain field is safe.
@@ -353,7 +396,7 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
       if (gapNanos > 0L) {
         // Anchor the cadence phase: the first slot is now + initialDelay, and every subsequent
         // slot advances by exactly one period from here (see scheduleNext()).
-        nextRunTimeNanos = System.nanoTime() + initialDelayNanos;
+        nextRunTimeNanos = nanoSource.getAsLong() + initialDelayNanos;
       }
       scheduleLink(initialDelayNanos, true);
       return this;
@@ -382,10 +425,8 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
         terminate();
         throw e;
       } catch (Throwable t) {
-        // Exception tolerance: the throwable is reported through the injectable handler chain
-        // (WARN log by default) and the finally block below keeps the chain alive. The JDK
-        // would permanently cancel the task on the first uncaught exception.
-        ZetaExceptionHandler.handleException("PeriodicScheduler task threw; the next run is still scheduled", t);
+        // Exception tolerance: report the throwable and keep the chain alive.
+        TaskErrors.report(errorListener, "PeriodicScheduler task threw; the next run is still scheduled", t);
       } finally {
         if (!fatal) {
           scheduleNext();
@@ -407,7 +448,7 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
     private void scheduleNext() {
       long delayNanos;
       if (gapNanos > 0L) {
-        long now = System.nanoTime();
+        long now = nanoSource.getAsLong();
         nextRunTimeNanos += gapNanos;
         if (nextRunTimeNanos - now <= 0) {
           // The previous run overshot one or more slots. Skip every missed slot
@@ -464,7 +505,7 @@ public class PeriodicScheduler extends ScheduledThreadPoolExecutor {
       try {
         // decorateTask installs `current` before delayedExecute enqueues the link. Assigning the
         // return value here would republish a link that an immediate run has already superseded.
-        schedule(this, delayNanos, TimeUnit.NANOSECONDS);
+        var unused = schedule(this, delayNanos, TimeUnit.NANOSECONDS);
       } catch (RejectedExecutionException e) {
         // Executor is shutting down; the chain ends terminally. decorateTask has already
         // installed a wrapper the queue never accepted: terminate() cancels it and keeps the

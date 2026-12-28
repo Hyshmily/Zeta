@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.hotkeydetector.heavykeeper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,6 +45,8 @@ import org.junit.jupiter.api.Test;
  * introspection). The contract also makes the output deterministic under
  * mutation: each returned list is ordered by its OWN reported counts.
  */
+@ZetaContractTest
+@SuppressWarnings({ "FutureReturnValueIgnored", "ThreadPriorityCheck" })
 class HeavyKeeperSnapshotTest {
 
   /**
@@ -165,7 +168,7 @@ class HeavyKeeperSnapshotTest {
         start.await();
         while (!stop.get()) {
           hk.fading();
-          Thread.sleep(1);
+          Thread.yield();
         }
       } catch (Throwable e) {
         mutatorFailure.compareAndSet(null, e);

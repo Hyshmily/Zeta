@@ -17,6 +17,8 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -72,12 +74,18 @@ final class TimerWheel {
    * bucket counts, so the two arrays cannot drift.
    */
   private static final int[] SHIFT = new int[BUCKETS.length];
+  private static final VarHandle SCHEDULED_COUNT;
 
   static {
     int shift = 0;
     for (int level = 0; level < BUCKETS.length; level++) {
       SHIFT[level] = shift;
       shift += Integer.numberOfTrailingZeros(BUCKETS[level]);
+    }
+    try {
+      SCHEDULED_COUNT = MethodHandles.lookup().findVarHandle(TimerWheel.class, "scheduledCount", int.class);
+    } catch (ReflectiveOperationException e) {
+      throw new ExceptionInInitializerError(e);
     }
   }
 
@@ -127,8 +135,12 @@ final class TimerWheel {
   @GuardedBy("lock")
   private long wakeAtMs = Long.MAX_VALUE;
 
-  /** Entries currently linked in buckets (detached ones are not counted). Written under {@link #lock}, read lock-free. */
-  private volatile int scheduledCount;
+  /**
+   * Entries currently linked in buckets (detached ones are not counted). Written under {@link #lock}
+   * with release semantics and read lock-free via {@link #SCHEDULED_COUNT}.
+   */
+  @GuardedBy("lock")
+  private int scheduledCount;
 
   /** Wheel clock, monotonic milliseconds; moved by {@link #advance}. */
   @GuardedBy("lock")
@@ -176,7 +188,7 @@ final class TimerWheel {
       }
       if (entry.wheelState == SCHEDULED) {
         unlink(entry);
-        scheduledCount = scheduledCount - 1;
+        adjustScheduledCount(-1);
       }
       linkScheduled(entry);
       return true;
@@ -208,12 +220,13 @@ final class TimerWheel {
       }
       unlink(entry);
       entry.wheelState = UNSCHEDULED;
-      scheduledCount = scheduledCount - 1;
+      adjustScheduledCount(-1);
     } finally {
       lock.unlock();
     }
   }
 
+  @GuardedBy("lock")
   private void linkScheduled(HE entry) {
     if (entry.nextCheckAt <= clockMs) {
       // Due already: the owner's next drain evaluates it without waiting for a tick.
@@ -224,7 +237,7 @@ final class TimerWheel {
     }
     linkBucket(bucketIndex(entry.nextCheckAt), entry);
     entry.wheelState = SCHEDULED;
-    scheduledCount = scheduledCount + 1;
+    adjustScheduledCount(1);
     if (entry.nextCheckAt < wakeAtMs) {
       wakeIfAsleep();
     }
@@ -234,6 +247,7 @@ final class TimerWheel {
    * Wakes the owner at most once between two waits. Called under {@link #lock} by every path that
    * makes work available before the current sleep target.
    */
+  @GuardedBy("lock")
   private void wakeIfAsleep() {
     if (wakeAtMs != Long.MIN_VALUE) {
       wakeup.release();
@@ -309,6 +323,7 @@ final class TimerWheel {
    * the next {@link #pollDetached()} reaches both in one traversal. The {@code pending} list is
    * locked; the owner's batch is only ever touched by the advancing thread.
    */
+  @GuardedBy("lock")
   private void splicePending() {
     if (pending.wheelNext == pending) {
       return;
@@ -332,6 +347,7 @@ final class TimerWheel {
    * @param delta         the number of ticks crossed
    * @param previousTicks the tick index the previous advance stopped in
    */
+  @GuardedBy("lock")
   private void cascade(int level, long delta, long previousTicks) {
     HE[] buckets = wheel[level];
     int mask = buckets.length - 1;
@@ -372,7 +388,7 @@ final class TimerWheel {
         node = next;
       }
       if (detached > 0) {
-        scheduledCount = scheduledCount - detached;
+        adjustScheduledCount(-detached);
       }
     }
   }
@@ -389,6 +405,7 @@ final class TimerWheel {
    * @param timeMs the deadline
    * @return the bucket packed as {@code (level << 6) | slot}; every level has at most 64 slots
    */
+  @GuardedBy("lock")
   private int bucketIndex(long timeMs) {
     long xor = timeMs ^ clockMs;
     for (int level = 0; level < BUCKETS.length - 1; level++) {
@@ -400,6 +417,7 @@ final class TimerWheel {
   }
 
   /** Links a node into the bucket named by {@link #bucketIndex(long)} and marks the slot. */
+  @GuardedBy("lock")
   private void linkBucket(int bucket, HE node) {
     int level = bucket >>> 6;
     int slot = bucket & 63;
@@ -512,9 +530,14 @@ final class TimerWheel {
     return fromStart != 0L ? Long.numberOfTrailingZeros(fromStart) : Long.numberOfTrailingZeros(bits) + length - start;
   }
 
+  @GuardedBy("lock")
+  private void adjustScheduledCount(int delta) {
+    SCHEDULED_COUNT.setRelease(this, scheduledCount + delta);
+  }
+
   /** @return checks currently linked in the wheel's buckets */
   int scheduledCount() {
-    return scheduledCount;
+    return (int) SCHEDULED_COUNT.getAcquire(this);
   }
 
   /** Wakes the owner; used by shutdown. */

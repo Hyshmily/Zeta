@@ -18,7 +18,10 @@ package io.github.hyshmily.zeta.annotation;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import org.jspecify.annotations.Nullable;
 import org.springframework.aop.SpringProxy;
 import org.springframework.aop.TargetClassAware;
@@ -73,14 +76,24 @@ final class ProxySupport {
    *
    * @param candidate the object to unwrap
    * @return the innermost singleton target (possibly {@code candidate} itself), or {@code null} when
-   *         a layer exposes a dynamic target source
+   *         a layer exposes a dynamic target source or a proxy cycle
    */
   static @Nullable Object deepestSingletonTarget(Object candidate) {
     Object current = candidate;
+    Set<Object> seen = null;
     while (current instanceof Advised advised) {
       Object target = AopProxyUtils.getSingletonTarget(advised);
       if (target == null || target == current) {
         return null;
+      }
+      if (target instanceof Advised) {
+        if (seen == null) {
+          seen = Collections.newSetFromMap(new IdentityHashMap<>());
+          seen.add(candidate);
+        }
+        if (!seen.add(target)) {
+          return null;
+        }
       }
       current = target;
     }
@@ -89,6 +102,7 @@ final class ProxySupport {
 
   private static Object walk(Object candidate, Method method, @Nullable List<Advised> layers) {
     Object current = candidate;
+    Set<Object> seen = null;
     while (current instanceof Advised advised) {
       if (layers != null) {
         layers.add(advised);
@@ -101,6 +115,15 @@ final class ProxySupport {
         !implementsViews(advised, next, method.getDeclaringClass())
       ) {
         return current;
+      }
+      if (next instanceof Advised) {
+        if (seen == null) {
+          seen = Collections.newSetFromMap(new IdentityHashMap<>());
+          seen.add(candidate);
+        }
+        if (!seen.add(next)) {
+          return current;
+        }
       }
       current = next;
     }

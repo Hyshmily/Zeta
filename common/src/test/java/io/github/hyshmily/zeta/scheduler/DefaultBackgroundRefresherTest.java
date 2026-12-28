@@ -22,7 +22,11 @@ import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import io.github.hyshmily.zeta.autoconfigure.ZetaProperties;
+import com.github.benmanes.caffeine.cache.Expiry;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaLoadProperties;
+import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreaker;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
@@ -30,10 +34,13 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
-import io.github.hyshmily.zeta.policy.DefaultWarmRegistry;
+import io.github.hyshmily.zeta.policy.DefaultKeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
-import io.github.hyshmily.zeta.policy.WarmRegistry;
+import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
+import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -42,10 +49,14 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -54,11 +65,13 @@ import org.junit.jupiter.api.Test;
  * that already claimed the ticket completes the renewal's future only after its write-back, so the
  * caller reschedules from the settled entry.
  */
+@ZetaContractTest
 class DefaultBackgroundRefresherTest {
 
   private static final String KEY = "users:42";
-  private static final java.util.function.Predicate<Object> ACCEPT_ALL = value -> true;
+  private static final Predicate<Object> ACCEPT_ALL = value -> true;
 
+  private VirtualClock clock;
   private Cache<String, CacheEntry> cache;
   private Queue<Runnable> submitted;
   private TtlPolicy ttlPolicy;
@@ -66,16 +79,16 @@ class DefaultBackgroundRefresherTest {
   private DefaultBackgroundRefresher refresher;
 
   @BeforeEach
-  void setUp() {
-    TimeSource.start();
+  void setUp(VirtualClock clock) {
+    this.clock = clock;
     cache = Caffeine.newBuilder().build();
-    ZetaProperties properties = new ZetaProperties();
+    ZetaCacheProperties properties = new ZetaCacheProperties();
     ttlPolicy = new TtlPolicy(properties);
     submitted = new ConcurrentLinkedQueue<>();
     lifecycle = new EntryLifecycle(cache, properties);
     refresher = new DefaultBackgroundRefresher(
       cache,
-      inlineReloader(submitted::add, properties.getRefreshTimeoutMs()),
+      inlineReloader(submitted::add, new ZetaLoadProperties().refreshTimeoutMillis()),
       lifecycle,
       1
     );
@@ -110,7 +123,7 @@ class DefaultBackgroundRefresherTest {
     runSubmitted();
 
     assertThat(renewal.join()).isInstanceOf(BackgroundRefresher.RenewOutcome.Applied.class);
-    assertThat(cache.getIfPresent(KEY).getDataVersion()).isEqualTo(2L);
+    assertThat(cache.getIfPresent(KEY).dataVersion()).isEqualTo(2L);
   }
 
   @Test
@@ -129,26 +142,29 @@ class DefaultBackgroundRefresherTest {
 
     gated.triggerBackgroundRefresh(KEY, () -> new VersionedValue("fresh", 2L), ACCEPT_ALL);
     Runnable task = submitted.poll();
-    Thread soft = new Thread(task);
-    soft.start();
-    assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+    ExecutorService soft = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> softFuture = soft.submit(task);
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
 
-    var renewal = gated.renewHard(KEY, () -> new VersionedValue("hard", 3L), ACCEPT_ALL);
+      var renewal = gated.renewHard(KEY, () -> new VersionedValue("hard", 3L), ACCEPT_ALL);
+      assertThat(renewal.isDone()).isFalse();
+      release.countDown();
+      softFuture.get(5, TimeUnit.SECONDS);
 
-    // The soft settlement owns the ticket; the renewal's future must not complete before that
-    // write-back lands, or its caller would reschedule from the pre-refresh entry.
-    assertThat(renewal.isDone()).isFalse();
-    release.countDown();
-    soft.join();
-
-    assertThat(renewal.join()).isSameAs(BackgroundRefresher.RenewOutcome.Skipped.SOFT_REFRESH);
-    assertThat(cache.getIfPresent(KEY).getDataVersion()).isEqualTo(2L);
-    assertThat(cache.getIfPresent(KEY).getHardExpireAtMs()).isEqualTo(hardExpireAtMs);
-    assertThat(gated.availablePermits()).isEqualTo(1);
+      assertThat(renewal.join()).isSameAs(BackgroundRefresher.RenewOutcome.Skipped.SOFT_REFRESH);
+      assertThat(cache.getIfPresent(KEY).dataVersion()).isEqualTo(2L);
+      assertThat(cache.getIfPresent(KEY).getHardExpireAtMs()).isEqualTo(hardExpireAtMs);
+      assertThat(gated.availablePermits()).isEqualTo(1);
+    } finally {
+      release.countDown();
+      soft.shutdownNow();
+      assertThat(soft.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
   }
 
   @Test
-  void renewHard_shouldApplyWhenTheResidentExpiresDuringTheLoad() throws Exception {
+  void renewHard_shouldApplyWhenTheResidentExpiresDuringTheLoad() {
     long deadline = TimeSource.monotonicMillis() + 20L;
     cache.put(KEY, entryWithHardDeadline("old", 1L, deadline));
 
@@ -161,12 +177,12 @@ class DefaultBackgroundRefresherTest {
 
     assertThat(renewal.join()).isInstanceOf(BackgroundRefresher.RenewOutcome.Applied.class);
     CacheEntry resident = cache.getIfPresent(KEY);
-    assertThat(resident.getValue()).isEqualTo("fresh");
+    assertThat(resident.value()).isEqualTo("fresh");
     assertThat(resident.getHardExpireAtMs()).isGreaterThan(deadline);
   }
 
   @Test
-  void softRefresh_shouldNotWritePastTheHardDeadline() throws Exception {
+  void softRefresh_shouldNotWritePastTheHardDeadline() {
     long deadline = TimeSource.monotonicMillis() + 20L;
     cache.put(KEY, entryWithHardDeadline("old", 1L, deadline));
 
@@ -177,7 +193,7 @@ class DefaultBackgroundRefresherTest {
     task.run();
 
     CacheEntry resident = cache.getIfPresent(KEY);
-    assertThat(resident.getValue()).isEqualTo("old");
+    assertThat(resident.value()).isEqualTo("old");
     assertThat(resident.getHardExpireAtMs()).isEqualTo(deadline);
   }
 
@@ -244,7 +260,7 @@ class DefaultBackgroundRefresherTest {
     runSubmitted();
 
     CacheEntry resident = cache.getIfPresent(KEY);
-    assertThat(resident.getValue()).isEqualTo("old");
+    assertThat(resident.value()).isEqualTo("old");
     assertThat(resident.getSoftExpireAtMs()).isEqualTo(resident.getHardExpireAtMs());
     assertThat(refresher.availablePermits()).isEqualTo(1);
   }
@@ -270,7 +286,7 @@ class DefaultBackgroundRefresherTest {
     task.run();
 
     assertThat(cache.getIfPresent(KEY)).isSameAs(replacement);
-    assertThat(cache.getIfPresent(KEY).getValue()).isEqualTo("newer");
+    assertThat(cache.getIfPresent(KEY).value()).isEqualTo("newer");
   }
 
   /**
@@ -298,10 +314,11 @@ class DefaultBackgroundRefresherTest {
    * resident and finds nothing.
    */
   @Test
-  void renewHard_shouldApplyWhenTheLoadCrossesThePhysicalExpiry() throws Exception {
+  void renewHard_shouldApplyWhenTheLoadCrossesThePhysicalExpiry() {
     Cache<String, CacheEntry> expiring = Caffeine.newBuilder()
+      .ticker(clock::nanos)
       .expireAfter(
-        new com.github.benmanes.caffeine.cache.Expiry<String, CacheEntry>() {
+        new Expiry<String, CacheEntry>() {
           @Override
           public long expireAfterCreate(String key, CacheEntry value, long currentTime) {
             return remainingHardTtlNanos(value);
@@ -319,10 +336,10 @@ class DefaultBackgroundRefresherTest {
         }
       )
       .build();
-    ZetaProperties properties = new ZetaProperties();
+    ZetaCacheProperties properties = new ZetaCacheProperties();
     DefaultBackgroundRefresher gated = new DefaultBackgroundRefresher(
       expiring,
-      inlineReloader(submitted::add, properties.getRefreshTimeoutMs()),
+      inlineReloader(submitted::add, new ZetaLoadProperties().refreshTimeoutMillis()),
       new EntryLifecycle(expiring, properties),
       1
     );
@@ -340,7 +357,7 @@ class DefaultBackgroundRefresherTest {
     assertThat(renewal.join()).isInstanceOf(BackgroundRefresher.RenewOutcome.Applied.class);
     CacheEntry resident = expiring.getIfPresent(KEY);
     assertThat(resident).isNotNull();
-    assertThat(resident.getValue()).isEqualTo("fresh");
+    assertThat(resident.value()).isEqualTo("fresh");
     assertThat(resident.getHardExpireAtMs()).isGreaterThan(deadline);
     assertThat(gated.availablePermits()).isEqualTo(1);
   }
@@ -388,8 +405,8 @@ class DefaultBackgroundRefresherTest {
     runSubmitted();
 
     assertThat(calls).hasValue(1);
-    assertThat(cache.getIfPresent(k1).getValue()).isEqualTo("fresh1");
-    assertThat(cache.getIfPresent(k2).getValue()).isEqualTo("fresh2");
+    assertThat(cache.getIfPresent(k1).value()).isEqualTo("fresh1");
+    assertThat(cache.getIfPresent(k2).value()).isEqualTo("fresh2");
     assertThat(refresher.availablePermits()).isEqualTo(1);
     assertThat(refresher.isRefreshing(k1)).isFalse();
     assertThat(refresher.isRefreshing(k2)).isFalse();
@@ -397,16 +414,15 @@ class DefaultBackgroundRefresherTest {
 
   @Test
   void triggerBackgroundRefreshBatch_isolatesShardFailuresAndClosesRetryWindows() {
-    ZetaProperties properties = new ZetaProperties();
-    KeyPolicyRegistry policies = new KeyPolicyRegistry(properties);
-    DefaultWarmRegistry warm = DefaultWarmRegistry.create(policies);
-    warm.pattern("users:*", WarmRegistry.KeyRegistration::disableWarm);
-    warm.pattern("orders:*", WarmRegistry.KeyRegistration::disableWarm);
+    KeyPolicyStore policies = new KeyPolicyStore(new ZetaCacheProperties(), new ZetaWarmProperties());
+    KeyPolicyRegistry registry = DefaultKeyPolicyRegistry.create(policies);
+    registry.pattern("users:*", KeyPolicyRegistry.KeyRegistration::disableWarm);
+    registry.pattern("orders:*", KeyPolicyRegistry.KeyRegistration::disableWarm);
     policies.validateAndFreeze();
-    CircuitBreakerRegistry sharded = new CircuitBreakerRegistry(properties.getCircuitBreaker(), 100, policies);
+    CircuitBreakerRegistry sharded = new CircuitBreakerRegistry(new ZetaCircuitBreakerProperties(), 100, policies);
     DefaultBackgroundRefresher shardedRefresher = new DefaultBackgroundRefresher(
       cache,
-      new BackgroundReloader(submitted::add, Runnable::run, properties.getRefreshTimeoutMs(), sharded),
+      new BackgroundReloader(submitted::add, Runnable::run, new ZetaLoadProperties().refreshTimeoutMillis(), sharded),
       lifecycle,
       2
     );
@@ -432,7 +448,7 @@ class DefaultBackgroundRefresherTest {
       submitted.poll().run();
     }
 
-    assertThat(cache.getIfPresent("orders:1").getValue()).isEqualTo("o1-fresh");
+    assertThat(cache.getIfPresent("orders:1").value()).isEqualTo("o1-fresh");
     assertThat(cache.getIfPresent("users:1").getSoftExpireAtMs()).isEqualTo(
       cache.getIfPresent("users:1").getHardExpireAtMs()
     );
@@ -464,9 +480,9 @@ class DefaultBackgroundRefresherTest {
     runSubmitted();
 
     assertThat(renewal.join()).isInstanceOf(BackgroundRefresher.RenewOutcome.Applied.class);
-    assertThat(cache.getIfPresent(k1).getValue()).isEqualTo("fresh1");
+    assertThat(cache.getIfPresent(k1).value()).isEqualTo("fresh1");
     assertThat(cache.getIfPresent(k1).getHardExpireAtMs()).isGreaterThan(oldHardDeadline);
-    assertThat(cache.getIfPresent(k2).getValue()).isEqualTo("newer2");
+    assertThat(cache.getIfPresent(k2).value()).isEqualTo("newer2");
     assertThat(refresher.availablePermits()).isEqualTo(1);
   }
 
@@ -526,12 +542,12 @@ class DefaultBackgroundRefresherTest {
 
     runSubmitted();
 
-    assertThat(cache.getIfPresent(appliedKey).getValue()).isEqualTo("fresh-a");
-    assertThat(cache.getIfPresent(emptyKey).getValue()).isEqualTo("old-e");
+    assertThat(cache.getIfPresent(appliedKey).value()).isEqualTo("fresh-a");
+    assertThat(cache.getIfPresent(emptyKey).value()).isEqualTo("old-e");
     assertThat(cache.getIfPresent(emptyKey).getSoftExpireAtMs()).isEqualTo(
       cache.getIfPresent(emptyKey).getHardExpireAtMs()
     );
-    assertThat(cache.getIfPresent(declinedKey).getValue()).isEqualTo("old-d");
+    assertThat(cache.getIfPresent(declinedKey).value()).isEqualTo("old-d");
     assertThat(cache.getIfPresent(declinedKey).getSoftExpireAtMs()).isEqualTo(
       cache.getIfPresent(declinedKey).getHardExpireAtMs()
     );
@@ -561,17 +577,17 @@ class DefaultBackgroundRefresherTest {
     return registry;
   }
 
-  /** Sleeps until the monotonic deadline has passed, plus a small scheduling margin. */
-  private static void sleepPast(long deadlineMonoMs) throws InterruptedException {
+  /** Advances the virtual monotonic clock past {@code deadlineMonoMs}. */
+  private void sleepPast(long deadlineMonoMs) {
     long waitMs = deadlineMonoMs - TimeSource.monotonicMillis() + 5L;
     if (waitMs > 0L) {
-      Thread.sleep(waitMs);
+      clock.advanceMono(Duration.ofMillis(waitMs));
     }
   }
 
   /** A lifecycle that blocks the first staleness check, so a write can be observed mid-freeze. */
   private EntryLifecycle blockingLifecycle(CountDownLatch entered, CountDownLatch release, AtomicBoolean blockOnce) {
-    return new EntryLifecycle(cache, new ZetaProperties()) {
+    return new EntryLifecycle(cache, new ZetaCacheProperties()) {
       @Override
       public boolean staleAgainstInvalidation(String key, long version) {
         if (blockOnce.compareAndSet(true, false)) {

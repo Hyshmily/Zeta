@@ -15,7 +15,7 @@
  */
 package io.github.hyshmily.zeta.worker.detection.lifecycle;
 
-import io.github.hyshmily.zeta.model.ZetaDecision;
+import io.github.hyshmily.zeta.heat.ZetaDecision;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
@@ -336,7 +336,9 @@ public class HotKeyRegistry {
       }
       // A recovered window re-arms from now and clears the dwell; a window still below the cool band
       // keeps (or starts) the dwell and either re-arms it or cools on the deadline it just reached.
-      if (windowProbe.windowSumAt(fired.key(), now) >= rule.coolCount()) {
+      long currentSum = windowProbe.windowSumAt(fired.key(), now);
+      long ruleTotal = rule.hasShare() ? fired.binding().trafficSumAt(now) : 0L;
+      if (!rule.belowCoolBand(currentSum, ruleTotal)) {
         rearmNextProbe(fired, rule.firstDue(now), HE.NOT_BELOW, wheel);
         metrics.countRecheck();
         return null;

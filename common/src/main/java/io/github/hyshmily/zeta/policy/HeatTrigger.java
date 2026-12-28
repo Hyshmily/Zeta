@@ -20,8 +20,8 @@ package io.github.hyshmily.zeta.policy;
  * renewal of a resident key).
  *
  * <p><b>Global default is {@link #OFF}.</b> Neither registering a loader nor configuring a soft TTL
- * activates background warming; a pattern opts in explicitly via {@link WarmRegistry} or
- * {@code zeta.local.warm.overrides}. Every active trigger ({@code != OFF}) requires a resolvable
+ * activates background warming; a pattern opts in explicitly via {@link KeyPolicyRegistry} or
+ * {@code zeta.warm.overrides}. Every active trigger ({@code != OFF}) requires a resolvable
  * loader at startup.
  *
  * <p>The enum describes the source of the permission, not the action itself: prewarm and keep-warm
@@ -62,18 +62,29 @@ public enum HeatTrigger {
     this.mask = mask;
   }
 
-  /** Whether this trigger accepts the local TopK signal. */
+  /**
+   * Whether this trigger accepts the local TopK signal: {@code true} for {@link #LOCAL} and
+   * {@link #ANY}, {@code false} for {@link #OFF} and {@link #CLUSTER}.
+   *
+   * @return whether local TopK membership can fire this trigger
+   */
   public boolean allowsLocal() {
     return (mask & LOCAL_BIT) != 0;
   }
 
-  /** Whether this trigger accepts a Worker cluster lease. */
+  /**
+   * Whether this trigger accepts a Worker cluster lease: {@code true} for {@link #CLUSTER} and
+   * {@link #ANY}, {@code false} for {@link #OFF} and {@link #LOCAL}.
+   *
+   * @return whether a live cluster lease can fire this trigger
+   */
   public boolean allowsCluster() {
     return (mask & CLUSTER_BIT) != 0;
   }
 
   /**
-   * Whether this trigger accepts two already-computed heat signals.
+   * Whether this trigger accepts two already-computed heat signals. Pure bit-mask matching with no
+   * detector or lease lookup: the caller decides which signals are currently hot.
    *
    * @param localHot   whether the local TopK holds the key
    * @param clusterHot whether a valid cluster lease holds the key

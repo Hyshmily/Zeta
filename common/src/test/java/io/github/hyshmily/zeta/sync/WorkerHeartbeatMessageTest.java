@@ -19,12 +19,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
 /**
  * The heartbeat record's own invariants: one normalized Worker identity and one optional tenant.
  * Frame encoding and decoding are covered by {@code WireCodecTest}.
  */
+@ZetaUnitTest
 class WorkerHeartbeatMessageTest {
 
   @Test
@@ -35,6 +37,10 @@ class WorkerHeartbeatMessageTest {
     assertThat(hb.workerId()).isEqualTo("w-1");
     assertThat(hb.epoch()).isEqualTo(2L);
     assertThat(hb.appName()).isNull();
+    assertThat(hb.draining()).isFalse();
+
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(4L, "w-2", 5L, "order", true);
+    assertThat(draining.draining()).isTrue();
   }
 
   /** A padded id is one Worker on the wire, whichever end trimmed it. */

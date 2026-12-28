@@ -18,17 +18,14 @@ package io.github.hyshmily.zeta.worker.detection.lifecycle;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.argThat;
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.timeout;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 
-import io.github.hyshmily.zeta.model.DecisionKind;
-import io.github.hyshmily.zeta.model.ZetaDecision;
-import io.github.hyshmily.zeta.util.TimeSource;
+import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.heat.ZetaDecision;
+import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.testkit.sync.Await;
+import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
@@ -37,15 +34,20 @@ import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.dispatch.DecisionDispatcher;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** The wheel thread fires a due check once, submits its COOL, and releases the seat. */
+/** The wheel thread fires due checks once, isolates failures/interrupts, and stops cleanly. */
+@ZetaContractTest
 class CoolingSchedulerTest {
 
   private static final HotKeyRule DEFAULT = new HotKeyRule(
@@ -63,11 +65,10 @@ class CoolingSchedulerTest {
 
   private SimpleMeterRegistry meterRegistry;
   private WorkerDetectionMetrics metrics;
-  private CoolingWheels wheels;
-  private HotKeyRegistry registry;
   private DecisionDispatcher dispatcher;
   private CoolingScheduler scheduler;
-  private HotKeyRule rule;
+  private HotKeyRegistry registry;
+  private CoolingWheels wheels;
   private RuleBinding binding;
 
   @BeforeEach
@@ -75,16 +76,10 @@ class CoolingSchedulerTest {
     meterRegistry = new SimpleMeterRegistry();
     metrics = new WorkerDetectionMetrics(meterRegistry);
     wheels = new CoolingWheels(1);
-    rule = new HotKeyRule("expire", MatchType.PREFIX, "k", 0, 0, 1, 0L, 0L, 50L, null);
+    HotKeyRule rule = new HotKeyRule("expire", MatchType.PREFIX, "k", 0, 0, 1, 0L, 0L, 50L, null);
     binding = binding(rule);
-    registry = new HotKeyRegistry(4, metrics, new AtomicLong(), (key, now) -> 0, wheels);
+    registry = new HotKeyRegistry(4, metrics, new AtomicLong(), (key, now) -> 0L, wheels);
     dispatcher = mock(DecisionDispatcher.class);
-  }
-
-  private RuleBinding binding(HotKeyRule hotKeyRule) {
-    RuleSet set = RuleSet.of(List.of(hotKeyRule), DEFAULT);
-    RuleResolver resolver = new RuleResolver(set, 4, metrics);
-    return Objects.requireNonNull(resolver.binding(hotKeyRule.id()));
   }
 
   @AfterEach
@@ -95,29 +90,37 @@ class CoolingSchedulerTest {
     meterRegistry.close();
   }
 
+  private RuleBinding binding(HotKeyRule hotKeyRule) {
+    RuleSet set = RuleSet.of(List.of(hotKeyRule), DEFAULT);
+    RuleResolver resolver = new RuleResolver(set, 4, metrics);
+    return Objects.requireNonNull(resolver.binding(hotKeyRule.id()));
+  }
+
   @Test
-  void aDueCheckIsEvaluatedOnceAndItsCoolIsSubmitted() {
+  void aDueCheckIsEvaluatedOnceAndItsCoolIsSubmitted(VirtualClock clock) {
+    List<ZetaDecision> submitted = new CopyOnWriteArrayList<>();
+    doAnswer(invocation -> submitted.add(invocation.getArgument(0)))
+      .when(dispatcher)
+      .submit(any(ZetaDecision.class));
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
     scheduler.start();
     assertThat(registry.promote("k1", binding)).isNotNull();
     assertThat(wheels.scheduledCount()).isEqualTo(1);
 
-    verify(dispatcher, timeout(2_000)).submit(
-      argThat((ZetaDecision cool) -> cool != null && cool.kind() == DecisionKind.COOL)
-    );
+    clock.advanceMono(Duration.ofMillis(50));
+    wheels.signalAll();
+
+    Await.until(() -> submitted.size() == 1);
+    assertThat(submitted.get(0).kind()).isEqualTo(DecisionKind.COOL);
     assertThat(registry.isHot("k1")).isFalse();
     assertThat(wheels.scheduledCount()).isZero();
   }
 
-  /**
-   * A per-check Error is isolated at the wheel owner's boundary: the owner survives, and the rest of
-   * the due batch is drained on its next round. A dead owner leaves every key on its wheel
-   * unscheduled, and the repair pass cannot replace it.
-   */
+  /** A per-check Error is isolated so the wheel owner continues draining remaining due entries. */
   @Test
-  void aFailingCheckDoesNotKillTheWheel() {
-    wheels = new CoolingWheels(1);
+  void aFailingCheckDoesNotKillTheWheel(VirtualClock clock) {
     AtomicBoolean failed = new AtomicBoolean();
+    List<ZetaDecision> submitted = new CopyOnWriteArrayList<>();
     HotKeyRule low = new HotKeyRule("low", MatchType.PREFIX, "k", 0, 0, 5, 1, 0L, 50L, null);
     RuleBinding lowBinding = binding(low);
     registry = new HotKeyRegistry(
@@ -132,46 +135,52 @@ class CoolingSchedulerTest {
       },
       wheels
     );
-    dispatcher = mock(DecisionDispatcher.class);
+    doAnswer(invocation -> submitted.add(invocation.getArgument(0)))
+      .when(dispatcher)
+      .submit(any(ZetaDecision.class));
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
     scheduler.start();
 
     assertThat(registry.promote("k1", lowBinding)).isNotNull();
     assertThat(registry.promote("k2", lowBinding)).isNotNull();
+    clock.advanceMono(Duration.ofMillis(50));
+    wheels.signalAll();
 
-    verify(dispatcher, timeout(2_000)).submit(argThat(CoolingSchedulerTest::isCool));
+    Await.until(() -> submitted.size() == 1);
+    assertThat(submitted.get(0).kind()).isEqualTo(DecisionKind.COOL);
     assertThat(registry.size()).as("the poisoned key stays hot and the other cooled").isEqualTo(1);
   }
 
-  /**
-   * A failing submission is isolated at the same boundary: the wheel owner keeps draining the rest
-   * of the due batch.
-   */
+  /** A failing submission is isolated so the wheel owner keeps draining the batch. */
   @Test
-  void aFailingSubmissionDoesNotKillTheWheel() {
-    wheels = new CoolingWheels(1);
+  void aFailingSubmissionDoesNotKillTheWheel(VirtualClock clock) {
+    AtomicInteger attempts = new AtomicInteger();
     HotKeyRule low = new HotKeyRule("low", MatchType.PREFIX, "k", 0, 0, 5, 1, 0L, 50L, null);
     RuleBinding lowBinding = binding(low);
-    registry = new HotKeyRegistry(4, metrics, new AtomicLong(), (key, now) -> 0, wheels);
-    dispatcher = mock(DecisionDispatcher.class);
-    doThrow(new AssertionError("poisoned submission")).doNothing().when(dispatcher).submit(any(ZetaDecision.class));
+    doAnswer(invocation -> {
+      if (attempts.incrementAndGet() == 1) {
+        throw new AssertionError("poisoned submission");
+      }
+      return null;
+    })
+      .when(dispatcher)
+      .submit(any(ZetaDecision.class));
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
     scheduler.start();
 
     assertThat(registry.promote("k1", lowBinding)).isNotNull();
     assertThat(registry.promote("k2", lowBinding)).isNotNull();
+    clock.advanceMono(Duration.ofMillis(50));
+    wheels.signalAll();
 
-    verify(dispatcher, timeout(2_000).times(2)).submit(any(ZetaDecision.class));
+    Await.until(() -> attempts.get() == 2);
   }
 
-  /**
-   * An interrupt observed while the scheduler is running is not a shutdown: the owner clears it and
-   * keeps advancing, instead of leaving every key on its wheel unscheduled.
-   */
+  /** An interrupt while running is cleared and does not terminate the wheel owner. */
   @Test
-  void anUnexpectedInterruptDoesNotKillTheWheel() throws InterruptedException {
-    wheels = new CoolingWheels(1);
+  void anUnexpectedInterruptDoesNotKillTheWheel(VirtualClock clock) {
     AtomicBoolean interrupted = new AtomicBoolean();
+    List<ZetaDecision> submitted = new CopyOnWriteArrayList<>();
     HotKeyRule low = new HotKeyRule("low", MatchType.PREFIX, "k", 0, 0, 5, 1, 0L, 50L, null);
     RuleBinding lowBinding = binding(low);
     registry = new HotKeyRegistry(
@@ -186,40 +195,40 @@ class CoolingSchedulerTest {
       },
       wheels
     );
-    dispatcher = mock(DecisionDispatcher.class);
+    doAnswer(invocation -> submitted.add(invocation.getArgument(0)))
+      .when(dispatcher)
+      .submit(any(ZetaDecision.class));
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
     scheduler.start();
 
     assertThat(registry.promote("k1", lowBinding)).isNotNull();
-    verify(dispatcher, timeout(2_000)).submit(argThat(CoolingSchedulerTest::isCool));
+    clock.advanceMono(Duration.ofMillis(50));
+    wheels.signalAll();
+    Await.until(() -> submitted.size() == 1);
 
-    // Let the owner reach the wait and observe the interrupt before the next key becomes due.
-    Thread.sleep(100L);
     assertThat(registry.promote("k2", lowBinding)).isNotNull();
-    verify(dispatcher, timeout(2_000).times(2)).submit(argThat(CoolingSchedulerTest::isCool));
+    clock.advanceMono(Duration.ofMillis(50));
+    wheels.signalAll();
+    Await.until(() -> submitted.size() == 2);
+    assertThat(submitted).allMatch(decision -> decision.kind() == DecisionKind.COOL);
   }
 
-  /** A shutdown wakes a thread waiting on an empty wheel instead of letting it burn the join timeout. */
+  /** Shutdown wakes a thread waiting on an empty wheel immediately. */
   @Test
-  void shutdownWakesAnIdleThread() {
+  void shutdownWakesAnIdleThread(VirtualClock clock) {
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
     scheduler.start();
 
     long start = System.nanoTime();
     scheduler.shutdown();
-    long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
     assertThat(elapsedMs).isLessThan(1_000L);
   }
 
-  /**
-   * A shutdown that reaches the scheduler before {@code start()} — a context that failed while
-   * initializing, where {@code @PreDestroy} still runs — must leave it permanently stopped. It used
-   * to return without recording anything, so a later start quietly launched threads into a context
-   * that was already closing.
-   */
+  /** Shutdown before start leaves the scheduler permanently stopped. */
   @Test
-  void aShutdownBeforeStartPermanentlyStopsTheScheduler() {
+  void aShutdownBeforeStartPermanentlyStopsTheScheduler(VirtualClock clock) {
     scheduler = new CoolingScheduler(wheels, registry, dispatcher);
 
     scheduler.shutdown();
@@ -228,9 +237,5 @@ class CoolingSchedulerTest {
     assertThatThrownBy(scheduler::start)
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("already been shut down");
-  }
-
-  private static boolean isCool(ZetaDecision decision) {
-    return decision != null && decision.kind() == DecisionKind.COOL;
   }
 }

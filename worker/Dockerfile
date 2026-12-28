@@ -1,55 +1,59 @@
-# Zeta Worker 集群的决策面。App 通过下面的流端口连入：上报流入，HOT/COOL 决策与心跳流出，无 broker。
-# Zeta Worker — the cluster's decision plane. Apps connect to the stream port below (reports in,
-# HOT/COOL decisions and heartbeats out); no broker.
-#
-# 构建前提：本 Dockerfile 复制已打包的 JAR，因此先打包：
-#   mvn clean package -pl worker -am
-#   docker build -t zeta-worker worker/
-# Build prerequisite — this Dockerfile copies the packaged JAR, so package first:
-#   mvn clean package -pl worker -am
-#   docker build -t zeta-worker worker/
+# Zeta Worker — cluster decision plane (gRPC stream port 9090, Actuator management port 8080).
+# Zeta Worker 集群决策面容器镜像（gRPC 流端口 9090，Actuator 管理端口 8080）。
+# Build prerequisite: mvn clean package -pl worker -am
+#                     docker build -t zeta-worker worker/
+# 构建前置步骤：先执行 mvn clean package -pl worker -am 生成 worker/target/zeta-worker-*-exec.jar，
+#              再执行 docker build -t zeta-worker worker/ 构建镜像。
+
+# Stage 1: extract Spring Boot layered JAR so dependencies cache separately from application classes.
+# 阶段 1：按 Spring Boot 分层模式解压 JAR，使依赖层与应用类分开缓存。
+FROM eclipse-temurin:17-jre AS extractor
+WORKDIR /build
+COPY target/zeta-worker-*-exec.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --layers --destination extracted
+
+# Stage 2: minimal JRE runtime with curl (for HEALTHCHECK), non-root user zeta (10001), and epoch directory.
+# 阶段 2：最小 JRE 运行镜像，安装 curl 供健康检查使用，创建非 root 用户 zeta（UID/GID 10001）及 epoch 持久化目录。
 FROM eclipse-temurin:17-jre
 
-# 安装 curl 供下面的 HEALTHCHECK 使用：temurin 的 JRE 镜像不保证运行包里带 curl。
-# curl backs the HEALTHCHECK below. Install it explicitly: the temurin JRE image does not guarantee
-# curl in its runtime package set.
+# Apply Ubuntu security updates, install curl for HEALTHCHECK, and drop the unused pebble binary
+# baked into the base image (no package owns it, so apt cannot update it).
+# 应用 Ubuntu 安全更新、安装 curl 供健康检查使用，并移除基础镜像内置且无软件包归属的 pebble 二进制（apt 无法更新它）。
 RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
   && apt-get install -y --no-install-recommends curl \
   && rm -rf /var/lib/apt/lists/* \
+  && rm -f /usr/bin/pebble \
   && groupadd --gid 10001 zeta \
-  && useradd --uid 10001 --gid zeta --no-create-home --shell /usr/sbin/nologin zeta
+  && useradd --uid 10001 --gid zeta --no-create-home --shell /usr/sbin/nologin zeta \
+  && mkdir -p /var/lib/zeta \
+  && chown zeta:zeta /var/lib/zeta
 
 WORKDIR /app
-COPY --chown=zeta:zeta target/zeta-worker-*.jar app.jar
+# Copy layers from least- to most-frequently changed for optimal Docker build cache reuse.
+# 按变更频率由低到高复制分层目录，最大化镜像层缓存命中率。
+COPY --from=extractor --chown=zeta:zeta /build/extracted/dependencies/ ./
+COPY --from=extractor --chown=zeta:zeta /build/extracted/spring-boot-loader/ ./
+COPY --from=extractor --chown=zeta:zeta /build/extracted/snapshot-dependencies/ ./
+COPY --from=extractor --chown=zeta:zeta /build/extracted/application/ ./
 
-# Epoch 存储：Worker 每次启动都会抬高 epoch，App 会拒绝没有抬高 epoch 的实例发出的决策。
-# 把卷挂到 /var/lib/zeta（docker-compose.yml 把 worker_epoch 映射到这里）；新建的命名卷会继承
-# 镜像中该目录的属主，因此不需要额外 chown。
-# Epoch storage: the Worker raises its epoch on every start and Apps reject decisions from an
-# incarnation that does not raise it. Mount a volume at /var/lib/zeta (docker-compose.yml maps
-# worker_epoch here); a fresh named volume inherits this directory's ownership from the image.
-RUN mkdir -p /var/lib/zeta && chown zeta:zeta /var/lib/zeta
-ENV ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch
+# Default epoch file path, hot-reloaded external config directory, and operator JVM override hook.
+# 默认 epoch 持久化文件路径、支持热加载的外部配置目录，以及供运维追加 JVM 参数的 JAVA_OPTS 环境变量。
+ENV ZETA_WORKER_EPOCH_FILE=/var/lib/zeta/epoch \
+  SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/etc/zeta/ \
+  JAVA_OPTS=""
 
+# Run unprivileged as UID/GID 10001; expose management (8080) and gRPC stream (9090) ports.
+# 以非特权用户 zeta（UID/GID 10001）运行；暴露管理端口 8080 与 gRPC 流端口 9090。
 USER zeta
 
-# 9090 是流端口（App 上行、决策与心跳下行），8080 是管理端口（健康检查）。
-# 9090 is the stream port (App uplink, decisions and heartbeats down); 8080 is management/health.
 EXPOSE 8080 9090
 
-# 运维逃生口（例如 JAVA_OPTS=-Xmx512m）。默认留空：JVM 会按容器限额自行决定堆大小（UseContainerSupport）。
-# Operational escape hatch (e.g. JAVA_OPTS=-Xmx512m). Unset by default: the JVM sizes its heap from
-# the container limit on its own (UseContainerSupport).
-ENV JAVA_OPTS=""
-
-# 只做存活探针：重启会丢弃内存中的窗口并抬高 epoch，因此不能因为进程自己能恢复的问题而重启。
-# 就绪状态由 Spring 上下文决定；流端口绑定失败会直接启动失败，不会谎报就绪。
-# Liveness only: a restart discards the in-memory windows and raises the epoch, so it must not be
-# triggered by anything the process can recover from on its own. Readiness is the context state, and
-# the stream endpoint fails startup when its port cannot be bound.
+# Container liveness check against the Spring Boot Actuator liveness endpoint.
+# 通过 Spring Boot Actuator 存活端点执行容器健康检查。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD curl -fsS http://localhost:8080/actuator/health/liveness || exit 1
 
-# exec 让 java 成为 PID 1（SIGTERM 直达 JVM）；"$@" 透传 docker run / k8s args，zeta-worker 占住 $0。
-# exec keeps java as PID 1; "$@" relays docker run / k8s args, zeta-worker occupies $0.
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar \"$@\"", "zeta-worker"]
+# Use exec so JVM is PID 1 and receives SIGTERM directly; cap heap (65%) and direct memory (256m), exit fast on OOM.
+# 使用 exec 让 JVM 成为 PID 1 以直接接收 SIGTERM；限制堆内存上限为 65%、直接内存上限为 256m，OOM 时立即退出。
+ENTRYPOINT ["sh", "-c", "exec java -XX:MaxRAMPercentage=65 -XX:MaxDirectMemorySize=256m -XX:+ExitOnOutOfMemoryError $JAVA_OPTS -jar /app/app.jar \"$@\"", "zeta-worker"]

@@ -26,7 +26,8 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * The one path every background reload goes through: the soft refresh, the hard renewal, the
- * keep-warm renewal and a peer {@code REFRESH} all ask this object to run {@link CacheLoader#reload}
+ * keep-warm renewal and a peer {@code REFRESH} all ask this object to run
+ * {@link io.github.hyshmily.zeta.CacheLoader#reload}
  * off the caller's stack.
  *
  * <p><b>Why one path.</b> The three guarantees a background reload needs are only sound together:
@@ -280,16 +281,7 @@ public final class BackgroundReloader {
    * One admitted load's breaker stamp. Exactly one terminal call — {@link #settle} or
    * {@link #abandoned} — reaches the breaker.
    */
-  private static final class Admission {
-
-    private final @Nullable CircuitBreaker breaker;
-    private final long stamp;
-
-    private Admission(@Nullable CircuitBreaker breaker, long stamp) {
-      this.breaker = breaker;
-      this.stamp = stamp;
-    }
-
+  private record Admission(@Nullable CircuitBreaker breaker, long stamp) {
     /** @return whether this load may run */
     private boolean admitted() {
       return stamp != CircuitBreaker.STAMP_REJECTED;

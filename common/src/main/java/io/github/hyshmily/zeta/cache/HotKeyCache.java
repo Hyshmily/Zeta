@@ -17,27 +17,28 @@ package io.github.hyshmily.zeta.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
+import io.github.hyshmily.zeta.BatchCacheLoader;
+import io.github.hyshmily.zeta.CacheLoader;
+import io.github.hyshmily.zeta.EntryView;
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.ZetaCacheStats;
+import io.github.hyshmily.zeta.ZetaSuppressedException;
 import io.github.hyshmily.zeta.cache.cachesupport.TransactionSupport;
 import io.github.hyshmily.zeta.cache.cachesupport.circuitbreaker.CircuitBreakerRegistry;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.EntryLifecycle;
-import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlContract;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.BatchCacheLoader;
-import io.github.hyshmily.zeta.cache.cachesupport.loader.CacheLoader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.LoaderOutcome;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.GetPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.InvalidatePolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.RefreshPolicy;
-import io.github.hyshmily.zeta.cache.cachesupport.policy.StalePolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.EntryMutations;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.VersionedValue;
-import io.github.hyshmily.zeta.exception.ZetaSuppressedException;
 import io.github.hyshmily.zeta.heat.WarmOutcome;
-import io.github.hyshmily.zeta.model.ZetaCacheStats;
+import io.github.hyshmily.zeta.policy.GetPolicy;
+import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.RefreshPolicy;
+import io.github.hyshmily.zeta.policy.StalePolicy;
+import io.github.hyshmily.zeta.policy.Ttl;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
@@ -54,7 +55,6 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -116,14 +116,18 @@ public class HotKeyCache {
   /** Request-level hit counter for load-capable read paths (excludes {@code peek()}). */
   private final LongAdder requestHits = new LongAdder();
 
+  /** Keys currently executing an asynchronous soft refresh (prevents overlapping reloads). */
+  private final Set<String> asyncSoftRefreshes = ConcurrentHashMap.newKeySet();
+
   /** Optional local renewal scheduler installed after construction; {@code null} disables warming. */
   private volatile @Nullable WarmScheduler warmScheduler;
 
   /**
-   * Resolves a key's pattern TTL contract for an implicit fill (read-through miss); {@code null}
-   * when no policy registry is wired, leaving the global defaults as the only lifetime.
+   * Resolves a key's pattern TTL contract for an implicit fill (read-through miss) or an inheriting
+   * {@code put}/{@code putAll}; {@code null} when no policy registry is wired, leaving the global
+   * defaults as the only lifetime.
    */
-  private final @Nullable Function<String, TtlContract> patternTtlResolver;
+  private final @Nullable Function<String, Ttl> patternTtlResolver;
 
   /**
    * Creates the L1 cache orchestrator.
@@ -146,7 +150,7 @@ public class HotKeyCache {
     AccessCounter accessCounter,
     BroadcastBuffer broadcastBuffer,
     StampClock stampClock,
-    @Nullable Function<String, TtlContract> patternTtlResolver
+    @Nullable Function<String, Ttl> patternTtlResolver
   ) {
     this.caffeineCache = caffeineCache;
     this.singleFlight = singleFlight;
@@ -168,6 +172,16 @@ public class HotKeyCache {
     this.warmScheduler = warmScheduler;
   }
 
+  /** Returns cumulative request-level cache hits. */
+  public long hitCount() {
+    return requestHits.sum();
+  }
+
+  /** Returns cumulative request-level cache misses. */
+  public long missCount() {
+    return requestMisses.sum();
+  }
+
   /**
    * Returns request-level hit/miss statistics together with Caffeine eviction count and estimated
    * entry count.
@@ -179,6 +193,27 @@ public class HotKeyCache {
     long misses = requestMisses.sum();
     CacheStats counters = caffeineCache.stats();
     return new ZetaCacheStats(hits, misses, counters.evictionCount(), caffeineCache.estimatedSize());
+  }
+
+  /**
+   * Returns a read-only {@link EntryView} snapshot of all currently resident L1 entries.
+   */
+  public Map<String, EntryView> entrySnapshot() {
+    long now = TimeSource.monotonicMillis();
+    Map<String, CacheEntry> raw = caffeineCache.asMap();
+    Map<String, EntryView> snapshot = new LinkedHashMap<>(CollectionSizing.capacity(raw.size()));
+    raw.forEach((key, entry) -> {
+      EntryView view = ttlPolicy.view(entry, now);
+      if (view != null) {
+        snapshot.put(key, view);
+      }
+    });
+    return Collections.unmodifiableMap(snapshot);
+  }
+
+  /** Runs pending Caffeine maintenance (expiry, eviction, removal notifications). */
+  public void cleanUp() {
+    caffeineCache.cleanUp();
   }
 
   /**
@@ -218,23 +253,24 @@ public class HotKeyCache {
    * counting. Logically expired entries are evicted as a side effect.
    *
    * @param cacheKey the business key to inspect
-   * @param <T>      the expected value type
+   * @param <V>      the expected value type
    * @return the resident value, or {@code null} on a miss or logical expiry
    */
-  public <T> @Nullable T peek(String cacheKey) {
+  public <V> @Nullable V peek(String cacheKey) {
     return unwrap(residentEntry(cacheKey));
   }
 
   /**
-   * Type-safe form of {@link #peek(String)}: returns the resident value when it is an instance of
-   * {@code type}, or {@code null} when absent, hard-expired, or of another type.
+   * Type-safe form of {@link #peek(String)}: returns the resident value cast to {@code type}, or
+   * {@code null} when absent or hard-expired.
    *
    * @param cacheKey the business key to inspect
    * @param type     the expected value class
-   * @param <T>      the expected value type
+   * @param <V>      the expected value type
    * @return the resident value cast to {@code type}, or {@code null}
+   * @throws ClassCastException when the resident value is not assignable to {@code type}
    */
-  public <T> @Nullable T peek(String cacheKey, Class<T> type) {
+  public <V> @Nullable V peek(String cacheKey, Class<V> type) {
     return unwrapAs(residentEntry(cacheKey), type);
   }
 
@@ -260,23 +296,24 @@ public class HotKeyCache {
    * monotonic clock sample, evicting hard-expired entries and omitting keys with no servable value.
    *
    * @param cacheKeys the validated, distinct business keys to inspect
-   * @param <T>       the expected value type
+   * @param <V>       the expected value type
    * @return insertion-ordered map of servable key → value; absent or hard-expired keys are omitted
    */
-  public <T> Map<String, T> peekAll(List<String> cacheKeys) {
+  public <V> Map<String, V> peekAll(List<String> cacheKeys) {
     return peekBatch(cacheKeys, (entry, ignored) -> unwrap(entry));
   }
 
   /**
    * Type-safe form of {@link #peekAll(List)}: quietly inspects each validated, distinct key against
-   * one monotonic clock sample, omitting absent, hard-expired, and mismatched-type entries.
+   * one monotonic clock sample, omitting absent and hard-expired entries.
    *
    * @param cacheKeys the validated, distinct business keys to inspect
    * @param type      the expected value class
-   * @param <T>       the expected value type
+   * @param <V>       the expected value type
    * @return insertion-ordered map of servable key → value matching {@code type}
+   * @throws ClassCastException when a resident value is not assignable to {@code type}
    */
-  public <T> Map<String, T> peekAll(List<String> cacheKeys, Class<T> type) {
+  public <V> Map<String, V> peekAll(List<String> cacheKeys, Class<V> type) {
     return peekBatch(cacheKeys, (entry, ignored) -> unwrapAs(entry, type));
   }
 
@@ -288,11 +325,17 @@ public class HotKeyCache {
    * @return insertion-ordered map of servable key → {@link EntryView}; absent or hard-expired keys
    *         are omitted
    */
-  public Map<String, EntryView> peekEntries(List<String> cacheKeys) {
+  public Map<String, EntryView> peekAllEntries(List<String> cacheKeys) {
     return peekBatch(cacheKeys, ttlPolicy::view);
   }
 
-  private <V> Map<String, V> peekBatch(List<String> cacheKeys, BiFunction<CacheEntry, Long, @Nullable V> mapper) {
+  @FunctionalInterface
+  private interface EntryMapper<V> {
+    @Nullable
+    V map(CacheEntry entry, long now);
+  }
+
+  private <V> Map<String, V> peekBatch(List<String> cacheKeys, EntryMapper<V> mapper) {
     if (cacheKeys.isEmpty()) {
       return Map.of();
     }
@@ -301,7 +344,7 @@ public class HotKeyCache {
     for (String key : cacheKeys) {
       CacheEntry live = residentEntry(key, now);
       if (live != null) {
-        V mapped = mapper.apply(live, now);
+        V mapped = mapper.map(live, now);
         if (mapped != null) {
           results.put(key, mapped);
         }
@@ -337,17 +380,6 @@ public class HotKeyCache {
   }
 
   /**
-   * Whether the circuit-breaker shard owning {@code cacheKey} is currently degrading loads, so a
-   * load of it would be suppressed or served stale.
-   *
-   * @param cacheKey the business key to inspect
-   * @return whether the key's shard is open or half-open
-   */
-  public boolean isBreakerDegraded(String cacheKey) {
-    return singleFlight.isBreakerDegraded(cacheKey);
-  }
-
-  /**
    * Request-path cache-only read: serves a fresh resident L1 value and counts it exactly as a
    * {@code get} hit would, or counts one request miss and answers {@code null} — without a loader.
    *
@@ -373,7 +405,7 @@ public class HotKeyCache {
    * @param <T>      the expected value type
    * @return the fresh resident value, or {@code null} on a miss
    */
-  public <T> @Nullable T lookup(String cacheKey, boolean report) {
+  public <T> @Nullable T getIfPresent(String cacheKey, boolean report) {
     T value = getIfFresh(cacheKey, report);
     if (value == null) {
       requestMisses.increment();
@@ -382,20 +414,21 @@ public class HotKeyCache {
   }
 
   /**
-   * Batch form of {@link #lookup(String, boolean)}: one monotonic clock sample for the whole batch,
-   * one request hit (and access record under {@code report}) per fresh served value, one request
-   * miss per key that cannot serve, and an insertion-ordered result map omitting misses.
+   * Batch form of {@link #getIfPresent(String, boolean)}: one monotonic clock sample for the whole
+   * batch, one request hit (and access record under {@code report}) per fresh served value, one
+   * request miss per key that cannot serve, and an insertion-ordered result map omitting misses.
    *
-   * <p>The same fresh-only, no-load contract as {@code lookup}: no loader, SingleFlight, breaker,
-   * refresh or warming. Each key is counted once; keys are assumed validated and distinct by the
-   * caller's boundary contract (the facade collapses duplicates and skips null/blank elements).
+   * <p>The same fresh-only, no-load contract as {@code getIfPresent}: no loader, SingleFlight,
+   * breaker, refresh or warming. Each key is counted once; keys are assumed validated and distinct
+   * by the caller's boundary contract (the facade collapses duplicates and skips null/blank
+   * elements).
    *
    * @param cacheKeys the validated, distinct business keys to read
    * @param report    whether served hits enter the Worker reporting plane
    * @param <T>       the expected value type
    * @return insertion-ordered map of key → fresh resident value; missing keys are omitted
    */
-  public <T> Map<String, T> lookupAll(List<String> cacheKeys, boolean report) {
+  public <T> Map<String, T> getAllPresent(List<String> cacheKeys, boolean report) {
     if (cacheKeys.isEmpty()) {
       return Map.of();
     }
@@ -473,7 +506,7 @@ public class HotKeyCache {
    * @param <T>      the expected value type
    * @return the cached or loaded value, or {@code null} on a miss
    */
-  public <T> @Nullable T get(String cacheKey, CacheLoader<String, T> loader, GetPolicy options) {
+  public <T> @Nullable T get(String cacheKey, CacheLoader<T> loader, GetPolicy options) {
     return readThrough(cacheKey, null, loader, options, null);
   }
 
@@ -491,11 +524,227 @@ public class HotKeyCache {
    */
   public <T> @Nullable T get(
     String cacheKey,
-    CacheLoader<String, T> loader,
+    CacheLoader<T> loader,
     GetPolicy options,
     @Nullable TtlDeclaration declaredTtl
   ) {
     return readThrough(cacheKey, null, loader, options, declaredTtl);
+  }
+
+  /**
+   * Non-blocking single-key read-through: fresh hits complete immediately with zero thread switch,
+   * soft-expired hits under {@link StalePolicy#SOFT_REFRESH} complete immediately with the stale
+   * value while triggering an asynchronous soft refresh, and misses coalesce with sync and async
+   * callers through {@link SingleFlight#loadStageAsync}.
+   *
+   * @param cacheKey    the validated business key
+   * @param asyncLoader supplier producing the miss/refresh stage
+   * @param options     per-invocation read policy
+   * @param <T>         the expected value type
+   * @return a stage completing with the cached/loaded value, or {@code null} on a miss
+   */
+  public <T> CompletionStage<@Nullable T> getAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    GetPolicy options
+  ) {
+    return getAsync(cacheKey, asyncLoader, asyncLoader, options, null, null);
+  }
+
+  /**
+   * Declarative non-blocking read overload carrying an optional static TTL declaration.
+   *
+   * @param cacheKey    the validated business key
+   * @param asyncLoader supplier producing the miss/refresh stage
+   * @param options     per-invocation read policy
+   * @param declaredTtl static lifetime declaration, or {@code null} to inherit pattern/global TTL
+   * @param <T>         the expected value type
+   * @return a stage completing with the cached/loaded value, or {@code null} on a miss
+   */
+  public <T> CompletionStage<@Nullable T> getAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    GetPolicy options,
+    @Nullable TtlDeclaration declaredTtl
+  ) {
+    return getAsync(cacheKey, asyncLoader, asyncLoader, options, declaredTtl, null);
+  }
+
+  /**
+   * Full non-blocking read overload separating the foreground miss supplier from the background
+   * soft-refresh supplier and accepting an optional post-load admission predicate.
+   */
+  @SuppressWarnings("unchecked")
+  public <T> CompletionStage<@Nullable T> getAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncReloader,
+    GetPolicy options,
+    @Nullable TtlDeclaration declaredTtl,
+    @Nullable BiPredicate<String, @Nullable T> admission
+  ) {
+    CacheEntry entry = caffeineCache.getIfPresent(cacheKey);
+    if (entry != null) {
+      long now = TimeSource.monotonicMillis();
+      CacheEntry live = servableEntry(cacheKey, entry, now);
+      if (live != null) {
+        HitDecision decision = serveHit(cacheKey, live, now, options.stalePolicy(), options.report());
+        if (decision != HitDecision.MISS) {
+          if (decision == HitDecision.SERVE_AND_ARM && !asyncSoftRefreshes.contains(cacheKey)) {
+            triggerAsyncSoftRefresh(cacheKey, live, asyncReloader, admission, now);
+          }
+          return CompletableFuture.completedFuture(requireValue(live));
+        }
+      }
+    }
+    requestMisses.increment();
+    Supplier<CompletionStage<@Nullable VersionedValue>> stampedReader = () -> {
+      long stamp = nextStamp();
+      CompletionStage<@Nullable T> stage = asyncLoader.get();
+      if (stage == null) {
+        return CompletableFuture.completedFuture(null);
+      }
+      return stage.thenApply(value -> value == null ? null : new VersionedValue(value, stamp));
+    };
+    CompletableFuture<@Nullable T> result = new CompletableFuture<>();
+    var unused = singleFlight
+      .loadStageAsync(cacheKey, stampedReader, loaded -> {
+        boolean cacheable = admission == null || admission.test(cacheKey, (T) loaded.value());
+        commitRead(cacheKey, cacheable, declaredTtl, loaded);
+      })
+      .whenComplete((outcome, error) -> {
+        if (error != null) {
+          result.completeExceptionally(error);
+          return;
+        }
+        try {
+          result.complete(resolveLoaded(cacheKey, outcome, options.report()));
+        } catch (Throwable failure) {
+          result.completeExceptionally(failure);
+        }
+      });
+    return result;
+  }
+
+  /**
+   * Non-blocking batch read-through issuing one {@code batchLoader} call per circuit-breaker shard
+   * for foreground misses and preserving hit/stale/miss semantics identical to {@link #getAll}.
+   *
+   * @param cacheKeys   the validated, distinct business keys
+   * @param batchLoader function returning a stage of values for requested shard keys
+   * @param options     shared per-invocation read options
+   * @param <T>         the expected value type
+   * @return a stage completing with found or loaded entries; absent keys are omitted
+   */
+  public <T> CompletionStage<Map<String, T>> getAllAsync(
+    List<String> cacheKeys,
+    Function<Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, T>>> batchLoader,
+    GetPolicy options
+  ) {
+    if (cacheKeys.isEmpty()) {
+      return CompletableFuture.completedFuture(Map.of());
+    }
+    List<String> misses = null;
+    int size = cacheKeys.size();
+    boolean report = options.report();
+    long now = TimeSource.monotonicMillis();
+    Map<String, CacheEntry> staleHits = null;
+    StalePolicy stalePolicy = options.stalePolicy();
+    Map<String, T> results = new LinkedHashMap<>(CollectionSizing.capacity(size));
+
+    for (int i = 0; i < size; i++) {
+      String key = cacheKeys.get(i);
+      CacheEntry live = lookupServableEntry(key, now);
+      if (live != null) {
+        HitDecision decision = serveHit(key, live, now, stalePolicy, report);
+        if (decision != HitDecision.MISS) {
+          if (decision == HitDecision.SERVE_AND_ARM && !asyncSoftRefreshes.contains(key)) {
+            if (staleHits == null) {
+              staleHits = new LinkedHashMap<>();
+            }
+            staleHits.put(key, live);
+          }
+          results.put(key, requireValue(live));
+          continue;
+        }
+      }
+      requestMisses.increment();
+      if (misses == null) {
+        misses = new ArrayList<>(size - i);
+      }
+      misses.add(key);
+    }
+
+    if (staleHits != null) {
+      triggerAsyncBatchSoftRefresh(staleHits, batchLoader, now);
+    }
+    if (misses == null) {
+      return CompletableFuture.completedFuture(results);
+    }
+
+    Function<Set<String>, CompletionStage<Map<String, VersionedValue>>> stamped = keys -> {
+      long readStamp = nextStamp();
+      CompletionStage<? extends @Nullable Map<String, T>> stage = batchLoader.apply(keys);
+      if (stage == null) {
+        return CompletableFuture.completedFuture(Map.of());
+      }
+      return stage.thenApply(raw -> stampBatchMap(keys, raw, readStamp));
+    };
+
+    List<String> missedKeys = misses;
+    Map<String, CompletableFuture<LoaderOutcome<VersionedValue>>> futures = singleFlight.loadBatchStageAsync(
+      missedKeys,
+      stamped,
+      (key, value) -> commitRead(key, true, null, value)
+    );
+    CompletableFuture<Map<String, T>> result = new CompletableFuture<>();
+    CompletableFuture<?>[] all = futures.values().toArray(CompletableFuture[]::new);
+    var unused = CompletableFuture.allOf(all).whenComplete((ignored, error) -> {
+      try {
+        Map<String, LoaderOutcome<VersionedValue>> outcomes = new HashMap<>(
+          CollectionSizing.capacity(missedKeys.size())
+        );
+        for (String key : missedKeys) {
+          outcomes.put(key, Objects.requireNonNull(futures.get(key), key).join());
+        }
+        mergeOutcomes(missedKeys, outcomes, report, results);
+        result.complete(results);
+      } catch (Throwable failure) {
+        result.completeExceptionally(failure);
+      }
+    });
+    return result;
+  }
+
+  /**
+   * Non-blocking value-only refresh preserving each resident entry's declared lifetimes and
+   * optionally broadcasting a peer REFRESH hint.
+   *
+   * <p>Inside an active transaction with {@code immediate = false}, execution waits for
+   * {@code afterCommit} (and the returned stage stays pending if the transaction rolls back).
+   *
+   * @param cacheKey    the validated business key
+   * @param asyncLoader supplier producing the refreshed value stage
+   * @param policy      peer sync and transaction timing policy
+   * @param contract    the pattern's declared lifetime for an absent key, or {@code null}
+   * @param <T>         the value type
+   * @return a stage completing with the loaded value, or {@code null} when empty
+   */
+  public <T> CompletionStage<@Nullable T> refreshAsync(
+    String cacheKey,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    RefreshPolicy policy,
+    @Nullable Ttl contract
+  ) {
+    CompletableFuture<@Nullable T> result = new CompletableFuture<>();
+    if (TransactionSupport.isDeferred(policy.isImmediate())) {
+      TransactionSupport.run(false, () ->
+        executeRefreshAsyncNow(cacheKey, asyncLoader, policy.isSync(), contract, result)
+      );
+    } else {
+      executeRefreshAsyncNow(cacheKey, asyncLoader, policy.isSync(), contract, result);
+    }
+    return result;
   }
 
   /**
@@ -514,7 +763,7 @@ public class HotKeyCache {
    * @param <T>       the expected value type
    * @return map of found or loaded keys to values; missing keys are omitted
    */
-  public <T> Map<String, T> getAll(List<String> cacheKeys, BatchCacheLoader<String, T> loader, GetPolicy options) {
+  public <T> Map<String, T> getAll(List<String> cacheKeys, BatchCacheLoader<T> loader, GetPolicy options) {
     if (cacheKeys.isEmpty()) {
       return Map.of();
     }
@@ -575,7 +824,7 @@ public class HotKeyCache {
    * reports from the resident it can see and never claims a store it did not make.
    *
    * <p><b>A prewarm never arms keep-warm.</b> The landing store is not offered to the renewal
-   * scheduler: a caller that wants a resident renewed calls {@code HotKeyContext.armKeepWarm()}.
+   * scheduler: a caller that wants a resident renewed calls {@code HotContext.armKeepWarm()}.
    * The durations are resolved by the caller; this method assumes a positive hard TTL and a soft TTL
    * of {@code 0} (disabled) or positive.
    *
@@ -585,12 +834,7 @@ public class HotKeyCache {
    * @param softTtl the pattern's resolved soft TTL in milliseconds
    * @return a future completing with the terminal outcome; refusals complete immediately
    */
-  public CompletionStage<WarmOutcome> warmAsync(
-    String key,
-    CacheLoader<String, Object> loader,
-    long hardTtl,
-    long softTtl
-  ) {
+  public CompletionStage<WarmOutcome> warmAsync(String key, CacheLoader<Object> loader, long hardTtl, long softTtl) {
     if (hasLiveEntry(key)) {
       return WarmOutcome.ALREADY_RESIDENT.stage();
     }
@@ -607,11 +851,11 @@ public class HotKeyCache {
     WarmOutcome[] leaderOutcome = new WarmOutcome[1];
     CompletableFuture<LoaderOutcome<VersionedValue>> flight;
     try {
-      flight = singleFlight.loadAsync(key, reader, value -> {
+      flight = singleFlight.loadAsync(key, reader, value ->
         leaderOutcome[0] = admitsValue(loader, key, value.value())
           ? storeWarm(key, value, hardTtl, softTtl)
-          : WarmOutcome.DECLINED;
-      });
+          : WarmOutcome.DECLINED
+      );
     } catch (RuntimeException | Error failure) {
       // Nothing was submitted, so the permit must not stay checked out: the limiter is shared.
       backgroundRefresher.releasePermit();
@@ -636,14 +880,14 @@ public class HotKeyCache {
    *
    * @param keys        the validated, distinct business keys to warm
    * @param loader      the batch background loader
-   * @param ttlResolver resolves each cold key's {@link TtlContract}
+   * @param ttlResolver resolves each cold key's {@link Ttl}
    * @param <T>         the loader's value type
    * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
    */
   public <T> CompletionStage<Map<String, WarmOutcome>> warmBatchAsync(
     List<String> keys,
-    BatchCacheLoader<String, T> loader,
-    Function<String, TtlContract> ttlResolver
+    BatchCacheLoader<T> loader,
+    Function<String, Ttl> ttlResolver
   ) {
     if (keys.isEmpty()) {
       return CompletableFuture.completedStage(Map.of());
@@ -680,7 +924,7 @@ public class HotKeyCache {
    * @param loader the pattern's loader
    * @return a future completing with the terminal outcome
    */
-  public CompletionStage<WarmOutcome> renewAsync(String key, CacheLoader<String, Object> loader) {
+  public CompletionStage<WarmOutcome> renewAsync(String key, CacheLoader<Object> loader) {
     return backgroundRefresher
       .renewHard(key, VersionedValue.stampedReload(key, loader, stampClock), value -> admitsValue(loader, key, value))
       .thenApply(HotKeyCache::renewOutcome);
@@ -701,10 +945,7 @@ public class HotKeyCache {
    * @param <T>    the loader's value type
    * @return a stage completing with an unmodifiable insertion-ordered map of key → outcome
    */
-  public <T> CompletionStage<Map<String, WarmOutcome>> renewBatchAsync(
-    List<String> keys,
-    BatchCacheLoader<String, T> loader
-  ) {
+  public <T> CompletionStage<Map<String, WarmOutcome>> renewBatchAsync(List<String> keys, BatchCacheLoader<T> loader) {
     if (keys.isEmpty()) {
       return CompletableFuture.completedStage(Map.of());
     }
@@ -790,34 +1031,38 @@ public class HotKeyCache {
   }
 
   /**
-   * Writes a value locally and tells peers to drop their copy of the key.
-   *
-   * <p>The peer message carries no value: each peer removes the key at this write's
-   * {@code dataVersion} and reloads it through its own loader on the next read.
+   * Writes a value into L1, resolving any inheriting ({@code 0}) TTL side against the key's pattern
+   * {@link Ttl} contract and then the global default, and optionally announces the key to peers.
    *
    * @param cacheKey  the business key to write
    * @param value     the non-null value to store
-   * @param hardTtlMs the hard TTL override ({@code 0} inherits configured default)
-   * @param softTtlMs the soft TTL override ({@code 0} inherits default, {@code < 0} disables)
+   * @param hardTtlMs the hard TTL override ({@code 0} inherits pattern/default)
+   * @param softTtlMs the soft TTL override ({@code 0} inherits pattern/default, {@code -1} disables)
+   * @param sync      {@code true} to invalidate peers after applying locally
+   * @param immediate {@code true} to bypass active-transaction {@code afterCommit} deferral
    */
-  public void putThrough(String cacheKey, Object value, long hardTtlMs, long softTtlMs) {
-    put(cacheKey, value, hardTtlMs, softTtlMs, true);
+  public void put(String cacheKey, Object value, long hardTtlMs, long softTtlMs, boolean sync, boolean immediate) {
+    if (TransactionSupport.isDeferred(immediate)) {
+      TransactionSupport.run(false, () -> executePut(cacheKey, value, hardTtlMs, softTtlMs, sync));
+    } else {
+      executePut(cacheKey, value, hardTtlMs, softTtlMs, sync);
+    }
+  }
+
+  private void executePut(String cacheKey, Object value, long hardTtlMs, long softTtlMs, boolean sync) {
+    Ttl base = needsPatternTtl(hardTtlMs, softTtlMs) ? resolvePatternTtl(cacheKey) : null;
+    long effectiveHardTtl = hardTtlMs > 0L ? hardTtlMs : defaultHardTtlMs(base);
+    long effectiveSoftTtl = TtlPolicy.resolveSoftTtl(softTtlMs, defaultSoftTtlMs(base));
+    long stamp = nextStamp();
+    if (applyWrite(cacheKey, value, stamp, effectiveHardTtl, effectiveSoftTtl) != null && sync) {
+      broadcastBuffer.invalidate(cacheKey, stamp);
+    }
   }
 
   /**
-   * Writes a value into the local L1 table without broadcasting to peers.
-   *
-   * @param cacheKey  the business key to write
-   * @param value     the non-null value to store
-   * @param hardTtlMs the hard TTL override ({@code 0} inherits configured default)
-   * @param softTtlMs the soft TTL override ({@code 0} inherits default, {@code < 0} disables)
-   */
-  public void putLocal(String cacheKey, Object value, long hardTtlMs, long softTtlMs) {
-    put(cacheKey, value, hardTtlMs, softTtlMs, false);
-  }
-
-  /**
-   * Writes a batch of key-value pairs under one transaction boundary using contiguous stamp blocks.
+   * Writes a batch of key-value pairs under one transaction boundary using contiguous stamp blocks,
+   * resolving any inheriting ({@code 0}) TTL side against each key's pattern {@link Ttl} contract
+   * and then the global default.
    *
    * <p>The caller (the facade) supplies a validated, insertion-ordered snapshot that will not be
    * mutated concurrently, so deferred transaction commits read it directly without a second copy.
@@ -825,15 +1070,20 @@ public class HotKeyCache {
    * {@code INVALIDATE_BATCH} frame; peers drop those keys and reload them on demand.
    *
    * @param entries   the validated, caller-snapshotted key-to-value map
-   * @param hardTtlMs the hard TTL override
-   * @param softTtlMs the soft TTL override
+   * @param hardTtlMs the hard TTL override ({@code 0} inherits pattern/default)
+   * @param softTtlMs the soft TTL override ({@code 0} inherits pattern/default, {@code -1} disables)
    * @param sync      {@code true} to announce every applied entry to peers
+   * @param immediate {@code true} to bypass active-transaction {@code afterCommit} deferral
    */
-  public void putAll(Map<String, ?> entries, long hardTtlMs, long softTtlMs, boolean sync) {
+  public void putAll(Map<String, ?> entries, long hardTtlMs, long softTtlMs, boolean sync, boolean immediate) {
     if (entries.isEmpty()) {
       return;
     }
-    TransactionSupport.run(false, () -> executePutAll(entries, hardTtlMs, softTtlMs, sync));
+    if (TransactionSupport.isDeferred(immediate)) {
+      TransactionSupport.run(false, () -> executePutAll(entries, hardTtlMs, softTtlMs, sync));
+    } else {
+      executePutAll(entries, hardTtlMs, softTtlMs, sync);
+    }
   }
 
   /**
@@ -849,9 +1099,8 @@ public class HotKeyCache {
    * @param reader   the value supplier
    * @param policy   peer sync and active-transaction timing options
    * @param contract the pattern's declared lifetime, or {@code null} when the caller has none
-   * @param <V>      the value type
    */
-  public <V> void refresh(String cacheKey, Supplier<V> reader, RefreshPolicy policy, @Nullable TtlContract contract) {
+  public void refresh(String cacheKey, Supplier<?> reader, RefreshPolicy policy, @Nullable Ttl contract) {
     refresh(cacheKey, CacheLoader.supplying(reader), policy, contract);
   }
 
@@ -865,13 +1114,12 @@ public class HotKeyCache {
    * @param contract the pattern's declared lifetime, or {@code null} when the caller has none
    * @param <V>      the value type
    */
-  public <V> void refresh(
-    String cacheKey,
-    CacheLoader<String, V> loader,
-    RefreshPolicy policy,
-    @Nullable TtlContract contract
-  ) {
-    TransactionSupport.run(policy.immediate(), () -> executeRefreshNow(cacheKey, loader, policy.sync(), contract));
+  public <V> void refresh(String cacheKey, CacheLoader<V> loader, RefreshPolicy policy, @Nullable Ttl contract) {
+    if (TransactionSupport.isDeferred(policy.isImmediate())) {
+      TransactionSupport.run(false, () -> executeRefreshNow(cacheKey, loader, policy.isSync(), contract));
+    } else {
+      executeRefreshNow(cacheKey, loader, policy.isSync(), contract);
+    }
   }
 
   /**
@@ -887,13 +1135,15 @@ public class HotKeyCache {
    */
   public <V> void refreshAll(
     List<String> cacheKeys,
-    BatchCacheLoader<String, V> loader,
+    BatchCacheLoader<V> loader,
     RefreshPolicy policy,
-    Function<String, @Nullable TtlContract> contractResolver
+    Function<String, @Nullable Ttl> contractResolver
   ) {
-    TransactionSupport.run(policy.immediate(), () ->
-      executeRefreshAllNow(cacheKeys, loader, policy.sync(), contractResolver)
-    );
+    if (TransactionSupport.isDeferred(policy.isImmediate())) {
+      TransactionSupport.run(false, () -> executeRefreshAllNow(cacheKeys, loader, policy.isSync(), contractResolver));
+    } else {
+      executeRefreshAllNow(cacheKeys, loader, policy.isSync(), contractResolver);
+    }
   }
 
   /**
@@ -905,15 +1155,21 @@ public class HotKeyCache {
    * @param policy   invalidation scope, transaction timing, and peer-sync policy
    */
   public void invalidate(String cacheKey, InvalidatePolicy policy) {
-    TransactionSupport.run(policy.immediate(), () -> {
-      long stamp = nextStamp();
-      if (policy.scope() != InvalidatePolicy.Scope.REMOTE) {
-        dropLocal(cacheKey, stamp);
-      }
-      if (policy.sync()) {
-        broadcastBuffer.invalidate(cacheKey, stamp);
-      }
-    });
+    if (TransactionSupport.isDeferred(policy.isImmediate())) {
+      TransactionSupport.run(false, () -> executeInvalidate(cacheKey, policy));
+    } else {
+      executeInvalidate(cacheKey, policy);
+    }
+  }
+
+  private void executeInvalidate(String cacheKey, InvalidatePolicy policy) {
+    long stamp = nextStamp();
+    if (policy.scope() != InvalidatePolicy.Scope.REMOTE) {
+      dropLocal(cacheKey, stamp);
+    }
+    if (policy.isSync()) {
+      broadcastBuffer.invalidate(cacheKey, stamp);
+    }
   }
 
   /**
@@ -929,7 +1185,11 @@ public class HotKeyCache {
     }
     // The caller (the facade) hands a freshly allocated list — its own validation pass built it — so
     // a second defensive copy here only duplicates the whole batch on every call.
-    TransactionSupport.run(policy.immediate(), () -> executeBatchInvalidate(cacheKeys, policy));
+    if (TransactionSupport.isDeferred(policy.isImmediate())) {
+      TransactionSupport.run(false, () -> executeBatchInvalidate(cacheKeys, policy));
+    } else {
+      executeBatchInvalidate(cacheKeys, policy);
+    }
   }
 
   /**
@@ -976,23 +1236,25 @@ public class HotKeyCache {
    */
   @SuppressWarnings("unchecked")
   public static <T> @Nullable T unwrap(@Nullable CacheEntry raw) {
-    return raw != null ? (T) raw.getValue() : null;
+    return raw != null ? (T) raw.value() : null;
   }
 
   /**
-   * Extracts the user-facing value from a {@link CacheEntry} when it is an instance of {@code type}.
+   * Extracts the user-facing value from a {@link CacheEntry}, throwing {@link ClassCastException}
+   * if the non-null value is not assignable to {@code type}.
    *
    * @param raw  the cache entry, or {@code null}
    * @param type the expected value class
    * @param <T>  the expected value type
    * @return the stored value cast to {@code type}, or {@code null}
+   * @throws ClassCastException when the stored value is not assignable to {@code type}
    */
   public static <T> @Nullable T unwrapAs(@Nullable CacheEntry raw, Class<T> type) {
     if (raw == null) {
       return null;
     }
-    Object value = raw.getValue();
-    return type.isInstance(value) ? type.cast(value) : null;
+    Object value = raw.value();
+    return value == null ? null : type.cast(value);
   }
 
   /**
@@ -1073,7 +1335,7 @@ public class HotKeyCache {
    */
   private @Nullable CacheEntry servableEntry(String cacheKey, CacheEntry entry, long now) {
     CacheEntry live = entryLifecycle.evictIfExpired(cacheKey, entry, now);
-    return live != null && live.getValue() != null ? live : null;
+    return live != null && live.value() != null ? live : null;
   }
 
   /** Looks up {@code cacheKey} through the normal L1 path and resolves a servable resident. */
@@ -1129,7 +1391,7 @@ public class HotKeyCache {
   /** Extracts the guaranteed non-null value from an entry already verified by {@link #serveHit}. */
   @SuppressWarnings("unchecked")
   private static <T> T requireValue(CacheEntry entry) {
-    return (T) Objects.requireNonNull(entry.getValue());
+    return (T) Objects.requireNonNull(entry.value());
   }
 
   /**
@@ -1151,7 +1413,7 @@ public class HotKeyCache {
   private <T> @Nullable T readThrough(
     String key,
     @Nullable Supplier<T> reader,
-    @Nullable CacheLoader<String, T> loader,
+    @Nullable CacheLoader<T> loader,
     GetPolicy options,
     @Nullable TtlDeclaration declaredTtl
   ) {
@@ -1177,13 +1439,8 @@ public class HotKeyCache {
    * Adapts whichever non-null value source the caller supplied for a miss or soft refresh.
    */
   @SuppressWarnings("unchecked")
-  private static <T> CacheLoader<String, Object> toLoader(
-    @Nullable Supplier<T> reader,
-    @Nullable CacheLoader<String, T> loader
-  ) {
-    return loader != null
-      ? (CacheLoader<String, Object>) loader
-      : CacheLoader.supplying(Objects.requireNonNull(reader));
+  private static <T> CacheLoader<Object> toLoader(@Nullable Supplier<T> reader, @Nullable CacheLoader<T> loader) {
+    return loader != null ? (CacheLoader<Object>) loader : CacheLoader.supplying(Objects.requireNonNull(reader));
   }
 
   /**
@@ -1202,7 +1459,7 @@ public class HotKeyCache {
    * @param key    the business key
    * @param source the loader supplying the refreshed value and admission verdict
    */
-  private void refreshSoftExpire(String key, CacheLoader<String, Object> source) {
+  private void refreshSoftExpire(String key, CacheLoader<Object> source) {
     backgroundRefresher.triggerBackgroundRefresh(key, VersionedValue.stampedReload(key, source, stampClock), value ->
       admitsValue(source, key, value)
     );
@@ -1212,11 +1469,7 @@ public class HotKeyCache {
    * Re-verifies each soft-expired hit collected during {@link #getAll} and submits one batched
    * background refresh per circuit-breaker shard via {@link BatchCacheLoader#reloadBatch}.
    */
-  private <T> void triggerBatchSoftRefresh(
-    Map<String, CacheEntry> staleHits,
-    BatchCacheLoader<String, T> loader,
-    long now
-  ) {
+  private <T> void triggerBatchSoftRefresh(Map<String, CacheEntry> staleHits, BatchCacheLoader<T> loader, long now) {
     Set<String> keys = new LinkedHashSet<>(CollectionSizing.capacity(staleHits.size()));
     for (Map.Entry<String, CacheEntry> hit : staleHits.entrySet()) {
       String key = hit.getKey();
@@ -1250,7 +1503,7 @@ public class HotKeyCache {
    */
   private <T> @Nullable T loadAndCache(
     String key,
-    CacheLoader<String, Object> source,
+    CacheLoader<Object> source,
     GetPolicy options,
     @Nullable TtlDeclaration declaredTtl
   ) {
@@ -1284,7 +1537,7 @@ public class HotKeyCache {
    */
   private <T> void fillBatch(
     List<String> cacheKeys,
-    BatchCacheLoader<String, T> loader,
+    BatchCacheLoader<T> loader,
     GetPolicy options,
     Map<String, T> into
   ) {
@@ -1315,28 +1568,33 @@ public class HotKeyCache {
   ) {
     return keys -> {
       long readStamp = nextStamp();
-      Map<String, T> raw = batchReader.apply(keys);
-      if (raw == null || raw.isEmpty()) {
-        return Map.of();
-      }
-      Map<String, VersionedValue> versioned = new HashMap<>(
-        CollectionSizing.capacity(Math.min(keys.size(), raw.size()))
-      );
-      for (String key : keys) {
-        T value = raw.get(key);
-        if (value != null) {
-          versioned.put(key, new VersionedValue(value, readStamp));
-        }
-      }
-      return versioned;
+      return stampBatchMap(keys, batchReader.apply(keys), readStamp);
     };
+  }
+
+  private static <T> Map<String, VersionedValue> stampBatchMap(
+    Set<String> keys,
+    @Nullable Map<String, T> raw,
+    long readStamp
+  ) {
+    if (raw == null || raw.isEmpty()) {
+      return Map.of();
+    }
+    Map<String, VersionedValue> versioned = new HashMap<>(CollectionSizing.capacity(Math.min(keys.size(), raw.size())));
+    for (String key : keys) {
+      T value = raw.get(key);
+      if (value != null) {
+        versioned.put(key, new VersionedValue(value, readStamp));
+      }
+    }
+    return versioned;
   }
 
   /**
    * Adapts a typed batch loader's {@code isCacheable} for the erased {@code VersionedValue} payload,
    * routing every admission through {@link #admitsBatchValue} so a throwing predicate is a refusal.
    */
-  private <T> BiPredicate<String, Object> batchAdmission(BatchCacheLoader<String, T> loader) {
+  private <T> BiPredicate<String, Object> batchAdmission(BatchCacheLoader<T> loader) {
     return (key, value) -> admitsBatchValue(loader, key, value);
   }
 
@@ -1411,7 +1669,7 @@ public class HotKeyCache {
       case SOURCE_EMPTY -> null;
       case SUPPRESSED_BREAKER -> resolveSuppressed(key, ZetaSuppressedException.Reason.BREAKER_OPEN, report);
       case SUPPRESSED_TIMEOUT -> resolveSuppressed(key, ZetaSuppressedException.Reason.TIMEOUT, report);
-      case SUPPRESSED_EXECUTOR -> resolveSuppressed(key, ZetaSuppressedException.Reason.EXECUTOR_SATURATED, report);
+      case SUPPRESSED_EXECUTOR -> resolveSuppressed(key, ZetaSuppressedException.Reason.SATURATED, report);
       case FAILED -> resolveFailed(key, outcome.cause(), report);
     };
   }
@@ -1437,7 +1695,7 @@ public class HotKeyCache {
   }
 
   /** Allocates a pre-read stamp and loads one key from {@code source}. */
-  private @Nullable VersionedValue stampedLoad(String key, CacheLoader<String, Object> source) {
+  private @Nullable VersionedValue stampedLoad(String key, CacheLoader<Object> source) {
     long stamp = nextStamp();
     Object loaded = source.load(key);
     return loaded == null ? null : new VersionedValue(loaded, stamp);
@@ -1468,7 +1726,7 @@ public class HotKeyCache {
    * @param <T>    the expected value type
    * @return the degraded answer when fallback applies
    */
-  private <T> @Nullable T resolveFailed(String key, @Nullable Throwable cause, boolean report) {
+  private <T> T resolveFailed(String key, @Nullable Throwable cause, boolean report) {
     if (cause instanceof Error err) {
       throw err;
     }
@@ -1502,37 +1760,27 @@ public class HotKeyCache {
     return value;
   }
 
-  /**
-   * Executes a single local or synced write inside {@link TransactionSupport}.
-   *
-   * @param key       the business key
-   * @param value     the value to store
-   * @param hardTtlMs hard TTL override
-   * @param softTtlMs soft TTL override
-   * @param sync      {@code true} to invalidate the key on peers after applying it locally
-   */
-  private void put(String key, Object value, long hardTtlMs, long softTtlMs, boolean sync) {
-    TransactionSupport.run(false, () -> {
-      long effectiveHardTtl = ttlPolicy.resolveHardTtl(hardTtlMs);
-      long effectiveSoftTtl = ttlPolicy.resolveSoftTtl(softTtlMs);
-      long stamp = nextStamp();
-      if (applyWrite(key, value, stamp, effectiveHardTtl, effectiveSoftTtl) != null && sync) {
-        broadcastBuffer.invalidate(key, stamp);
-      }
-    });
+  private static boolean needsPatternTtl(long hardTtlMs, long softTtlMs) {
+    return hardTtlMs == 0L || softTtlMs == 0L;
+  }
+
+  private @Nullable Ttl resolvePatternTtl(String key) {
+    Function<String, Ttl> resolver = patternTtlResolver;
+    return resolver != null ? resolver.apply(key) : null;
   }
 
   /**
    * Applies a batch write using contiguous stamp blocks per {@link StampClock#MAX_ATOMIC_RANGE}.
    *
    * @param entries   the key-to-value map
-   * @param hardTtlMs hard TTL override
-   * @param softTtlMs soft TTL override
+   * @param hardTtlMs hard TTL override ({@code 0} inherits pattern/default)
+   * @param softTtlMs soft TTL override ({@code 0} inherits pattern/default, {@code -1} disables)
    * @param sync      {@code true} to announce each applied block to peers
    */
   private void executePutAll(Map<String, ?> entries, long hardTtlMs, long softTtlMs, boolean sync) {
-    long effectiveHard = ttlPolicy.resolveHardTtl(hardTtlMs);
-    long effectiveSoft = ttlPolicy.resolveSoftTtl(softTtlMs);
+    boolean resolvePerKey = needsPatternTtl(hardTtlMs, softTtlMs);
+    long fixedHard = resolvePerKey ? 0L : hardTtlMs;
+    long fixedSoft = resolvePerKey ? 0L : TtlPolicy.resolveSoftTtl(softTtlMs, 0L);
     var iterator = entries.entrySet().iterator();
     int remaining = entries.size();
 
@@ -1548,12 +1796,19 @@ public class HotKeyCache {
 
       while (applied < blockSize && iterator.hasNext()) {
         Map.Entry<String, ?> entry = iterator.next();
+        String key = entry.getKey();
+        long effectiveHard = fixedHard;
+        long effectiveSoft = fixedSoft;
+        if (resolvePerKey) {
+          Ttl baseTtl = resolvePatternTtl(key);
+          effectiveHard = hardTtlMs > 0L ? hardTtlMs : defaultHardTtlMs(baseTtl);
+          effectiveSoft = TtlPolicy.resolveSoftTtl(softTtlMs, defaultSoftTtlMs(baseTtl));
+        }
         long stamp = base + applied;
         if (
-          applyWrite(entry.getKey(), entry.getValue(), stamp, effectiveHard, effectiveSoft, now) != null &&
-          invalidations != null
+          applyWrite(key, entry.getValue(), stamp, effectiveHard, effectiveSoft, now) != null && invalidations != null
         ) {
-          invalidations.add(new SyncEntry(entry.getKey(), stamp));
+          invalidations.add(new SyncEntry(key, stamp));
         }
         applied++;
       }
@@ -1562,6 +1817,194 @@ public class HotKeyCache {
       }
       remaining -= applied;
     }
+  }
+
+  private <T> void triggerAsyncSoftRefresh(
+    String key,
+    CacheEntry observed,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncReloader,
+    @Nullable BiPredicate<String, @Nullable T> admission,
+    long now
+  ) {
+    if (confirmSoftRefreshEntry(key, observed, now) == null || !asyncSoftRefreshes.add(key)) {
+      return;
+    }
+    if (!backgroundRefresher.tryAcquirePermit()) {
+      asyncSoftRefreshes.remove(key);
+      return;
+    }
+    long stamp = nextStamp();
+    CompletionStage<@Nullable T> stage = null;
+    try {
+      stage = asyncReloader.get();
+    } catch (Throwable failure) {
+      log.warn("Async soft refresh threw synchronously for key={}", key, failure);
+    }
+    if (stage == null) {
+      try {
+        closeSoftRetryWindow(key, observed);
+      } finally {
+        asyncSoftRefreshes.remove(key);
+        backgroundRefresher.releasePermit();
+      }
+      return;
+    }
+    var unused = stage.whenComplete((value, error) -> {
+      try {
+        if (error == null && value != null && (admission == null || admitsPredicate(admission, key, value))) {
+          applyAsyncSoftRefreshWrite(key, value, stamp);
+        } else {
+          if (error != null) {
+            log.warn("Async soft refresh failed for key={}", key, error);
+          }
+          closeSoftRetryWindow(key, observed);
+        }
+      } finally {
+        asyncSoftRefreshes.remove(key);
+        backgroundRefresher.releasePermit();
+      }
+    });
+  }
+
+  private <T> void triggerAsyncBatchSoftRefresh(
+    Map<String, CacheEntry> staleHits,
+    Function<Set<String>, ? extends CompletionStage<? extends @Nullable Map<String, T>>> batchLoader,
+    long now
+  ) {
+    Map<String, CacheEntry> confirmed = new LinkedHashMap<>(CollectionSizing.capacity(staleHits.size()));
+    for (Map.Entry<String, CacheEntry> hit : staleHits.entrySet()) {
+      String key = hit.getKey();
+      if (confirmSoftRefreshEntry(key, hit.getValue(), now) != null && asyncSoftRefreshes.add(key)) {
+        confirmed.put(key, hit.getValue());
+      }
+    }
+    if (confirmed.isEmpty()) {
+      return;
+    }
+    if (!backgroundRefresher.tryAcquirePermit()) {
+      asyncSoftRefreshes.removeAll(confirmed.keySet());
+      return;
+    }
+    long stamp = nextStamp();
+    Set<String> keySet = Collections.unmodifiableSet(confirmed.keySet());
+    CompletionStage<? extends @Nullable Map<String, T>> stage;
+    try {
+      stage = batchLoader.apply(keySet);
+    } catch (Throwable failure) {
+      log.warn("Async batch soft refresh threw synchronously for {} keys", confirmed.size(), failure);
+      releaseAsyncBatchSoft(confirmed, null, failure, stamp);
+      return;
+    }
+    if (stage == null) {
+      releaseAsyncBatchSoft(confirmed, null, null, stamp);
+      return;
+    }
+    var unused = stage.whenComplete((raw, error) -> releaseAsyncBatchSoft(confirmed, raw, error, stamp));
+  }
+
+  private <T> void releaseAsyncBatchSoft(
+    Map<String, CacheEntry> confirmed,
+    @Nullable Map<String, T> raw,
+    @Nullable Throwable error,
+    long stamp
+  ) {
+    try {
+      if (error != null) {
+        log.warn("Async batch soft refresh failed for {} keys", confirmed.size(), error);
+      }
+      for (Map.Entry<String, CacheEntry> entry : confirmed.entrySet()) {
+        String key = entry.getKey();
+        T value = error == null && raw != null ? raw.get(key) : null;
+        if (value != null) {
+          applyAsyncSoftRefreshWrite(key, value, stamp);
+        } else {
+          closeSoftRetryWindow(key, entry.getValue());
+        }
+      }
+    } catch (RuntimeException failure) {
+      log.warn("Async batch soft refresh settlement failed for {} keys", confirmed.size(), failure);
+    } finally {
+      asyncSoftRefreshes.removeAll(confirmed.keySet());
+      backgroundRefresher.releasePermit();
+    }
+  }
+
+  private void applyAsyncSoftRefreshWrite(String key, Object value, long stamp) {
+    EntryMutations.applyChanged(caffeineCache, key, entry -> {
+      long now = TimeSource.monotonicMillis();
+      if (entry == null || ttlPolicy.isLogicallyExpired(entry, now) || writeRefused(key, entry, stamp, now)) {
+        return entry;
+      }
+      long softTtl = entry.getSoftTtlMs();
+      long hardExpireAt = entry.getHardExpireAtMs();
+      long nextSoft = softTtl > 0L ? Math.min(hardExpireAt, ttlPolicy.softExpireAt(softTtl, now)) : Long.MAX_VALUE;
+      return entry.withRefreshed(value, stamp, hardExpireAt, nextSoft);
+    });
+  }
+
+  private void closeSoftRetryWindow(String key, CacheEntry observed) {
+    EntryMutations.applyChanged(caffeineCache, key, entry -> {
+      long now = TimeSource.monotonicMillis();
+      if (entry == null || entry != observed || ttlPolicy.isLogicallyExpired(entry, now)) {
+        return entry;
+      }
+      return entry.withSoftExpireAt(entry.getHardExpireAtMs());
+    });
+  }
+
+  private static <T> boolean admitsPredicate(
+    BiPredicate<String, @Nullable T> admission,
+    String key,
+    @Nullable T value
+  ) {
+    try {
+      return admission.test(key, value);
+    } catch (Exception e) {
+      log.warn("Async admission predicate failed for key={}, treating the value as declined", key, e);
+      return false;
+    }
+  }
+
+  private <T> void executeRefreshAsyncNow(
+    String key,
+    Supplier<? extends CompletionStage<@Nullable T>> asyncLoader,
+    boolean sync,
+    @Nullable Ttl contract,
+    CompletableFuture<@Nullable T> result
+  ) {
+    long stamp = nextStamp();
+    CacheEntry sampled = liveQuietEntry(key);
+    long fallbackHard = sampled != null ? sampled.getHardTtlMs() : defaultHardTtlMs(contract);
+    long fallbackSoft = sampled != null ? sampled.getSoftTtlMs() : defaultSoftTtlMs(contract);
+    CompletionStage<@Nullable T> stage;
+    try {
+      stage = asyncLoader.get();
+    } catch (Throwable failure) {
+      result.completeExceptionally(failure);
+      return;
+    }
+    if (stage == null) {
+      result.complete(null);
+      return;
+    }
+    var unused = stage.whenComplete((value, error) -> {
+      if (error != null) {
+        result.completeExceptionally(error);
+        return;
+      }
+      if (value == null) {
+        result.complete(null);
+        return;
+      }
+      try {
+        if (applyRefreshWrite(key, value, stamp, fallbackHard, fallbackSoft) != null && sync) {
+          recordRefreshBroadcast(key, stamp);
+        }
+        result.complete(value);
+      } catch (Throwable failure) {
+        result.completeExceptionally(failure);
+      }
+    });
   }
 
   /**
@@ -1574,12 +2017,7 @@ public class HotKeyCache {
    * @param contract the pattern's declared lifetime, or {@code null} when none was resolved
    * @param <V>      the value type
    */
-  private <V> void executeRefreshNow(
-    String key,
-    CacheLoader<String, V> loader,
-    boolean sync,
-    @Nullable TtlContract contract
-  ) {
+  private <V> void executeRefreshNow(String key, CacheLoader<V> loader, boolean sync, @Nullable Ttl contract) {
     long stamp = nextStamp();
     CacheEntry sampled = liveQuietEntry(key);
     // Fallbacks only: a resident installed while the load is in I/O owns the write and its own TTL
@@ -1609,9 +2047,9 @@ public class HotKeyCache {
    */
   private <V> void executeRefreshAllNow(
     List<String> keys,
-    BatchCacheLoader<String, V> loader,
+    BatchCacheLoader<V> loader,
     boolean sync,
-    Function<String, @Nullable TtlContract> contractResolver
+    Function<String, @Nullable Ttl> contractResolver
   ) {
     long stamp = nextStamp();
     long now = TimeSource.monotonicMillis();
@@ -1628,8 +2066,7 @@ public class HotKeyCache {
       }
     }
 
-    Set<String> keySet =
-      size == 1 ? Collections.singleton(keys.get(0)) : Collections.unmodifiableSet(new LinkedHashSet<>(keys));
+    Set<String> keySet = size == 1 ? Set.of(keys.get(0)) : Collections.unmodifiableSet(new LinkedHashSet<>(keys));
     Map<String, V> loaded = loader.reloadBatch(keySet);
     if (loaded == null || loaded.isEmpty()) {
       return;
@@ -1652,7 +2089,7 @@ public class HotKeyCache {
         fallbackHard = sampledHard[i];
         fallbackSoft = sampledSoft[i];
       } else {
-        TtlContract contract = contractResolver.apply(key);
+        Ttl contract = contractResolver.apply(key);
         fallbackHard = defaultHardTtlMs(contract);
         fallbackSoft = defaultSoftTtlMs(contract);
       }
@@ -1672,7 +2109,7 @@ public class HotKeyCache {
         return false;
       }
       CacheEntry current = quietEntry(key);
-      return current == null || current.getDataVersion() <= version;
+      return current == null || current.dataVersion() <= version;
     });
   }
 
@@ -1698,14 +2135,11 @@ public class HotKeyCache {
   }
 
   private @Nullable CacheEntry applyWrite(String key, Object value, long stamp, long hardTtl, long softTtl, long now) {
-    return finishApplied(
-      key,
-      EntryMutations.applyChanged(caffeineCache, key, entry ->
-        entryForWrite(key, entry, value, stamp, hardTtl, softTtl, now)
-      ),
-      WarmSignal.WRITE,
-      true
-    );
+    CacheEntry written = entryLifecycle.writeValue(value, stamp, hardTtl, softTtl, now);
+    CacheEntry stored = caffeineCache
+      .asMap()
+      .compute(key, (k, entry) -> writeRefused(key, entry, stamp, now) ? entry : written);
+    return finishApplied(key, stored == written ? written : null, WarmSignal.WRITE, true);
   }
 
   /**
@@ -1729,18 +2163,17 @@ public class HotKeyCache {
     long fallbackHard,
     long fallbackSoft
   ) {
-    return finishApplied(
-      key,
-      EntryMutations.applyChanged(caffeineCache, key, entry -> {
-        long now = TimeSource.monotonicMillis();
-        CacheEntry live = entry != null && !ttlPolicy.isLogicallyExpired(entry, now) ? entry : null;
-        long hardTtl = live != null ? live.getHardTtlMs() : fallbackHard;
-        long softTtl = live != null ? live.getSoftTtlMs() : fallbackSoft;
-        return entryForWrite(key, entry, value, stamp, hardTtl, softTtl, now);
-      }),
-      WarmSignal.WRITE,
-      true
-    );
+    CacheEntry written = EntryMutations.applyChanged(caffeineCache, key, entry -> {
+      long now = TimeSource.monotonicMillis();
+      CacheEntry live = entry != null && !ttlPolicy.isLogicallyExpired(entry, now) ? entry : null;
+      long hardTtl = live != null ? live.getHardTtlMs() : fallbackHard;
+      long softTtl = live != null ? live.getSoftTtlMs() : fallbackSoft;
+      if (writeRefused(key, entry, stamp, now)) {
+        return entry;
+      }
+      return entryLifecycle.writeValue(value, stamp, hardTtl, softTtl, now);
+    });
+    return finishApplied(key, written, WarmSignal.WRITE, true);
   }
 
   /**
@@ -1750,19 +2183,19 @@ public class HotKeyCache {
    * @param contract the pattern's declared contract, or {@code null}
    * @return the resolved hard TTL
    */
-  private long defaultHardTtlMs(@Nullable TtlContract contract) {
+  private long defaultHardTtlMs(@Nullable Ttl contract) {
     return contract != null ? contract.hardTtlMs() : ttlPolicy.effectiveHardTtlMs();
   }
 
   /**
-   * The soft lifetime a refresh rebuilds an absent key under, with the same precedence as
-   * {@link #defaultHardTtlMs(TtlContract)}.
+   * The soft lifetime a refresh rebuilds an absent key under: the pattern's declared soft TTL, or
+   * disabled when no pattern contract was resolved.
    *
    * @param contract the pattern's declared contract, or {@code null}
-   * @return the resolved soft TTL
+   * @return the resolved soft TTL, {@code 0} when disabled
    */
-  private long defaultSoftTtlMs(@Nullable TtlContract contract) {
-    return contract != null ? contract.softTtlMs() : ttlPolicy.effectiveSoftTtlMs();
+  private long defaultSoftTtlMs(@Nullable Ttl contract) {
+    return contract != null ? contract.softTtlMs() : 0L;
   }
 
   /**
@@ -1818,8 +2251,8 @@ public class HotKeyCache {
       );
       return;
     }
-    Function<String, TtlContract> resolver = patternTtlResolver;
-    TtlContract base = resolver != null ? resolver.apply(key) : null;
+    Function<String, Ttl> resolver = patternTtlResolver;
+    Ttl base = resolver != null ? resolver.apply(key) : null;
     long baseHard = defaultHardTtlMs(base);
     long baseSoft = defaultSoftTtlMs(base);
     if (declaredTtl == null) {
@@ -1857,17 +2290,13 @@ public class HotKeyCache {
     VersionedValue loaded,
     @Nullable WarmSignal signal
   ) {
-    return (
-      finishApplied(
-        key,
-        EntryMutations.applyChanged(caffeineCache, key, entry ->
-          entryForWrite(key, entry, loaded.value(), loaded.dataVersion(), hardTtl, softTtl)
-        ),
-        signal,
-        false
-      ) !=
-      null
-    );
+    long now = TimeSource.monotonicMillis();
+    long version = loaded.dataVersion();
+    CacheEntry written = entryLifecycle.writeValue(loaded.value(), version, hardTtl, softTtl, now);
+    CacheEntry stored = caffeineCache
+      .asMap()
+      .compute(key, (k, entry) -> writeRefused(key, entry, version, now) ? entry : written);
+    return finishApplied(key, stored == written ? written : null, signal, false) != null;
   }
 
   /**
@@ -1877,7 +2306,7 @@ public class HotKeyCache {
    * design — the value came from this loader, so it is already of the loader's own type.
    */
   @SuppressWarnings("unchecked")
-  private <T> boolean admitsValue(CacheLoader<String, T> loader, String key, Object value) {
+  private <T> boolean admitsValue(CacheLoader<T> loader, String key, Object value) {
     try {
       return loader.isCacheable(key, (T) value);
     } catch (Exception e) {
@@ -1888,55 +2317,13 @@ public class HotKeyCache {
 
   /** Batch counterpart of {@link #admitsValue} for background prewarming. */
   @SuppressWarnings("unchecked")
-  private <T> boolean admitsBatchValue(BatchCacheLoader<String, T> loader, String key, Object value) {
+  private <T> boolean admitsBatchValue(BatchCacheLoader<T> loader, String key, Object value) {
     try {
       return loader.isCacheable(key, (T) value);
     } catch (Exception e) {
       log.warn("BatchCacheLoader.isCacheable failed for key={}, treating the value as declined", key, e);
       return false;
     }
-  }
-
-  /**
-   * Applies the shared L1 write-admission guard and builds a new {@link CacheEntry} if admitted,
-   * otherwise returns {@code entry} unchanged.
-   *
-   * <p>An equal stamp does not apply — the same rule the peer receiver uses
-   * ({@link VersionGuard#shouldSkipValueWrite}) — so two nodes colliding on a stamp never keep
-   * divergent values for one key (design decisions: review hardening).
-   *
-   * @param key     the business key
-   * @param entry   the current resident entry, or {@code null}
-   * @param value   the value to store
-   * @param stamp   the incoming data version stamp
-   * @param hardTtl resolved hard TTL in milliseconds
-   * @param softTtl resolved soft TTL in milliseconds
-   * @return the newly built entry, or {@code entry} unchanged when refused
-   */
-  private @Nullable CacheEntry entryForWrite(
-    String key,
-    @Nullable CacheEntry entry,
-    Object value,
-    long stamp,
-    long hardTtl,
-    long softTtl
-  ) {
-    return entryForWrite(key, entry, value, stamp, hardTtl, softTtl, TimeSource.monotonicMillis());
-  }
-
-  private @Nullable CacheEntry entryForWrite(
-    String key,
-    @Nullable CacheEntry entry,
-    Object value,
-    long stamp,
-    long hardTtl,
-    long softTtl,
-    long now
-  ) {
-    if (writeRefused(key, entry, stamp, now)) {
-      return entry;
-    }
-    return entryLifecycle.writeValue(value, stamp, hardTtl, softTtl, now);
   }
 
   /**
@@ -1964,12 +2351,12 @@ public class HotKeyCache {
    * scheduled renewal and refresh ticket outside the lock.
    *
    * <p><b>The stamp is judged before the tombstone is written.</b> A resident entry with a newer data
-   * version survived a concurrent write and is kept — and a stamp an earlier removal already
-   * covered condemns nothing when no resident is left. Recording the tombstone and dropping the
-   * flight unconditionally, before the guard, let a caller that stalled after allocating
-   * {@code stamp} kill the flight of a strictly newer write that landed meanwhile: the value this
-   * call refused to delete was rebuilt by nobody, because the load that would have rebuilt it had
-   * already been invalidated at an older stamp.
+   * version survives a concurrent write and is kept — and a stamp an earlier removal already
+   * covered condemns nothing when no resident is left. Writing the tombstone and dropping the
+   * flight unconditionally would let a caller stalled after allocating {@code stamp} kill the
+   * flight of a strictly newer write that landed meanwhile: the value this call refused to delete
+   * would be rebuilt by nobody, because the load that would have rebuilt it was already
+   * invalidated at an older stamp.
    *
    * <p>The order also covers the entry that is soft-expired but still resident: it is live for this
    * guard, so a same-stamp invalidation hard-removes it instead of settling as already covered.
@@ -1987,11 +2374,10 @@ public class HotKeyCache {
 
   @SuppressWarnings("NullAway") // ConcurrentMap.compute passes nullable existing and returns null to remove
   private void dropLocal(String key, long stamp, long now) {
-    boolean[] applied = { false };
+    boolean[] applied = new boolean[1];
     caffeineCache
       .asMap()
       .compute(key, (k, existing) -> {
-        applied[0] = false;
         boolean live = existing != null && !ttlPolicy.isLogicallyExpired(existing, now);
         if (live && VersionGuard.shouldSkipRemoval(existing, stamp)) {
           return existing;
@@ -2021,7 +2407,7 @@ public class HotKeyCache {
    */
   private void executeBatchInvalidate(List<String> keys, InvalidatePolicy policy) {
     boolean remoteOnly = policy.scope() == InvalidatePolicy.Scope.REMOTE;
-    boolean broadcast = policy.sync();
+    boolean broadcast = policy.isSync();
     forEachStampBlock(keys, (blockKeys, base) -> {
       long now = remoteOnly ? 0L : TimeSource.monotonicMillis();
       List<SyncEntry> entries = broadcast ? new ArrayList<>(blockKeys.size()) : null;
@@ -2049,7 +2435,7 @@ public class HotKeyCache {
    * @return the allocated clear stamp, or {@code -1} when deferred or remote-only
    */
   private long doClear(@Nullable String prefix, InvalidatePolicy policy) {
-    if (TransactionSupport.isDeferred(policy.immediate())) {
+    if (TransactionSupport.isDeferred(policy.isImmediate())) {
       TransactionSupport.run(false, () -> clearNow(prefix, policy));
       return -1L;
     }
@@ -2085,7 +2471,7 @@ public class HotKeyCache {
       }
       sweep(prefix, clearStamp);
     }
-    if (policy.sync()) {
+    if (policy.isSync()) {
       broadcastClear(prefix, clearStamp);
     }
     return clearStamp;
@@ -2115,7 +2501,7 @@ public class HotKeyCache {
    */
   private void sweep(@Nullable String prefix, long versionCeiling) {
     for (Map.Entry<String, CacheEntry> candidate : caffeineCache.asMap().entrySet()) {
-      if (candidate.getValue().getDataVersion() > versionCeiling) {
+      if (candidate.getValue().dataVersion() > versionCeiling) {
         continue;
       }
       String key = candidate.getKey();
@@ -2125,7 +2511,7 @@ public class HotKeyCache {
 
       CacheEntry remaining = caffeineCache
         .asMap()
-        .computeIfPresent(key, (k, entry) -> entry.getDataVersion() > versionCeiling ? entry : null);
+        .computeIfPresent(key, (k, entry) -> entry.dataVersion() > versionCeiling ? entry : null);
       if (remaining == null) {
         // A refresh ticket that reserved this entry before the clear and starts after it would load
         // at a newer stamp and resurrect the key; mark it superseded, exactly as a write does.
@@ -2145,7 +2531,7 @@ public class HotKeyCache {
   }
 
   /**
-   * Splits {@code keys} into chunks bounded by {@value #STAMP_BLOCK_SIZE} and
+   * Splits {@code keys} into chunks bounded by {@link #STAMP_BLOCK_SIZE} and
    * {@link StampClock#MAX_ATOMIC_RANGE}, reserving one contiguous stamp range per chunk.
    *
    * @param keys the keys to process in order
@@ -2208,10 +2594,10 @@ public class HotKeyCache {
 
     private final List<String> keys;
     private final List<String> cold;
-    private final BatchCacheLoader<String, T> loader;
+    private final BatchCacheLoader<T> loader;
+    private final Function<String, Ttl> ttlResolver;
     private final Map<String, WarmOutcome> immediate;
     private final Map<String, WarmOutcome> leaderOutcomes;
-    private final Function<String, TtlContract> ttlResolver;
     private final Map<String, WarmOutcome> saturated = new HashMap<>();
     private final Function<Set<String>, Map<String, VersionedValue>> stamped;
     private final List<CompletableFuture<Void>> shardGates = new ArrayList<>();
@@ -2222,8 +2608,8 @@ public class HotKeyCache {
     BatchWarm(
       List<String> keys,
       List<String> cold,
-      BatchCacheLoader<String, T> loader,
-      Function<String, TtlContract> ttlResolver,
+      BatchCacheLoader<T> loader,
+      Function<String, Ttl> ttlResolver,
       Map<String, WarmOutcome> immediate
     ) {
       int capacity = CollectionSizing.capacity(cold.size());
@@ -2294,7 +2680,7 @@ public class HotKeyCache {
         leaderOutcomes.put(key, WarmOutcome.DECLINED);
         return;
       }
-      TtlContract ttl = ttlResolver.apply(key);
+      Ttl ttl = ttlResolver.apply(key);
       leaderOutcomes.put(key, storeWarm(key, value, ttl.hardTtlMs(), ttl.softTtlMs()));
     }
 
@@ -2306,7 +2692,7 @@ public class HotKeyCache {
         if (allDone == null) {
           failed.completeExceptionally(failure);
         } else {
-          allDone.whenComplete((ignored, error) -> failed.completeExceptionally(failure));
+          var unused = allDone.whenComplete((ignored, error) -> failed.completeExceptionally(failure));
         }
         return failed;
       }
