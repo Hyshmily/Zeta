@@ -698,6 +698,41 @@ slot) so `DetectionPipeline.promoteWarmKeys()` evaluates warm keys accurately up
 instead of reading stale un-decayed baselines or window-0 `Infinity`. Owner:
 `SurgeTracker`, `HotKeyRule`, `RuleBinding`, `RuleResolver`.
 
+**Shadow rule evaluation isolates candidate rules through candidate precedence, bounded `ShadowTracker`, and sweep-only cooling (`RuleMode.SHADOW`).**
+Evaluating a prospective rule (`mode: SHADOW`) must observe live traffic without affecting active
+`HOT`/`COOL` decisions, seat limits, `minHotCount`, or wire broadcasts. `RuleSet` separates
+`activeRules()` and `shadowRules()` while computing `candidateRules()` (ranking `SHADOW` ahead of
+`ACTIVE` only for identical `(priority, type, pattern)` and preserving higher-specificity or
+higher-priority `ACTIVE` rules), `minHotCount()` (active floor only), and `admitMinHotCount()`
+(active plus non-exact shadow floor for `SlidingWindowDetector.setAdmitThreshold`). `RuleResolver`
+extracts a shared immutable `MatchIndex` for both planes, allocates `shadowIndex` only when shadow
+rules exist (caching a `NO_SHADOW` sentinel for keys won by an active rule), and folds
+`!hasShareRules && !hasSurgeRules && !hasShadowRules` into one `View.isStaticActiveOnly()` fast-path
+branch. `ShadowTracker` keeps its own `Semaphore(maxHotKeys)` seat table outside `HotKeyRegistry`,
+`CoolingWheels`, `HE`, and wire frames; `DetectionPipeline` writes `SlidingWindowDetector` once per
+report, evaluates shadow candidates even for already-active-hot keys, passes
+`bypassCap = shadowTracker.isHot(key)` (and `bypassGate = true` for effective exact shadow rules or
+already-shadow-hot keys), and runs all shadow cooling solely on `workerSweepScheduler`
+(`min(1000ms, windowMs)` with an empty-map short-circuit). `RuleAdmin` (`upsert`, `promote`,
+`discard`) mutates rules atomically under `RuleResolver.reloadLock` (global lock order
+`WorkerConfigReloader.reloadLock -> RuleResolver.reloadLock`), resetting `RuleCounters` and swapping
+meters on `SHADOW <-> ACTIVE` flips while reusing `SliceTotalWindow` and `SurgeTracker` when
+`(id, type, pattern)` match; `RuleResolver.reload(RuleSet, false)` clears `runtimeOverride` even
+when `rulesHash` matches. Concrete failures prevented: naive shadow-only scanning attributing
+`product:vip:1` to a broader `product:*` shadow rule that `product:vip:*` (ACTIVE) would still
+intercept after promotion; a shadow rule shadowing an active `EXACT` rule or lowering active
+`minHotCount`; a low-threshold shadow rule being absorbed by `AdmissionGate` (reading `windowSum=0`
+on cooling); a cold flood at `max-tracked-keys` erasing a shadow-hot key's window and triggering
+oscillatory cool/re-promote cycles; `synchronized(entry)` cooling contention on gRPC ingest threads;
+`runtimeOverride` sticking `true` after reverting via `discard` and reloading the matching file; and
+double-counting shadow traffic in `zeta.worker.rule.window.total` or cold-starting `hot-share` /
+`surge-ratio` baselines after promotion. `ZetaWorkerEndpoint.operate` accepts `payload` as a
+JSON-object `String` (capped at 4 MiB and parsed by Jackson) because Spring Boot 3.5 Actuator's
+`AbstractWebMvcEndpointHandlerMapping$OperationHandler` binds request bodies as
+`Map<String, String>`, rejecting nested JSON objects with HTTP 400 (`HttpMessageNotReadableException`).
+Owner: `RuleMode`, `HotKeyRule`, `RuleSet`, `RuleResolver`,
+`ShadowTracker`, `RuleAdmin`, `DetectionPipeline`, `SlidingWindowDetector`, `ZetaWorkerEndpoint`.
+
 ### Measured Detection Accuracy (Rule 15 — 9-Scenario Offline Audit)
 
 Measured via `python3 scripts/run_accuracy_audit.py` (`io.github.hyshmily.zeta.benchmark.accuracy.DetectionAccuracyAudit`

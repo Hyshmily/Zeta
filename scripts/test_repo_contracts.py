@@ -71,7 +71,7 @@ REGISTER_COUNTER_RE = re.compile(
     r'\bregisterCounter\(\s*(?:\w+\s*,\s*){1,2}(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,[^;]*?,\s*"([^"]+)"\s*,\s*"[^"]*"\s*\)'
 )
 RULE_COUNTER_RE = re.compile(
-    r'\bruleCounter\(\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,\s*[^,]+,\s*[^,]+,\s*"([^"]+)"'
+    r'\b(?:rule|shadow)Counter\(\s*(?:"(zeta\.[a-z0-9.]+)"|(METRIC_\w+))\s*,\s*[^,]+,\s*[^,]+,\s*"([^"]+)"'
 )
 BASE_UNIT_RE = re.compile(r'\.baseUnit\(\s*"([^"]+)"\s*\)')
 PROM_METRIC_RE = re.compile(r"\bzeta_[a-z0-9_]+\b")

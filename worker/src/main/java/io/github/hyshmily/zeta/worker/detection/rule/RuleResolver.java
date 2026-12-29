@@ -29,28 +29,37 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Resolves the rule for a report against an atomically swappable {@link RuleSet} snapshot and
+ * Resolves active and shadow rules against an atomically swappable {@link RuleSet} snapshot and
  * caches per-key pattern resolutions.
  *
- * <p>The cache holds resolved bindings for rules that need a pattern scan, default included;
- * effective {@code EXACT} keys are indexed directly and do not enter the cache. Reloads publish a
- * new immutable {@link View} while reusing per-rule-id counters and matching traffic windows so
- * active HOT entries and cumulative meters stay continuous.
+ * <p>Active rules and shadow rules each own an immutable {@link MatchIndex}; when no shadow rules
+ * exist, no shadow index is allocated. Effective {@code EXACT} keys are indexed directly and bypass
+ * the match cache. Reloads publish a new immutable {@link View}, reuse matching traffic windows and
+ * surge trackers across edits and mode flips, and reset counters whenever a rule switches between
+ * {@link RuleMode#ACTIVE} and {@link RuleMode#SHADOW}.
  *
  * <p>design decisions: worker detection
  */
+@Slf4j
 public class RuleResolver {
 
-  /** Floor for the match cache, so a tiny HOT capacity still gets a usable cache. */
+  /** Floor for each match cache, so a tiny HOT capacity still gets a usable cache. */
   private static final int MIN_CACHE_SIZE = 1_024;
 
   private static final long MIN_SURGE_TRACKER_ENTRIES = 10_000L;
 
+  /** Sentinel cached in the shadow match cache for keys governed by an active rule. */
+  private static final RuleBinding NO_SHADOW = new RuleBinding(
+    new HotKeyRule("__no_shadow__", MatchType.REGEX, ".*", Integer.MIN_VALUE, -1, 1L, 0L, 0L, 1_000L, null)
+  );
+
   private final AtomicLong reloadCount = new AtomicLong();
   private final @Nullable Consumer<RuleSet> onReload;
+  private final @Nullable ShadowTracker shadowTracker;
   private final @Nullable WindowGeometry window;
   private final Object reloadLock = new Object();
   private final WorkerDetectionMetrics metrics;
@@ -58,6 +67,7 @@ public class RuleResolver {
   private final int maxActiveHotKeys;
 
   private volatile @Nullable CoolingTarget coolingTarget;
+  private volatile boolean runtimeOverride;
   private volatile View snapshot;
 
   /**
@@ -103,16 +113,33 @@ public class RuleResolver {
     @Nullable Consumer<RuleSet> onReload,
     long maxTrackedKeys
   ) {
+    this(ruleSet, maxActiveHotKeys, metrics, window, onReload, maxTrackedKeys, null);
+  }
+
+  /**
+   * Builds the immutable indexes with explicit tracked-key cap and optional constructor-injected
+   * {@link ShadowTracker}.
+   */
+  public RuleResolver(
+    RuleSet ruleSet,
+    int maxActiveHotKeys,
+    WorkerDetectionMetrics metrics,
+    @Nullable WindowGeometry window,
+    @Nullable Consumer<RuleSet> onReload,
+    long maxTrackedKeys,
+    @Nullable ShadowTracker shadowTracker
+  ) {
     this.metrics = metrics;
     this.window = window;
     this.onReload = onReload;
+    this.shadowTracker = shadowTracker;
     this.maxActiveHotKeys = maxActiveHotKeys;
     this.maxSurgeEntries =
       maxTrackedKeys > 0L ? maxTrackedKeys : Math.max(MIN_SURGE_TRACKER_ENTRIES, 4L * maxActiveHotKeys);
     View initial = buildView(ruleSet, null);
+    warnUnreachableShadows(ruleSet);
     for (RuleBinding binding : initial.bindings) {
-      binding.bind(metrics);
-      bindRuleWindow(binding);
+      bindNewBinding(binding);
     }
     this.snapshot = initial;
   }
@@ -132,50 +159,146 @@ public class RuleResolver {
   }
 
   /**
-   * Atomically publishes {@code newRuleSet} if its fingerprint differs from the active snapshot.
-   *
-   * <p>Counters are reused for retained rule IDs without re-registering meters. Traffic windows are
-   * reused when {@code (id, type, pattern)} is unchanged and both old and new rules enable share
-   * mode. Retired rule IDs are unbound from {@link WorkerDetectionMetrics} after publication.
+   * Atomically publishes {@code newRuleSet} as a non-override reload if its fingerprint differs from
+   * the active snapshot, clearing {@link #isRuntimeOverride()} even when the hash matches.
    *
    * @param newRuleSet validated candidate rule set
    * @return {@code true} when a new snapshot was published; {@code false} when the hash matched
    */
   public boolean reload(RuleSet newRuleSet) {
+    return reload(newRuleSet, false);
+  }
+
+  /**
+   * Atomically publishes {@code newRuleSet} if its fingerprint differs from the active snapshot.
+   *
+   * <p>A non-override reload clears {@link #isRuntimeOverride()} even when {@code rulesHash}
+   * matches. Counters are reused only when both rule id and {@link RuleMode} stay unchanged; traffic
+   * windows and surge trackers are reused whenever {@code (id, type, pattern)} match.
+   *
+   * @param newRuleSet      validated candidate rule set
+   * @param runtimeOverride {@code true} for in-memory Actuator overrides; {@code false} for file reloads
+   * @return {@code true} when a new snapshot was published; {@code false} when the hash matched
+   */
+  public boolean reload(RuleSet newRuleSet, boolean runtimeOverride) {
     synchronized (reloadLock) {
-      View current = this.snapshot;
-      if (newRuleSet.hash().equals(current.hash)) {
-        return false;
-      }
-      View next = buildView(newRuleSet, current.bindingsById);
-      for (RuleBinding binding : next.bindings) {
-        String id = binding.rule().id();
-        RuleBinding previous = current.bindingsById.get(id);
-        if (previous == null) {
-          binding.bind(metrics);
-          bindRuleWindow(binding);
-        } else if (previous.trafficWindow() != binding.trafficWindow()) {
-          metrics.unbindRuleWindow(id);
-          bindRuleWindow(binding);
-        }
-      }
-      this.snapshot = next;
-      reloadCount.incrementAndGet();
-      for (String oldId : current.bindingsById.keySet()) {
-        if (!next.bindingsById.containsKey(oldId)) {
-          metrics.unbindRule(oldId);
-        }
-      }
-      if (onReload != null) {
-        onReload.accept(newRuleSet);
-      }
-      return true;
+      return reloadLocked(newRuleSet, runtimeOverride);
     }
   }
 
-  private void bindRuleWindow(RuleBinding binding) {
-    if (binding.hasShare()) {
-      metrics.ruleWindowTotal(binding.rule().id(), () -> binding.trafficSumAt(TimeSource.monotonicMillis()));
+  /** Executes an atomic read-modify-reload mutation under {@link #reloadLock}. */
+  RuleAdmin.MutationResult mutate(Function<RuleSet, MutationPlan> planner) {
+    synchronized (reloadLock) {
+      MutationPlan plan = planner.apply(snapshot.ruleSet);
+      boolean changed = reloadLocked(plan.nextRuleSet(), plan.runtimeOverride());
+      return new RuleAdmin.MutationResult(
+        changed,
+        plan.result().ruleId(),
+        plan.result().mode(),
+        plan.result().replacedActiveRuleIds(),
+        snapshot.hash,
+        snapshot.ruleSet.rules().size(),
+        reloadCount.get(),
+        runtimeOverride,
+        false
+      );
+    }
+  }
+
+  private boolean reloadLocked(RuleSet newRuleSet, boolean override) {
+    View current = this.snapshot;
+    if (newRuleSet.hash().equals(current.hash)) {
+      if (!override) {
+        this.runtimeOverride = false;
+      }
+      return false;
+    }
+
+    View next = buildView(newRuleSet, current.bindingsById);
+    warnUnreachableShadows(newRuleSet);
+    for (RuleBinding binding : next.bindings) {
+      String id = binding.rule().id();
+      RuleBinding previous = current.bindingsById.get(id);
+      if (previous == null) {
+        bindNewBinding(binding);
+      } else if (previous.isShadow() != binding.isShadow()) {
+        unbindBinding(previous);
+        bindNewBinding(binding);
+      } else if (previous.trafficWindow() != binding.trafficWindow()) {
+        unbindWindow(previous);
+        bindWindow(binding);
+      }
+    }
+
+    this.snapshot = next;
+    this.runtimeOverride = override;
+    reloadCount.incrementAndGet();
+    for (Map.Entry<String, RuleBinding> oldEntry : current.bindingsById.entrySet()) {
+      if (!next.bindingsById.containsKey(oldEntry.getKey())) {
+        unbindBinding(oldEntry.getValue());
+      }
+    }
+    ShadowTracker tracker = this.shadowTracker;
+    if (tracker != null) {
+      tracker.evictInvalidated(next);
+    }
+    if (onReload != null) {
+      onReload.accept(newRuleSet);
+    }
+    return true;
+  }
+
+  private void bindNewBinding(RuleBinding binding) {
+    binding.bind(metrics);
+    bindWindow(binding);
+    ShadowTracker tracker = this.shadowTracker;
+    if (binding.isShadow() && tracker != null) {
+      bindShadowActive(binding, tracker);
+    }
+  }
+
+  private void bindShadowActive(RuleBinding binding, ShadowTracker tracker) {
+    String id = binding.rule().id();
+    metrics.shadowActive(id, () -> tracker.activeCount(id));
+  }
+
+  private void bindWindow(RuleBinding binding) {
+    if (!binding.hasShare()) {
+      return;
+    }
+    String id = binding.rule().id();
+    if (binding.isShadow()) {
+      metrics.shadowWindowTotal(id, () -> binding.trafficSumAt(TimeSource.monotonicMillis()));
+    } else {
+      metrics.ruleWindowTotal(id, () -> binding.trafficSumAt(TimeSource.monotonicMillis()));
+    }
+  }
+
+  private void unbindWindow(RuleBinding binding) {
+    String id = binding.rule().id();
+    if (binding.isShadow()) {
+      metrics.unbindShadowRuleWindow(id);
+    } else {
+      metrics.unbindRuleWindow(id);
+    }
+  }
+
+  private void unbindBinding(RuleBinding binding) {
+    String id = binding.rule().id();
+    if (binding.isShadow()) {
+      metrics.unbindShadowRule(id);
+    } else {
+      metrics.unbindRule(id);
+    }
+  }
+
+  private static void warnUnreachableShadows(RuleSet ruleSet) {
+    List<String> unreachable = ruleSet.unreachableShadowRuleIds();
+    if (!unreachable.isEmpty()) {
+      log.warn(
+        "Shadow rule(s) {} are unreachable due to an earlier SHADOW rule with identical (priority, type, pattern)",
+        unreachable
+      );
     }
   }
 
@@ -185,33 +308,59 @@ public class RuleResolver {
     return snapshot;
   }
 
-  /** Resolves the governing binding for {@code key}. */
+  /** Resolves the governing active binding for {@code key}. */
   public RuleBinding resolveBinding(String key) {
     return snapshot.resolveBinding(key);
   }
 
   /**
-   * Resolves the rule for one report using static {@code hotCount} eligibility and records one
-   * match when eligible.
+   * Resolves the active rule for one report using static {@code hotCount} eligibility and records
+   * one match when eligible.
    */
   @Nullable
   public RuleBinding resolveIfEligible(String key, long windowSum) {
     return snapshot.resolveIfEligible(key, windowSum);
   }
 
-  /** Read-only rule lookup without touching the match cache or match counter. */
+  /** Read-only active rule lookup without touching the match cache or match counter. */
   public HotKeyRule resolveRule(String key) {
     return snapshot.resolveRule(key);
   }
 
-  /** @return whether any rule in the active snapshot enables {@code hotShare} */
+  /** Read-only shadow candidate lookup without touching the match cache or match counter. */
+  @Nullable
+  public RuleBinding resolveShadowReadOnly(String key) {
+    return snapshot.resolveShadowReadOnly(key);
+  }
+
+  /** @return whether any rule in the snapshot enables {@code hotShare} */
   public boolean hasShareRules() {
     return snapshot.hasShareRules;
   }
 
-  /** @return whether any rule in the active snapshot enables {@code surgeRatio} */
+  /** @return whether any rule in the snapshot enables {@code surgeRatio} */
   public boolean hasSurgeRules() {
     return snapshot.hasSurgeRules;
+  }
+
+  /** @return whether any {@link RuleMode#SHADOW} rule exists in the snapshot */
+  public boolean hasShadowRules() {
+    return snapshot.hasShadowRules();
+  }
+
+  /** @return whether the active snapshot came from an in-memory runtime override */
+  public boolean isRuntimeOverride() {
+    return runtimeOverride;
+  }
+
+  /** @return number of explicit {@link RuleMode#SHADOW} rules in the active snapshot */
+  public int shadowRuleCount() {
+    return snapshot.shadowBindings.size();
+  }
+
+  /** @return shadow bindings in precedence order */
+  public List<RuleBinding> shadowBindings() {
+    return snapshot.shadowBindings;
   }
 
   /** @return number of published reloads since construction */
@@ -219,7 +368,7 @@ public class RuleResolver {
     return reloadCount.get();
   }
 
-  /** @return number of explicit non-default rules in the active snapshot */
+  /** @return number of explicit non-default rules (active and shadow) in the active snapshot */
   public int ruleCount() {
     return snapshot.ruleSet.rules().size();
   }
@@ -229,7 +378,7 @@ public class RuleResolver {
     return snapshot.ruleSet;
   }
 
-  /** @return the promotion floor */
+  /** @return the active promotion floor */
   public long minHotCount() {
     return snapshot.minHotCount;
   }
@@ -239,7 +388,7 @@ public class RuleResolver {
     return snapshot.hash;
   }
 
-  /** @return the default binding first, then every rule in precedence order */
+  /** @return the default binding first, then every active and shadow rule in precedence order */
   public List<RuleBinding> bindings() {
     return snapshot.bindings;
   }
@@ -259,64 +408,131 @@ public class RuleResolver {
     List<HotKeyRule> allRules = ruleSet.allRules();
     Map<String, RuleBinding> byId = new HashMap<>(allRules.size());
     List<RuleBinding> ordered = new ArrayList<>(allRules.size());
-    boolean anyShare = false;
-    boolean anySurge = false;
+    List<RuleBinding> shadowOrdered = new ArrayList<>();
+    boolean activeShare = false;
+    boolean activeSurge = false;
     CoolingTarget target = this.coolingTarget;
     for (HotKeyRule rule : allRules) {
       RuleBinding previous = previousById == null ? null : previousById.get(rule.id());
-      RuleBinding.RuleCounters counters = previous != null ? previous.counters() : new RuleBinding.RuleCounters();
+      RuleBinding.RuleCounters counters =
+        previous != null && previous.rule().mode() == rule.mode()
+          ? previous.counters()
+          : new RuleBinding.RuleCounters();
       SliceTotalWindow trafficWindow = null;
       if (rule.hasShare()) {
-        anyShare = true;
+        if (!rule.isShadow()) {
+          activeShare = true;
+        }
         trafficWindow = resolveTrafficWindow(rule, previous);
       }
       SurgeTracker surgeTracker = null;
       if (rule.hasSurge()) {
-        anySurge = true;
+        if (!rule.isShadow()) {
+          activeSurge = true;
+        }
         surgeTracker = resolveSurgeTracker(rule, previous);
       }
       RuleBinding binding = new RuleBinding(rule, counters, trafficWindow, surgeTracker, target);
       byId.put(rule.id(), binding);
       ordered.add(binding);
+      if (rule.isShadow()) {
+        shadowOrdered.add(binding);
+      }
     }
 
     List<RuleBinding> bindings = List.copyOf(ordered);
+    Map<String, RuleBinding> immutableById = Map.copyOf(byId);
+    List<RuleBinding> shadowBindings = List.copyOf(shadowOrdered);
+    long cacheSize = Math.max(MIN_CACHE_SIZE, 4L * maxActiveHotKeys);
     long minHotCount = ruleSet.minHotCount();
-    long floor = minHotCount;
-    Map<String, RuleBinding> exact = null;
-    List<RuleBinding> scan = new ArrayList<>();
-    for (int i = 1; i < bindings.size(); i++) {
-      RuleBinding binding = bindings.get(i);
-      HotKeyRule rule = binding.rule();
-      if (rule.type() != MatchType.EXACT) {
-        scan.add(binding);
-      } else if (ruleSet.resolve(rule.pattern()) == rule) {
-        if (exact == null) {
-          exact = new HashMap<>();
-        }
-        exact.put(rule.pattern(), binding);
-        floor = Math.min(floor, rule.hotCount());
+
+    MatchIndex activeIndex = buildActiveIndex(ruleSet, bindings.get(0), immutableById, cacheSize);
+    MatchIndex shadowIndex = shadowBindings.isEmpty() ? null : buildShadowIndex(ruleSet, immutableById, cacheSize);
+    long globalFloor = minHotCount;
+    if (activeIndex.exactRules != null) {
+      for (RuleBinding exact : activeIndex.exactRules.values()) {
+        globalFloor = Math.min(globalFloor, exact.rule().hotCount());
       }
     }
-    RuleBinding[] scanBindings = scan.toArray(RuleBinding[]::new);
-    long cacheSize = Math.max(MIN_CACHE_SIZE, 4L * maxActiveHotKeys);
-    Cache<String, RuleBinding> matchCache =
-      scanBindings.length == 0 ? null : Caffeine.newBuilder().maximumSize(cacheSize).build();
+    long warmWalkFloor = globalFloor;
+    for (RuleBinding shadowBinding : shadowBindings) {
+      warmWalkFloor = Math.min(warmWalkFloor, shadowBinding.rule().hotCount());
+    }
 
     return new View(
       ruleSet,
       bindings,
-      Map.copyOf(byId),
-      bindings.get(0),
-      exact == null ? null : Map.copyOf(exact),
-      scanBindings,
-      matchCache,
+      shadowBindings,
+      immutableById,
+      activeIndex,
+      shadowIndex,
       minHotCount,
-      floor,
-      anyShare,
-      anySurge,
+      globalFloor,
+      warmWalkFloor,
+      activeShare,
+      activeSurge,
       ruleSet.hash()
     );
+  }
+
+  private static MatchIndex buildActiveIndex(
+    RuleSet ruleSet,
+    RuleBinding defaultBinding,
+    Map<String, RuleBinding> byId,
+    long cacheSize
+  ) {
+    Map<String, RuleBinding> exact = null;
+    List<RuleBinding> scan = new ArrayList<>();
+    for (HotKeyRule rule : ruleSet.activeRules()) {
+      RuleBinding binding = byId.get(rule.id());
+      if (binding == null) {
+        continue;
+      }
+      if (rule.type() != MatchType.EXACT) {
+        scan.add(binding);
+      } else if (ruleSet.resolveActive(rule.pattern()) == rule) {
+        if (exact == null) {
+          exact = new HashMap<>();
+        }
+        exact.put(rule.pattern(), binding);
+      }
+    }
+    return MatchIndex.create(exact, scan, defaultBinding, cacheSize);
+  }
+
+  private static MatchIndex buildShadowIndex(RuleSet ruleSet, Map<String, RuleBinding> byId, long cacheSize) {
+    List<HotKeyRule> candidates = ruleSet.candidateRules();
+    int lastNonExactShadow = -1;
+    Map<String, RuleBinding> exact = null;
+    for (int i = 0; i < candidates.size(); i++) {
+      HotKeyRule rule = candidates.get(i);
+      if (rule.type() == MatchType.EXACT) {
+        if (ruleSet.resolveCandidate(rule.pattern()) == rule) {
+          if (exact == null) {
+            exact = new HashMap<>();
+          }
+          RuleBinding mapped = rule.isShadow() ? byId.get(rule.id()) : NO_SHADOW;
+          if (mapped != null) {
+            exact.put(rule.pattern(), mapped);
+          }
+        }
+      } else if (rule.isShadow()) {
+        lastNonExactShadow = i;
+      }
+    }
+
+    List<RuleBinding> scan = new ArrayList<>();
+    for (int i = 0; i <= lastNonExactShadow; i++) {
+      HotKeyRule rule = candidates.get(i);
+      if (rule.type() == MatchType.EXACT) {
+        continue;
+      }
+      RuleBinding binding = byId.get(rule.id());
+      if (binding != null) {
+        scan.add(binding);
+      }
+    }
+    return MatchIndex.create(exact, scan, NO_SHADOW, cacheSize);
   }
 
   private SliceTotalWindow resolveTrafficWindow(HotKeyRule rule, @Nullable RuleBinding previous) {
@@ -325,7 +541,7 @@ public class RuleResolver {
         "WindowGeometry is required when rule '" + rule.id() + "' configures hotShare"
       );
     }
-    if (previous != null && sameMatcher(rule, previous)) {
+    if (previous != null && sameMatcher(rule, previous.rule())) {
       SliceTotalWindow existing = previous.trafficWindow();
       if (existing != null) {
         return existing;
@@ -340,7 +556,7 @@ public class RuleResolver {
         "WindowGeometry is required when rule '" + rule.id() + "' configures surgeRatio"
       );
     }
-    if (previous != null && sameMatcher(rule, previous)) {
+    if (previous != null && sameMatcher(rule, previous.rule())) {
       SurgeTracker existing = previous.surgeTracker();
       if (existing != null) {
         return existing;
@@ -349,8 +565,8 @@ public class RuleResolver {
     return new SurgeTracker(window, maxSurgeEntries);
   }
 
-  private static boolean sameMatcher(HotKeyRule rule, RuleBinding previous) {
-    return previous.rule().type() == rule.type() && previous.rule().pattern().equals(rule.pattern());
+  static boolean sameMatcher(HotKeyRule first, HotKeyRule second) {
+    return first.type() == second.type() && first.pattern().equals(second.pattern());
   }
 
   @Nullable
@@ -362,34 +578,99 @@ public class RuleResolver {
     return binding;
   }
 
-  /** Immutable rule-resolution view captured once per report so reloads never tear a decision. */
-  @Internal
-  public static final class View {
+  record MutationPlan(RuleSet nextRuleSet, boolean runtimeOverride, RuleAdmin.PlanResult result) {}
+
+  /** Immutable exact-map, ordered scan array, and match cache shared by active and shadow planes. */
+  private static final class MatchIndex {
 
     private final Function<String, RuleBinding> scanLoader = this::scan;
     private final @Nullable Cache<String, RuleBinding> matchCache;
     private final @Nullable Map<String, RuleBinding> exactRules;
-    private final Map<String, RuleBinding> bindingsById;
-    private final RuleBinding defaultBinding;
     private final RuleBinding[] scanBindings;
+    private final RuleBinding fallback;
+
+    private MatchIndex(
+      @Nullable Map<String, RuleBinding> exactRules,
+      RuleBinding[] scanBindings,
+      @Nullable Cache<String, RuleBinding> matchCache,
+      RuleBinding fallback
+    ) {
+      this.fallback = fallback;
+      this.exactRules = exactRules;
+      this.matchCache = matchCache;
+      this.scanBindings = scanBindings;
+    }
+
+    private static MatchIndex create(
+      @Nullable Map<String, RuleBinding> exact,
+      List<RuleBinding> scan,
+      RuleBinding fallback,
+      long cacheSize
+    ) {
+      RuleBinding[] scanArray = scan.toArray(RuleBinding[]::new);
+      Cache<String, RuleBinding> cache =
+        scanArray.length == 0 ? null : Caffeine.newBuilder().maximumSize(cacheSize).build();
+      return new MatchIndex(exact == null ? null : Map.copyOf(exact), scanArray, cache, fallback);
+    }
+
+    @Nullable
+    private RuleBinding exactRule(String key) {
+      return exactRules == null ? null : exactRules.get(key);
+    }
+
+    private RuleBinding resolve(String key) {
+      if (exactRules != null) {
+        RuleBinding exact = exactRules.get(key);
+        if (exact != null) {
+          return exact;
+        }
+      }
+      return matchCache == null ? fallback : matchCache.get(key, scanLoader);
+    }
+
+    private RuleBinding resolveReadOnly(String key) {
+      RuleBinding exact = exactRules == null ? null : exactRules.get(key);
+      return exact != null ? exact : scan(key);
+    }
+
+    private RuleBinding scan(String key) {
+      for (RuleBinding binding : scanBindings) {
+        if (binding.rule().matches(key)) {
+          return binding;
+        }
+      }
+      return fallback;
+    }
+  }
+
+  /** Immutable rule-resolution view captured once per report so reloads never tear a decision. */
+  @Internal
+  public static final class View {
+
+    private final Map<String, RuleBinding> bindingsById;
+    private final @Nullable MatchIndex shadowIndex;
+    private final List<RuleBinding> shadowBindings;
     private final List<RuleBinding> bindings;
+    private final MatchIndex activeIndex;
+    private final boolean staticActiveOnly;
     private final boolean hasShareRules;
     private final boolean hasSurgeRules;
     private final long minHotCount;
     private final long globalFloor;
+    private final long warmWalkFloor;
     private final RuleSet ruleSet;
     private final String hash;
 
     private View(
       RuleSet ruleSet,
       List<RuleBinding> bindings,
+      List<RuleBinding> shadowBindings,
       Map<String, RuleBinding> bindingsById,
-      RuleBinding defaultBinding,
-      @Nullable Map<String, RuleBinding> exactRules,
-      RuleBinding[] scanBindings,
-      @Nullable Cache<String, RuleBinding> matchCache,
+      MatchIndex activeIndex,
+      @Nullable MatchIndex shadowIndex,
       long minHotCount,
       long globalFloor,
+      long warmWalkFloor,
       boolean hasShareRules,
       boolean hasSurgeRules,
       String hash
@@ -397,54 +678,94 @@ public class RuleResolver {
       this.hash = hash;
       this.ruleSet = ruleSet;
       this.bindings = bindings;
-      this.matchCache = matchCache;
-      this.exactRules = exactRules;
+      this.activeIndex = activeIndex;
+      this.shadowIndex = shadowIndex;
       this.globalFloor = globalFloor;
       this.minHotCount = minHotCount;
+      this.warmWalkFloor = warmWalkFloor;
       this.bindingsById = bindingsById;
-      this.scanBindings = scanBindings;
       this.hasShareRules = hasShareRules;
       this.hasSurgeRules = hasSurgeRules;
-      this.defaultBinding = defaultBinding;
+      this.shadowBindings = shadowBindings;
+      this.staticActiveOnly = !hasShareRules && !hasSurgeRules && shadowIndex == null;
     }
 
-    /** @return whether any rule in this view enables {@code hotShare} */
+    /** @return {@code true} when no active share/surge rules or shadow rules exist in this view */
+    public boolean isStaticActiveOnly() {
+      return staticActiveOnly;
+    }
+
+    /** @return whether any ACTIVE rule in this view enables {@code hotShare} */
     public boolean hasShareRules() {
       return hasShareRules;
     }
 
-    /** @return whether any rule in this view enables {@code surgeRatio} */
+    /** @return whether any ACTIVE rule in this view enables {@code surgeRatio} */
     public boolean hasSurgeRules() {
       return hasSurgeRules;
     }
 
-    /** @return smallest promotable window count across exact and non-exact rules */
+    /** @return smallest promotable window count across ACTIVE exact and non-exact rules */
     public long globalFloor() {
       return globalFloor;
     }
 
-    /** @return whether this view indexes an effective {@code EXACT} rule for {@code key} */
+    /** @return smallest promotable window count across ACTIVE and SHADOW rules (including exact) */
+    public long warmWalkFloor() {
+      return warmWalkFloor;
+    }
+
+    /** @return whether any {@link RuleMode#SHADOW} rule exists in this view */
+    public boolean hasShadowRules() {
+      return shadowIndex != null;
+    }
+
+    /** @return whether this view indexes an effective active {@code EXACT} rule for {@code key} */
     public boolean hasExactRule(String key) {
-      return exactRules != null && exactRules.containsKey(key);
+      return activeIndex.exactRule(key) != null;
     }
 
-    /** Returns the indexed effective {@code EXACT} binding for {@code key}, or {@code null} if none. */
+    /** Returns the indexed effective active {@code EXACT} binding for {@code key}, or {@code null}. */
     public @Nullable RuleBinding exactRule(String key) {
-      return exactRules == null ? null : exactRules.get(key);
+      return activeIndex.exactRule(key);
     }
 
-    /** Resolves the governing binding for {@code key} via exact index, match cache, or scan. */
-    public RuleBinding resolveBinding(String key) {
-      if (exactRules != null) {
-        RuleBinding exact = exactRules.get(key);
-        if (exact != null) {
-          return exact;
-        }
+    /** Returns the indexed effective shadow {@code EXACT} binding for {@code key}, or {@code null}. */
+    public @Nullable RuleBinding shadowExactRule(String key) {
+      if (shadowIndex == null) {
+        return null;
       }
-      return matchCache == null ? defaultBinding : matchCache.get(key, scanLoader);
+      RuleBinding exact = shadowIndex.exactRule(key);
+      return exact == NO_SHADOW ? null : exact;
     }
 
-    /** Resolves the governing binding using static {@code hotCount} eligibility and counts a match. */
+    /** Resolves the governing active binding for {@code key} via exact index, match cache, or scan. */
+    public RuleBinding resolveBinding(String key) {
+      return activeIndex.resolve(key);
+    }
+
+    /**
+     * Resolves the candidate shadow binding for {@code key}. Returns {@code null} when no shadow
+     * rule exists or when an active rule outranks every matching shadow rule.
+     */
+    public @Nullable RuleBinding resolveShadow(String key) {
+      if (shadowIndex == null) {
+        return null;
+      }
+      RuleBinding resolved = shadowIndex.resolve(key);
+      return resolved == NO_SHADOW || !resolved.isShadow() ? null : resolved;
+    }
+
+    /** Read-only shadow resolution without touching the match cache or counters. */
+    public @Nullable RuleBinding resolveShadowReadOnly(String key) {
+      if (shadowIndex == null) {
+        return null;
+      }
+      RuleBinding resolved = shadowIndex.resolveReadOnly(key);
+      return resolved == NO_SHADOW || !resolved.isShadow() ? null : resolved;
+    }
+
+    /** Resolves the governing active binding using static {@code hotCount} eligibility and counts a match. */
     @Nullable
     public RuleBinding resolveIfEligible(String key, long windowSum) {
       if (windowSum < globalFloor) {
@@ -454,8 +775,8 @@ public class RuleResolver {
     }
 
     /**
-     * Resolves the governing binding using static {@code hotCount} eligibility with a pre-fetched
-     * {@link #exactRule(String)} lookup and counts a match when eligible.
+     * Resolves the governing active binding using static {@code hotCount} eligibility with a
+     * pre-fetched {@link #exactRule(String)} lookup and counts a match when eligible.
      */
     @Nullable
     public RuleBinding resolveIfEligible(String key, long windowSum, @Nullable RuleBinding exact) {
@@ -465,23 +786,20 @@ public class RuleResolver {
       if (windowSum < minHotCount) {
         return null;
       }
-      RuleBinding binding = matchCache == null ? defaultBinding : matchCache.get(key, scanLoader);
+      RuleBinding binding =
+        activeIndex.matchCache == null ? activeIndex.fallback : activeIndex.matchCache.get(key, activeIndex.scanLoader);
       return eligible(binding, windowSum);
     }
 
-    /** Read-only rule lookup without touching the match cache or match counter. */
+    /** Read-only active rule lookup without touching the match cache or match counter. */
     public HotKeyRule resolveRule(String key) {
-      RuleBinding exact = exactRules == null ? null : exactRules.get(key);
-      return (exact != null ? exact : scan(key)).rule();
+      return activeIndex.resolveReadOnly(key).rule();
     }
 
-    private RuleBinding scan(String key) {
-      for (RuleBinding binding : scanBindings) {
-        if (binding.rule().matches(key)) {
-          return binding;
-        }
-      }
-      return defaultBinding;
+    /** Checks whether {@code binding}'s shadow rule id and matcher remain active in this view. */
+    boolean retainsShadowMatcher(RuleBinding binding) {
+      RuleBinding current = bindingsById.get(binding.rule().id());
+      return current != null && current.isShadow() && sameMatcher(current.rule(), binding.rule());
     }
   }
 }

@@ -15,6 +15,9 @@
  */
 package io.github.hyshmily.zeta.worker.endpoint;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.transport.grpc.worker.SessionRegistry;
@@ -24,13 +27,16 @@ import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
+import io.github.hyshmily.zeta.worker.detection.rule.RuleAdmin;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleReloader;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
+import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -42,23 +48,33 @@ import java.util.function.Predicate;
 import org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
+import org.springframework.boot.actuate.endpoint.annotation.Selector;
 import org.springframework.boot.actuate.endpoint.annotation.WriteOperation;
 import org.springframework.lang.Nullable;
 
 /**
  * Actuator {@code /actuator/zeta} endpoint on the Worker (id {@code zeta}): exposes identity,
- * session counts, window geometry, rule counters, optional approaching-hot preview, optional per-key
- * diagnostic state, and live rule reloads across single-tenant and multi-tenant modes.
+ * session counts, window geometry, rule counters, shadow summary and live active-vs-shadow diffs,
+ * optional approaching-hot preview, optional per-key diagnostic state, live rule reloads, and
+ * authenticated runtime rule mutations ({@code upsert}, {@code promote}, {@code discard}).
  *
  * <p>Per-key queries reject blank keys with HTTP 400 and redact keys when
- * {@code zeta.monitor.redact-keys=true}. {@code candidates} must be in {@code [1, 200]} when set.
+ * {@code zeta.monitor.redact-keys=true}. {@code candidates} and shadow diff {@code limit} must be
+ * in {@code [1, 200]} when set.
  */
 @Internal
 @Endpoint(id = "zeta")
 public class ZetaWorkerEndpoint {
 
-  /** Maximum number of approaching-hot preview candidates accepted by {@link #info}. */
+  /** Maximum number of approaching-hot candidates or shadow-diff sample keys returned. */
   public static final int MAX_CANDIDATES = 200;
+
+  /** Maximum JSON payload size accepted by {@link #operate} (4 MiB). */
+  public static final int MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+
+  private static final TypeReference<Map<String, Object>> JSON_MAP_TYPE = new TypeReference<>() {};
+  private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+  private static final int DEFAULT_SHADOW_LIMIT = 20;
 
   private final @org.jspecify.annotations.Nullable TenantView soleTenant;
   private final Map<String, TenantView> tenants;
@@ -78,36 +94,10 @@ public class ZetaWorkerEndpoint {
     @org.jspecify.annotations.Nullable LongSupplier trafficWindowTotal,
     @org.jspecify.annotations.Nullable RuleReloader reloader,
     Predicate<@org.jspecify.annotations.Nullable String> authVerifier,
-    @org.jspecify.annotations.Nullable WorkerLifecycle lifecycle
-  ) {
-    /** Convenience constructor for views without an explicit {@link WorkerLifecycle}. */
-    public TenantView(
-      String appName,
-      RuleResolver rules,
-      WindowGeometry window,
-      HotKeyRegistry registry,
-      CoolingWheels wheels,
-      SlidingWindowDetector detector,
-      SessionRegistry sessions,
-      @org.jspecify.annotations.Nullable LongSupplier trafficWindowTotal,
-      @org.jspecify.annotations.Nullable RuleReloader reloader,
-      Predicate<@org.jspecify.annotations.Nullable String> authVerifier
-    ) {
-      this(
-        appName,
-        rules,
-        window,
-        registry,
-        wheels,
-        detector,
-        sessions,
-        trafficWindowTotal,
-        reloader,
-        authVerifier,
-        null
-      );
-    }
-  }
+    @org.jspecify.annotations.Nullable WorkerLifecycle lifecycle,
+    @org.jspecify.annotations.Nullable ShadowTracker shadow,
+    @org.jspecify.annotations.Nullable RuleAdmin ruleAdmin
+  ) {}
 
   /** Single-tenant convenience constructor. */
   public ZetaWorkerEndpoint(
@@ -126,7 +116,21 @@ public class ZetaWorkerEndpoint {
     this(
       Map.of(
         appName,
-        new TenantView(appName, rules, window, registry, wheels, detector, sessions, null, reloader, authVerifier)
+        new TenantView(
+          appName,
+          rules,
+          window,
+          registry,
+          wheels,
+          detector,
+          sessions,
+          null,
+          reloader,
+          authVerifier,
+          null,
+          null,
+          null
+        )
       ),
       keyRedactor,
       identity
@@ -180,6 +184,27 @@ public class ZetaWorkerEndpoint {
   }
 
   /**
+   * Reads a named diagnostic subsection under {@code /actuator/zeta/{section}}.
+   *
+   * <p>Supports {@code shadow} (active-vs-shadow live diff with redacted key samples).
+   */
+  @ReadOperation
+  public Map<String, Object> readSection(
+    @Selector String section,
+    @Nullable String app,
+    @Nullable String ruleId,
+    @Nullable Integer limit
+  ) {
+    return switch (section) {
+      case "shadow" -> shadowDiff(resolveTenant(app), ruleId, limit);
+      default -> throw new InvalidEndpointRequestException(
+        "unknown section: " + section,
+        "Unknown section '" + section + "'"
+      );
+    };
+  }
+
+  /**
    * Triggers a synchronous reload from the tenant's configured rules file.
    *
    * <p>Uses Spring's {@link Nullable} so Actuator recognizes parameters as optional.
@@ -190,10 +215,7 @@ public class ZetaWorkerEndpoint {
    */
   @WriteOperation
   public Map<String, Object> reload(@Nullable String app, @Nullable String token) {
-    TenantView tenant = resolveTenant(app);
-    if (!tenant.authVerifier().test(token)) {
-      throw new InvalidEndpointRequestException("unauthorized", "valid auth token required");
-    }
+    TenantView tenant = requireAuthorizedTenant(app, token);
     RuleReloader.ReloadResult result = executeReload(tenant);
     Map<String, Object> response = new LinkedHashMap<>();
     response.put("appName", tenant.appName());
@@ -202,6 +224,133 @@ public class ZetaWorkerEndpoint {
     response.put("rulesCount", result.rulesCount());
     response.put("reloads", result.reloads());
     return response;
+  }
+
+  /**
+   * Executes an authenticated write operation under {@code /actuator/zeta/{section}}.
+   *
+   * <p>Spring Boot Actuator's web handler binds JSON request bodies as {@code Map<String, String>},
+   * so {@code payload} is passed as a JSON object string (capped at {@link #MAX_PAYLOAD_BYTES}
+   * UTF-8 bytes) to preserve nested structures for {@code upsert}. Scalar operations ({@code promote}
+   * and {@code discard}) take top-level {@code ruleId} and {@code replaceMatchingActive} fields.
+   */
+  @WriteOperation
+  public Map<String, Object> operate(
+    @Selector String section,
+    @Nullable String app,
+    @Nullable String token,
+    @Nullable String action,
+    @Nullable String ruleId,
+    @Nullable Boolean replaceMatchingActive,
+    @Nullable String payload
+  ) {
+    TenantView tenant = requireAuthorizedTenant(app, token);
+    Map<String, Object> parsedPayload = parseJsonPayload(payload);
+    return switch (section) {
+      case "rules" -> operateRules(tenant, action, ruleId, replaceMatchingActive, parsedPayload);
+      default -> throw new InvalidEndpointRequestException(
+        "unknown section: " + section,
+        "Unknown section '" + section + "'"
+      );
+    };
+  }
+
+  private static @org.jspecify.annotations.Nullable Map<String, Object> parseJsonPayload(@Nullable String payload) {
+    if (payload == null) {
+      return null;
+    }
+    if (payload.isBlank()) {
+      throw new InvalidEndpointRequestException(
+        "payload must not be blank",
+        "The 'payload' parameter must not be blank"
+      );
+    }
+    if (payload.length() > MAX_PAYLOAD_BYTES || payload.getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD_BYTES) {
+      throw new InvalidEndpointRequestException(
+        "payload exceeds " + MAX_PAYLOAD_BYTES + " bytes",
+        "The 'payload' parameter exceeds " + MAX_PAYLOAD_BYTES + " bytes"
+      );
+    }
+    try {
+      Map<String, Object> parsed = JSON_MAPPER.readValue(payload, JSON_MAP_TYPE);
+      if (parsed == null) {
+        throw new InvalidEndpointRequestException(
+          "payload must be a JSON object",
+          "The 'payload' must be a JSON object"
+        );
+      }
+      return parsed;
+    } catch (JsonProcessingException e) {
+      throw new InvalidEndpointRequestException(
+        "invalid JSON payload: " + e.getOriginalMessage(),
+        "The 'payload' parameter must be a valid JSON object",
+        e
+      );
+    }
+  }
+
+  private TenantView requireAuthorizedTenant(@Nullable String app, @Nullable String token) {
+    TenantView tenant = resolveTenant(app);
+    if (!tenant.authVerifier().test(token)) {
+      throw new InvalidEndpointRequestException("unauthorized", "valid auth token required");
+    }
+    return tenant;
+  }
+
+  private static Map<String, Object> operateRules(
+    TenantView tenant,
+    @Nullable String action,
+    @Nullable String ruleId,
+    @Nullable Boolean replaceMatchingActive,
+    @Nullable Map<String, Object> payload
+  ) {
+    RuleAdmin admin = tenant.ruleAdmin();
+    if (admin == null) {
+      throw new InvalidEndpointRequestException("not-configured", "runtime rule management is not configured");
+    }
+    if (action == null || action.isBlank()) {
+      throw new InvalidEndpointRequestException("action is required", "The 'action' parameter is required");
+    }
+    RuleAdmin.MutationResult result;
+    try {
+      result = switch (action) {
+        case "upsert" -> {
+          if (payload == null || payload.isEmpty()) {
+            throw new IllegalArgumentException("payload is required for upsert");
+          }
+          yield admin.upsert(payload);
+        }
+        case "promote" -> admin.promote(
+          requireTopLevelRuleId(ruleId),
+          replaceMatchingActive == null || replaceMatchingActive
+        );
+        case "discard" -> admin.discard(requireTopLevelRuleId(ruleId));
+        default -> throw new IllegalArgumentException("unknown action: " + action);
+      };
+    } catch (IllegalArgumentException | IllegalStateException e) {
+      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+      throw new InvalidEndpointRequestException(detail, detail, e);
+    }
+    Map<String, Object> response = new LinkedHashMap<>();
+    response.put("appName", tenant.appName());
+    response.put("action", action);
+    response.put("changed", result.changed());
+    response.put("ruleId", result.ruleId());
+    response.put("mode", result.mode().name());
+    response.put("replacedActiveRuleIds", result.replacedActiveRuleIds());
+    response.put("rulesHash", result.rulesHash());
+    response.put("rulesCount", result.rulesCount());
+    response.put("reloads", result.reloads());
+    response.put("runtimeOverride", result.runtimeOverride());
+    response.put("persisted", result.persisted());
+    return response;
+  }
+
+  private static String requireTopLevelRuleId(@Nullable String ruleId) {
+    if (ruleId == null || ruleId.isBlank()) {
+      throw new IllegalArgumentException("ruleId must be a non-blank string");
+    }
+    return ruleId.trim();
   }
 
   private static RuleReloader.ReloadResult executeReload(TenantView tenant) {
@@ -235,6 +384,150 @@ public class ZetaWorkerEndpoint {
       throw new InvalidEndpointRequestException("unknown app: " + app, "Unknown tenant '" + app + "'");
     }
     return tenant;
+  }
+
+  private Map<String, Object> shadowDiff(TenantView tenant, @Nullable String ruleId, @Nullable Integer limit) {
+    int sampleLimit = limit == null ? DEFAULT_SHADOW_LIMIT : limit;
+    if (sampleLimit < 1 || sampleLimit > MAX_CANDIDATES) {
+      throw new InvalidEndpointRequestException(
+        "limit must be in [1, " + MAX_CANDIDATES + "]",
+        "The 'limit' parameter must be between 1 and " + MAX_CANDIDATES
+      );
+    }
+    RuleResolver rules = tenant.rules();
+    List<RuleBinding> targets;
+    if (ruleId != null) {
+      if (ruleId.isBlank()) {
+        throw new InvalidEndpointRequestException(
+          "ruleId must not be blank",
+          "The 'ruleId' parameter must not be blank"
+        );
+      }
+      RuleBinding binding = rules.binding(ruleId);
+      if (binding == null || !binding.isShadow()) {
+        throw new InvalidEndpointRequestException(
+          "unknown shadow rule: " + ruleId,
+          "Unknown shadow rule '" + ruleId + "'"
+        );
+      }
+      targets = List.of(binding);
+    } else {
+      targets = rules.shadowBindings();
+    }
+
+    Map<String, DiffBucket> buckets = new LinkedHashMap<>(targets.size());
+    for (RuleBinding binding : targets) {
+      buckets.put(binding.rule().id(), new DiffBucket(binding));
+    }
+
+    HotKeyRegistry registry = tenant.registry();
+    ShadowTracker shadow = tenant.shadow();
+    int totalBothHot = 0;
+    int totalShadowOnly = 0;
+    int totalActiveOnly = 0;
+    List<String> totalShadowOnlySample = new ArrayList<>();
+    List<String> totalActiveOnlySample = new ArrayList<>();
+
+    if (!buckets.isEmpty()) {
+      if (shadow != null) {
+        shadow.forEachHot((key, hotRuleId) -> {
+          DiffBucket bucket = buckets.get(hotRuleId);
+          if (bucket == null) {
+            return;
+          }
+          if (registry.isHot(key)) {
+            bucket.bothHotCount++;
+          } else {
+            bucket.shadowOnlyCount++;
+            addSample(bucket.shadowOnlySample, key, sampleLimit);
+          }
+        });
+      }
+      for (HE entry : registry.hotEntries()) {
+        String hotKey = entry.key();
+        RuleBinding candidate = rules.resolveShadowReadOnly(hotKey);
+        if (candidate == null) {
+          continue;
+        }
+        DiffBucket bucket = buckets.get(candidate.rule().id());
+        if (bucket == null) {
+          continue;
+        }
+        if (shadow == null || !candidate.rule().id().equals(shadow.hotRuleId(hotKey))) {
+          bucket.activeOnlyCount++;
+          addSample(bucket.activeOnlySample, hotKey, sampleLimit);
+        }
+      }
+    }
+
+    long nowMonoMs = TimeSource.monotonicMillis();
+    WindowGeometry window = tenant.window();
+    List<Map<String, Object>> ruleDiffs = new ArrayList<>(buckets.size());
+    for (DiffBucket bucket : buckets.values()) {
+      totalBothHot += bucket.bothHotCount;
+      totalShadowOnly += bucket.shadowOnlyCount;
+      totalActiveOnly += bucket.activeOnlyCount;
+      for (String sample : bucket.shadowOnlySample) {
+        if (totalShadowOnlySample.size() < sampleLimit) {
+          totalShadowOnlySample.add(sample);
+        }
+      }
+      for (String sample : bucket.activeOnlySample) {
+        if (totalActiveOnlySample.size() < sampleLimit) {
+          totalActiveOnlySample.add(sample);
+        }
+      }
+      RuleBinding binding = bucket.binding;
+      HotKeyRule rule = binding.rule();
+      Map<String, Object> row = new LinkedHashMap<>();
+      row.put("id", rule.id());
+      row.put("bothHotCount", bucket.bothHotCount);
+      row.put("shadowOnlyCount", bucket.shadowOnlyCount);
+      row.put("activeOnlyCount", bucket.activeOnlyCount);
+      row.put("shadowOnlySample", bucket.shadowOnlySample);
+      row.put("activeOnlySample", bucket.activeOnlySample);
+      row.put("shadowActive", shadow == null ? 0 : shadow.activeCount(rule.id()));
+      row.put("effectiveHotQps", window.toEffectiveQps(rule.hotCount()));
+      row.put("hotShare", rule.hasShare() ? rule.hotShare() : null);
+      row.put("surgeRatio", rule.hasSurge() ? rule.surgeRatio() : null);
+      row.put("windowTotal", binding.hasShare() ? binding.trafficSumAt(nowMonoMs) : null);
+      row.put("matches", binding.matches());
+      row.put("promotions", binding.promotions());
+      row.put("cools", binding.cools());
+      ruleDiffs.add(row);
+    }
+
+    Map<String, Object> response = new LinkedHashMap<>();
+    response.put("appName", tenant.appName());
+    response.put("rulesHash", rules.hash());
+    response.put("runtimeOverride", rules.isRuntimeOverride());
+    response.put("bothHotCount", totalBothHot);
+    response.put("shadowOnlyCount", totalShadowOnly);
+    response.put("activeOnlyCount", totalActiveOnly);
+    response.put("shadowOnlySample", totalShadowOnlySample);
+    response.put("activeOnlySample", totalActiveOnlySample);
+    response.put("rules", ruleDiffs);
+    return response;
+  }
+
+  private void addSample(List<String> target, String key, int limit) {
+    if (target.size() < limit) {
+      target.add(keyRedactor.redact(key));
+    }
+  }
+
+  private static final class DiffBucket {
+
+    final List<String> shadowOnlySample = new ArrayList<>();
+    final List<String> activeOnlySample = new ArrayList<>();
+    final RuleBinding binding;
+    int shadowOnlyCount;
+    int activeOnlyCount;
+    int bothHotCount;
+
+    DiffBucket(RuleBinding binding) {
+      this.binding = binding;
+    }
   }
 
   private Map<String, Object> multiTenantSummary() {
@@ -293,6 +586,7 @@ public class ZetaWorkerEndpoint {
     detection.put("rulesReloads", rules.reloadCount());
     Path sourcePath = reloader == null ? null : reloader.sourcePath();
     detection.put("rulesFile", sourcePath == null ? null : sourcePath.toString());
+    detection.put("runtimeOverride", rules.isRuntimeOverride());
     info.put("detection", detection);
 
     SlidingWindowDetector detector = tenant.detector();
@@ -310,6 +604,14 @@ public class ZetaWorkerEndpoint {
     hot.put("rejected", registry.rejected());
     info.put("hot", hot);
 
+    ShadowTracker shadowTracker = tenant.shadow();
+    Map<String, Object> shadow = new LinkedHashMap<>();
+    shadow.put("rules", rules.shadowRuleCount());
+    shadow.put("active", shadowTracker == null ? 0 : shadowTracker.activeCount());
+    shadow.put("capacity", shadowTracker == null ? 0 : shadowTracker.capacity());
+    shadow.put("rejected", shadowTracker == null ? 0L : shadowTracker.rejected());
+    info.put("shadow", shadow);
+
     Map<String, Object> cool = new LinkedHashMap<>();
     cool.put("scheduled", tenant.wheels().scheduledCount());
     info.put("cooling", cool);
@@ -317,7 +619,7 @@ public class ZetaWorkerEndpoint {
     List<RuleBinding> bindings = rules.bindings();
     List<Map<String, Object>> ruleViews = new ArrayList<>(bindings.size());
     for (RuleBinding binding : bindings) {
-      ruleViews.add(toRuleView(binding, window, nowMonoMs));
+      ruleViews.add(toRuleView(binding, window, shadowTracker, nowMonoMs));
     }
     info.put("rules", ruleViews);
 
@@ -343,14 +645,24 @@ public class ZetaWorkerEndpoint {
     return info;
   }
 
-  private static Map<String, Object> toRuleView(RuleBinding binding, WindowGeometry window, long nowMonoMs) {
+  private static Map<String, Object> toRuleView(
+    RuleBinding binding,
+    WindowGeometry window,
+    @org.jspecify.annotations.Nullable ShadowTracker shadowTracker,
+    long nowMonoMs
+  ) {
     HotKeyRule rule = binding.rule();
     Map<String, Object> view = new LinkedHashMap<>();
     view.put("id", rule.id());
+    view.put("mode", rule.mode().name());
     view.put("effectiveHotQps", window.toEffectiveQps(rule.hotCount()));
     view.put("hotShare", rule.hasShare() ? rule.hotShare() : null);
     view.put("surgeRatio", rule.hasSurge() ? rule.surgeRatio() : null);
     view.put("windowTotal", binding.hasShare() ? binding.trafficSumAt(nowMonoMs) : null);
+    view.put(
+      "shadowActive",
+      rule.isShadow() ? (shadowTracker == null ? 0 : shadowTracker.activeCount(rule.id())) : null
+    );
     view.put("matches", binding.matches());
     view.put("promotions", binding.promotions());
     view.put("aborts", binding.aborts());
@@ -362,11 +674,20 @@ public class ZetaWorkerEndpoint {
     HotKeyRegistry registry = tenant.registry();
     HE entry = registry.entry(key);
     HotKeyRule rule = entry != null ? entry.rule() : tenant.rules().resolveRule(key);
+    ShadowTracker shadow = tenant.shadow();
+    String hotShadowRule = shadow == null ? null : shadow.hotRuleId(key);
+    String shadowRule = hotShadowRule;
+    if (shadowRule == null) {
+      RuleBinding candidate = tenant.rules().resolveShadowReadOnly(key);
+      shadowRule = candidate == null ? null : candidate.rule().id();
+    }
 
     Map<String, Object> view = new LinkedHashMap<>();
     view.put("key", keyRedactor.redact(key));
     view.put("hot", entry != null);
     view.put("rule", rule.id());
+    view.put("shadowHot", hotShadowRule != null);
+    view.put("shadowRule", shadowRule);
     view.put("windowSum", tenant.detector().windowSum(key));
     if (entry == null) {
       view.put("promotedForMs", null);

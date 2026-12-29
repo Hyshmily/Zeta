@@ -109,7 +109,7 @@
     },
     {
       "name": "zeta.worker.rules",
-      "description": "Ordered detection rules supporting live reload. match uses regex:<pattern>, <prefix>* (single trailing *), or literal exact match. Each rule requires hot-qps, optionally sets hot-share in (0.0, 1.0] on prefix/regex rules or surge-ratio > 1.0, and infers cooling mode from cool-after vs cool-qps/cool-for.",
+      "description": "Ordered detection rules supporting live reload. match uses regex:<pattern>, <prefix>* (single trailing *), or literal exact match. Each rule requires hot-qps, defaults mode to ACTIVE (accepts ACTIVE or SHADOW), optionally sets hot-share in (0.0, 1.0] on prefix/regex rules or surge-ratio > 1.0, and infers cooling mode from cool-after vs cool-qps/cool-for.",
       "defaultValue": []
     },
     {

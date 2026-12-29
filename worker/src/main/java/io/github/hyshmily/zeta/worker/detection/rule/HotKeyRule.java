@@ -49,6 +49,7 @@ import org.jspecify.annotations.Nullable;
  *                        {@code hotCount}; {@code 0.0} disables share mode
  * @param surgeRatio      minimum ratio against the key's prior EWMA window baseline ({@code > 1.0})
  *                        required alongside {@code hotCount}; {@code 0.0} disables surge mode
+ * @param mode            evaluation plane ({@link RuleMode#ACTIVE} or {@link RuleMode#SHADOW})
  */
 public record HotKeyRule(
   String id,
@@ -62,9 +63,10 @@ public record HotKeyRule(
   long checkIntervalMs,
   @Nullable Pattern regex,
   double hotShare,
-  double surgeRatio
+  double surgeRatio,
+  RuleMode mode
 ) implements Comparable<HotKeyRule> {
-  /** Creates a static-threshold rule ({@code hotShare == 0.0, surgeRatio == 0.0}). */
+  /** Creates a static-threshold active rule ({@code hotShare == 0.0, surgeRatio == 0.0}). */
   public HotKeyRule(
     String id,
     MatchType type,
@@ -77,10 +79,24 @@ public record HotKeyRule(
     long checkIntervalMs,
     @Nullable Pattern regex
   ) {
-    this(id, type, pattern, priority, order, hotCount, coolCount, lowQpsForMs, checkIntervalMs, regex, 0.0d, 0.0d);
+    this(
+      id,
+      type,
+      pattern,
+      priority,
+      order,
+      hotCount,
+      coolCount,
+      lowQpsForMs,
+      checkIntervalMs,
+      regex,
+      0.0d,
+      0.0d,
+      RuleMode.ACTIVE
+    );
   }
 
-  /** Creates a rule without surge gating ({@code surgeRatio == 0.0}). */
+  /** Creates an active rule without surge gating ({@code surgeRatio == 0.0}). */
   public HotKeyRule(
     String id,
     MatchType type,
@@ -94,7 +110,53 @@ public record HotKeyRule(
     @Nullable Pattern regex,
     double hotShare
   ) {
-    this(id, type, pattern, priority, order, hotCount, coolCount, lowQpsForMs, checkIntervalMs, regex, hotShare, 0.0d);
+    this(
+      id,
+      type,
+      pattern,
+      priority,
+      order,
+      hotCount,
+      coolCount,
+      lowQpsForMs,
+      checkIntervalMs,
+      regex,
+      hotShare,
+      0.0d,
+      RuleMode.ACTIVE
+    );
+  }
+
+  /** Creates an active rule with explicit share and surge thresholds. */
+  public HotKeyRule(
+    String id,
+    MatchType type,
+    String pattern,
+    int priority,
+    int order,
+    long hotCount,
+    long coolCount,
+    long lowQpsForMs,
+    long checkIntervalMs,
+    @Nullable Pattern regex,
+    double hotShare,
+    double surgeRatio
+  ) {
+    this(
+      id,
+      type,
+      pattern,
+      priority,
+      order,
+      hotCount,
+      coolCount,
+      lowQpsForMs,
+      checkIntervalMs,
+      regex,
+      hotShare,
+      surgeRatio,
+      RuleMode.ACTIVE
+    );
   }
 
   /**
@@ -126,6 +188,9 @@ public record HotKeyRule(
     }
     if (type == null) {
       throw new IllegalArgumentException("rule '" + id + "' has no match type");
+    }
+    if (mode == null) {
+      throw new IllegalArgumentException("rule '" + id + "' has no mode");
     }
     if (hotCount < 1L) {
       throw new IllegalArgumentException("rule '" + id + "' must promote on at least one access");
@@ -231,6 +296,53 @@ public record HotKeyRule(
     );
   }
 
+  /** Returns {@code true} when this rule evaluates exclusively on the shadow plane. */
+  public boolean isShadow() {
+    return mode == RuleMode.SHADOW;
+  }
+
+  /** Returns a copy of this rule switched to {@code targetMode}. */
+  public HotKeyRule withMode(RuleMode targetMode) {
+    return mode == targetMode
+      ? this
+      : new HotKeyRule(
+          id,
+          type,
+          pattern,
+          priority,
+          order,
+          hotCount,
+          coolCount,
+          lowQpsForMs,
+          checkIntervalMs,
+          regex,
+          hotShare,
+          surgeRatio,
+          targetMode
+        );
+  }
+
+  /** Returns a copy of this rule with declaration {@code newOrder}. */
+  public HotKeyRule withOrder(int newOrder) {
+    return order == newOrder
+      ? this
+      : new HotKeyRule(
+          id,
+          type,
+          pattern,
+          priority,
+          newOrder,
+          hotCount,
+          coolCount,
+          lowQpsForMs,
+          checkIntervalMs,
+          regex,
+          hotShare,
+          surgeRatio,
+          mode
+        );
+  }
+
   /** Returns {@code true} if this rule cools on a fixed lifetime rather than a low-QPS dwell. */
   public boolean isExpire() {
     return coolCount == 0L;
@@ -287,7 +399,8 @@ public record HotKeyRule(
       Long.toString(hotCount),
       describeCool(),
       share,
-      surge
+      surge,
+      mode.name()
     );
   }
 
@@ -325,6 +438,7 @@ public record HotKeyRule(
         Double.compare(hotShare, that.hotShare) == 0 &&
         Double.compare(surgeRatio, that.surgeRatio) == 0 &&
         type == that.type &&
+        mode == that.mode &&
         id.equals(that.id) &&
         pattern.equals(that.pattern))
     );
@@ -344,6 +458,7 @@ public record HotKeyRule(
     result = 31 * result + Long.hashCode(checkIntervalMs);
     result = 31 * result + Double.hashCode(hotShare);
     result = 31 * result + Double.hashCode(surgeRatio);
+    result = 31 * result + mode.hashCode();
     return result;
   }
 }

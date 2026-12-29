@@ -384,7 +384,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     }
 
     RuleSet newRuleSet = loaded.ruleSet();
-    boolean rulesReloaded = ruleResolver.reload(newRuleSet);
+    boolean rulesReloaded = ruleResolver.reload(newRuleSet, false);
     if (rulesReloaded) {
       log.info(
         "Reloaded rules from '{}': rules={}, rulesHash={}, reloads={}",

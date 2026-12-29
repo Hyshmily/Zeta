@@ -44,60 +44,73 @@ import java.util.Set;
  */
 public final class RuleSet {
 
+  private final List<String> unreachableShadowRuleIds;
+  private final List<HotKeyRule> candidateRules;
+  private final List<HotKeyRule> activeRules;
+  private final List<HotKeyRule> shadowRules;
   private final List<HotKeyRule> allRules;
   private final HotKeyRule defaultRule;
   private final List<HotKeyRule> rules;
+  private final long admitMinHotCount;
   private final long minHotCount;
   private final String hash;
 
   /**
-   * Derives every fact the snapshot exposes from the already-sorted rules. The
-   * constructor is
-   * private so the order, floor and fingerprint can only be produced together;
-   * {@link #of} is the
-   * single entry point.
+   * Derives every fact the snapshot exposes from the already-sorted rules. The constructor is
+   * private so the plane split, candidate precedence, floors, and fingerprint can only be produced
+   * together; {@link #of} is the single entry point.
    *
-   * @param ordered     the rules in precedence order, excluding the default
-   * @param defaultRule the rule unmatched keys resolve to
+   * @param ordered     all configured rules in precedence order, excluding the default
+   * @param defaultRule the active rule unmatched keys resolve to
    */
   private RuleSet(List<HotKeyRule> ordered, HotKeyRule defaultRule) {
     this.rules = List.copyOf(ordered);
     this.defaultRule = defaultRule;
     this.allRules = allOf(this.rules, defaultRule);
-    long floor = defaultRule.hotCount();
+
+    List<HotKeyRule> active = new ArrayList<>(ordered.size());
+    List<HotKeyRule> shadow = new ArrayList<>();
+    long activeFloor = defaultRule.hotCount();
+    long shadowFloor = activeFloor;
     for (HotKeyRule rule : this.rules) {
-      if (rule.type() != MatchType.EXACT) {
-        floor = Math.min(floor, rule.hotCount());
+      if (rule.isShadow()) {
+        shadow.add(rule);
+        if (rule.type() != MatchType.EXACT) {
+          shadowFloor = Math.min(shadowFloor, rule.hotCount());
+        }
+      } else {
+        active.add(rule);
+        if (rule.type() != MatchType.EXACT) {
+          activeFloor = Math.min(activeFloor, rule.hotCount());
+        }
       }
     }
-    this.minHotCount = floor;
+    this.activeRules = List.copyOf(active);
+    this.shadowRules = List.copyOf(shadow);
+    this.candidateRules = this.shadowRules.isEmpty() ? this.activeRules : buildCandidateOrder(this.rules);
+    this.unreachableShadowRuleIds = this.shadowRules.isEmpty() ? List.of() : findUnreachableShadows(this.shadowRules);
+    this.minHotCount = activeFloor;
+    this.admitMinHotCount = Math.min(activeFloor, shadowFloor);
     this.hash = fingerprint(canonical(this.allRules));
   }
 
   /**
-   * Builds a snapshot from an unordered rule list: sorts the rules into
-   * precedence order, derives
-   * the promotion floor, and fingerprints the canonical text, all once.
+   * Builds a snapshot from an unordered rule list: sorts the rules into precedence order, separates
+   * active and shadow planes, derives candidate precedence and promotion floors, and fingerprints
+   * the canonical text once.
    *
-   * <p>
-   * This is the only factory. It keeps the derived facts — order, floor and
-   * fingerprint —
-   * consistent by construction, so a caller cannot build a snapshot whose floor
-   * disagrees with
-   * its rules or whose hash describes a temporary object.
-   *
-   * <p>
-   * Rule ids must be unique across {@code rules} and the default rule: the
-   * resolver keys its
-   * counters and meter series by id, so a duplicate would make two rules share
-   * one counter set.
+   * <p>Rule ids must be unique across both modes and the default rule so Micrometer tags and admin
+   * mutations identify exactly one rule. The default rule must be {@link RuleMode#ACTIVE}.
    *
    * @param rules       the configured rules, in any order
-   * @param defaultRule the rule unmatched keys resolve to; never {@code null}
+   * @param defaultRule the active rule unmatched keys resolve to; never {@code null}
    * @return the immutable snapshot
-   * @throws IllegalArgumentException when two rules share an id
+   * @throws IllegalArgumentException when the default rule is shadow or two rules share an id
    */
   public static RuleSet of(List<HotKeyRule> rules, HotKeyRule defaultRule) {
+    if (defaultRule.isShadow()) {
+      throw new IllegalArgumentException("default rule '" + defaultRule.id() + "' must be ACTIVE");
+    }
     List<HotKeyRule> ordered = new ArrayList<>(rules);
     ordered.sort(null);
     Set<String> ids = new HashSet<>(ordered.size() + 1);
@@ -110,9 +123,38 @@ public final class RuleSet {
     return new RuleSet(ordered, defaultRule);
   }
 
-  /** @return the configured rules in precedence order, excluding the default */
+  /** @return all configured rules (active and shadow) in precedence order, excluding the default */
   public List<HotKeyRule> rules() {
     return rules;
+  }
+
+  /** @return active configured rules in precedence order, excluding the default */
+  public List<HotKeyRule> activeRules() {
+    return activeRules;
+  }
+
+  /** @return shadow configured rules in precedence order */
+  public List<HotKeyRule> shadowRules() {
+    return shadowRules;
+  }
+
+  /** @return {@code true} when at least one {@link RuleMode#SHADOW} rule is configured */
+  public boolean hasShadowRules() {
+    return !shadowRules.isEmpty();
+  }
+
+  /**
+   * Candidate ordering across both planes: preserves {@link HotKeyRule} precedence while ranking
+   * {@link RuleMode#SHADOW} ahead of {@link RuleMode#ACTIVE} rules sharing identical
+   * {@code (priority, type, pattern)}.
+   */
+  public List<HotKeyRule> candidateRules() {
+    return candidateRules;
+  }
+
+  /** @return ids of duplicate shadow rules shadowed by an earlier shadow rule with identical {@code (priority, type, pattern)} */
+  public List<String> unreachableShadowRuleIds() {
+    return unreachableShadowRuleIds;
   }
 
   /** @return the rule unmatched keys resolve to */
@@ -121,15 +163,23 @@ public final class RuleSet {
   }
 
   /**
-   * The lowest {@code hotCount} among the rules the floor can gate (the default
-   * and non-{@code
-   * EXACT} rules); an effective exact rule is indexed and checked before the
-   * floor.
+   * The lowest {@code hotCount} among active rules the floor can gate (the default and non-{@code
+   * EXACT} active rules); shadow rules never lower this floor.
    *
-   * @return the promotion floor
+   * @return the active promotion floor
    */
   public long minHotCount() {
     return minHotCount;
+  }
+
+  /**
+   * The lowest {@code hotCount} across the default and all non-{@code EXACT} rules in both active
+   * and shadow planes, used solely to calibrate the detector's admission gate.
+   *
+   * @return the admission-gate calibration floor
+   */
+  public long admitMinHotCount() {
+    return admitMinHotCount;
   }
 
   /**
@@ -140,10 +190,8 @@ public final class RuleSet {
   }
 
   /**
-   * Every rule the snapshot exposes, the default first: the rule unmatched keys
-   * resolve to, then
-   * the precedence-ordered rules. The endpoint, the resolver's binding map and
-   * the fingerprint all
+   * Every rule the snapshot exposes, the default first: the rule unmatched keys resolve to, then
+   * the precedence-ordered rules. The endpoint, the resolver's binding map and the fingerprint all
    * read this one view instead of each rebuilding "default plus rules".
    *
    * @return an immutable list; the default rule is element {@code 0}
@@ -153,25 +201,87 @@ public final class RuleSet {
   }
 
   /**
-   * Resolves the rule that governs a key.
-   *
-   * <p>
-   * Linear by design: the rule count is an operator-authored constant (tens, not
-   * thousands), and
-   * the resolver caches the answer per key, so the scan runs once per distinct
-   * key.
+   * Resolves the active rule that governs {@code key}; shadow rules are never returned.
    *
    * @param key the cache key
-   * @return the first matching rule, or {@link #defaultRule()} when none matches
+   * @return the first matching active rule, or {@link #defaultRule()} when none matches
    */
   public HotKeyRule resolve(String key) {
-    for (HotKeyRule rule : rules) {
+    return resolveActive(key);
+  }
+
+  /**
+   * Resolves the active rule that governs {@code key}; shadow rules are never returned.
+   *
+   * @param key the cache key
+   * @return the first matching active rule, or {@link #defaultRule()} when none matches
+   */
+  public HotKeyRule resolveActive(String key) {
+    for (HotKeyRule rule : activeRules) {
       if (rule.matches(key)) {
         return rule;
       }
     }
     return defaultRule;
   }
+
+  /**
+   * Resolves the winning rule across both planes under candidate precedence (where a shadow rule
+   * ranks ahead of an active rule sharing identical {@code (priority, type, pattern)}).
+   *
+   * @param key the cache key
+   * @return the winning active or shadow rule, or {@link #defaultRule()} when none matches
+   */
+  public HotKeyRule resolveCandidate(String key) {
+    for (HotKeyRule rule : candidateRules) {
+      if (rule.matches(key)) {
+        return rule;
+      }
+    }
+    return defaultRule;
+  }
+
+  private static List<HotKeyRule> buildCandidateOrder(List<HotKeyRule> ordered) {
+    List<HotKeyRule> candidates = new ArrayList<>(ordered);
+    for (int i = 0; i < candidates.size(); i++) {
+      HotKeyRule current = candidates.get(i);
+      if (current.isShadow()) {
+        continue;
+      }
+      int promoted = -1;
+      for (int j = i + 1; j < candidates.size(); j++) {
+        HotKeyRule later = candidates.get(j);
+        if (later.isShadow() && sameSlot(current, later)) {
+          promoted = j;
+          break;
+        }
+      }
+      if (promoted > i) {
+        HotKeyRule shadow = candidates.remove(promoted);
+        candidates.add(i, shadow);
+      }
+    }
+    return List.copyOf(candidates);
+  }
+
+  private static List<String> findUnreachableShadows(List<HotKeyRule> shadowRules) {
+    Set<MatchSlot> seen = new HashSet<>(shadowRules.size());
+    List<String> unreachable = new ArrayList<>();
+    for (HotKeyRule rule : shadowRules) {
+      if (!seen.add(new MatchSlot(rule.priority(), rule.type(), rule.pattern()))) {
+        unreachable.add(rule.id());
+      }
+    }
+    return unreachable.isEmpty() ? List.of() : List.copyOf(unreachable);
+  }
+
+  private static boolean sameSlot(HotKeyRule first, HotKeyRule second) {
+    return (
+      first.priority() == second.priority() && first.type() == second.type() && first.pattern().equals(second.pattern())
+    );
+  }
+
+  private record MatchSlot(int priority, MatchType type, String pattern) {}
 
   /**
    * Builds the canonical text the fingerprint is taken over.

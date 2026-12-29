@@ -18,18 +18,22 @@ package io.github.hyshmily.zeta.worker.config;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
+import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
+import org.springframework.boot.convert.DurationStyle;
 
 /**
  * Validated detection configuration resolved once at startup into runtime geometry, rule snapshot,
@@ -263,6 +267,119 @@ public record DetectionSettings(
   }
 
   /**
+   * Validates and resolves one explicit rule against {@code window}. Shared by Actuator upserts so
+   * YAML startup, file reloads, and runtime mutations enforce one validation boundary.
+   *
+   * @param window aligned window geometry
+   * @param spec   explicit rule specification requiring a non-blank {@code id}
+   * @param order  declaration tiebreaker order
+   * @return validated immutable rule
+   * @throws IllegalStateException listing every validation violation
+   */
+  public static HotKeyRule resolveSingleRule(WindowGeometry window, WorkerProperties.RuleSpec spec, int order) {
+    return new Validator(window, false).validateSingleRule(spec, order);
+  }
+
+  /**
+   * Parses an untyped Actuator rule payload into a {@link WorkerProperties.RuleSpec}, rejecting
+   * unknown keys and invalid scalar types.
+   *
+   * @param payload external rule map (accepts kebab-case or camelCase field names)
+   * @return populated rule specification ready for {@link #resolveSingleRule}
+   * @throws IllegalArgumentException when a field is unknown or malformed
+   */
+  public static WorkerProperties.RuleSpec parseRuleSpec(Map<String, Object> payload) {
+    if (payload == null || payload.isEmpty()) {
+      throw new IllegalArgumentException("rule payload must not be empty");
+    }
+    WorkerProperties.RuleSpec spec = new WorkerProperties.RuleSpec();
+    spec.setMode(RuleMode.SHADOW);
+    for (Map.Entry<String, Object> entry : payload.entrySet()) {
+      String key = entry.getKey();
+      Object value = entry.getValue();
+      switch (key) {
+        case "id" -> spec.setId(requireString(key, value));
+        case "match" -> spec.setMatch(requireString(key, value));
+        case "priority" -> {
+          if (value != null) {
+            spec.setPriority(requireInt(key, value));
+          }
+        }
+        case "hot-qps", "hotQps" -> spec.setHotQps(value == null ? null : requireInt(key, value));
+        case "hot-share", "hotShare" -> spec.setHotShare(value == null ? null : requireDouble(key, value));
+        case "surge-ratio", "surgeRatio" -> spec.setSurgeRatio(value == null ? null : requireDouble(key, value));
+        case "cool-qps", "coolQps" -> spec.setCoolQps(value == null ? null : requireInt(key, value));
+        case "cool-for", "coolFor" -> spec.setCoolFor(value == null ? null : requireDuration(key, value));
+        case "cool-after", "coolAfter" -> spec.setCoolAfter(value == null ? null : requireDuration(key, value));
+        case "mode" -> spec.setMode(value == null ? RuleMode.SHADOW : requireRuleMode(value));
+        default -> throw new IllegalArgumentException("unknown rule field '" + key + "'");
+      }
+    }
+    return spec;
+  }
+
+  private static String requireString(String field, @Nullable Object value) {
+    if (!(value instanceof String text) || text.isBlank()) {
+      throw new IllegalArgumentException("rule '" + field + "' must be a non-blank string");
+    }
+    return text.trim();
+  }
+
+  private static int requireInt(String field, Object value) {
+    if (value instanceof Integer i) {
+      return i;
+    }
+    if (value instanceof Long l && l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
+      return l.intValue();
+    }
+    if (value instanceof Short s) {
+      return s.intValue();
+    }
+    if (value instanceof Byte b) {
+      return b.intValue();
+    }
+    throw new IllegalArgumentException("rule '" + field + "' must be an integer");
+  }
+
+  private static double requireDouble(String field, Object value) {
+    if (value instanceof Number number && !(value instanceof Boolean)) {
+      double parsed = number.doubleValue();
+      if (Double.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+    throw new IllegalArgumentException("rule '" + field + "' must be a finite number");
+  }
+
+  private static Duration requireDuration(String field, Object value) {
+    if (value instanceof Duration duration) {
+      return duration;
+    }
+    if (value instanceof String text && !text.isBlank()) {
+      try {
+        return DurationStyle.detectAndParse(text.trim());
+      } catch (IllegalArgumentException e) {
+        throw new IllegalArgumentException("rule '" + field + "' has invalid duration '" + text + "'", e);
+      }
+    }
+    throw new IllegalArgumentException("rule '" + field + "' must be a duration string");
+  }
+
+  private static RuleMode requireRuleMode(Object value) {
+    if (value instanceof RuleMode mode) {
+      return mode;
+    }
+    if (value instanceof String text && !text.isBlank()) {
+      try {
+        return RuleMode.valueOf(text.trim().toUpperCase(Locale.ROOT));
+      } catch (IllegalArgumentException e) {
+        throw new IllegalArgumentException("rule 'mode' must be ACTIVE or SHADOW, got '" + text + "'", e);
+      }
+    }
+    throw new IllegalArgumentException("rule 'mode' must be ACTIVE or SHADOW");
+  }
+
+  /**
    * Resolves the sliding-window admission cap: {@code -1} disables it ({@code 0L} internally),
    * positive values apply verbatim, and {@code 0} auto-sizes from 30% of max heap clamped to
    * {@code [10_000, 1_000_000]}.
@@ -390,6 +507,28 @@ public record DetectionSettings(
       return resolved;
     }
 
+    private HotKeyRule validateSingleRule(WorkerProperties.RuleSpec spec, int order) {
+      if (spec == null) {
+        errors.add("rule must not be null");
+        throw invalidConfiguration();
+      }
+      String rawId = spec.getId();
+      if (rawId == null || rawId.isBlank()) {
+        errors.add("rule id is required");
+        throw invalidConfiguration();
+      }
+      String id = rawId.trim();
+      if (DEFAULT_RULE_ID.equals(id)) {
+        errors.add("rule id '" + DEFAULT_RULE_ID + "' is reserved");
+        throw invalidConfiguration();
+      }
+      HotKeyRule resolved = resolveExplicitRule(id, spec, order);
+      if (!errors.isEmpty() || resolved == null) {
+        throw invalidConfiguration();
+      }
+      return resolved;
+    }
+
     private IllegalStateException invalidConfiguration() {
       return new IllegalStateException("Invalid zeta.worker configuration:\n  - " + String.join("\n  - ", errors));
     }
@@ -454,7 +593,8 @@ public record DetectionSettings(
         defaults.getSurgeRatio(),
         defaults.getCoolQps(),
         defaults.getCoolFor(),
-        defaults.getCoolAfter()
+        defaults.getCoolAfter(),
+        RuleMode.ACTIVE
       );
     }
 
@@ -474,33 +614,43 @@ public record DetectionSettings(
           errors.add("rules[" + i + "].id '" + id + "' is duplicated");
           continue;
         }
-        ParsedMatch parsed = parseMatch(id, spec.getMatch());
-        if (parsed == null) {
-          continue;
-        }
-        Integer hotQps = spec.getHotQps();
-        if (hotQps == null) {
-          errors.add("rule '" + id + "'.hot-qps is required");
-          continue;
-        }
-        HotKeyRule resolved = resolveRule(
-          id,
-          parsed.type(),
-          parsed.pattern(),
-          spec.getPriority(),
-          i,
-          hotQps,
-          spec.getHotShare(),
-          spec.getSurgeRatio(),
-          spec.getCoolQps(),
-          spec.getCoolFor(),
-          spec.getCoolAfter()
-        );
+        HotKeyRule resolved = resolveExplicitRule(id, spec, i);
         if (resolved != null) {
           rules.add(resolved);
         }
       }
       return rules;
+    }
+
+    private @Nullable HotKeyRule resolveExplicitRule(String id, WorkerProperties.RuleSpec spec, int order) {
+      ParsedMatch parsed = parseMatch(id, spec.getMatch());
+      if (parsed == null) {
+        return null;
+      }
+      Integer hotQps = spec.getHotQps();
+      if (hotQps == null) {
+        errors.add("rule '" + id + "'.hot-qps is required");
+        return null;
+      }
+      RuleMode mode = spec.getMode();
+      if (mode == null) {
+        errors.add("rule '" + id + "'.mode must not be null");
+        return null;
+      }
+      return resolveRule(
+        id,
+        parsed.type(),
+        parsed.pattern(),
+        spec.getPriority(),
+        order,
+        hotQps,
+        spec.getHotShare(),
+        spec.getSurgeRatio(),
+        spec.getCoolQps(),
+        spec.getCoolFor(),
+        spec.getCoolAfter(),
+        mode
+      );
     }
 
     /**
@@ -542,7 +692,8 @@ public record DetectionSettings(
       @Nullable Double rawSurgeRatio,
       @Nullable Integer coolQps,
       @Nullable Duration coolFor,
-      @Nullable Duration coolAfter
+      @Nullable Duration coolAfter,
+      RuleMode mode
     ) {
       if (hotQps < 1) {
         errors.add("rule '" + id + "'.hot-qps must be >= 1");
@@ -586,7 +737,8 @@ public record DetectionSettings(
         cool.checkIntervalMs(),
         regex,
         hotShare,
-        surgeRatio
+        surgeRatio,
+        mode
       );
     }
 

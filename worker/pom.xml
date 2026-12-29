@@ -143,7 +143,9 @@
             <dep>org.junit.jupiter:junit-jupiter-params</dep>
             <dep>org.springframework.boot:spring-boot-test-autoconfigure</dep>
             <dep>com.fasterxml.jackson.core:jackson-annotations</dep>
+            <dep>com.fasterxml.jackson.core:jackson-core</dep>
             <dep>com.fasterxml.jackson.core:jackson-databind</dep>
+            <dep>org.springframework:spring-web</dep>
             <dep>ch.qos.logback:logback-classic</dep>
             <dep>ch.qos.logback:logback-core</dep>
           </ignoredUsedUndeclaredDependencies>
@@ -152,6 +154,7 @@
             <dep>io.grpc:grpc-stub</dep>
             <dep>io.grpc:grpc-api</dep>
             <dep>com.fasterxml.jackson.core:jackson-databind</dep>
+            <dep>org.springframework:spring-web</dep>
             <dep>ch.qos.logback:logback-classic</dep>
             <dep>ch.qos.logback:logback-core</dep>
           </ignoredNonTestScopedDependencies>

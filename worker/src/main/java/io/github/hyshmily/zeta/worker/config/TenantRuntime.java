@@ -25,8 +25,10 @@ import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingTarget;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
+import io.github.hyshmily.zeta.worker.detection.rule.RuleAdmin;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
+import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
 import io.github.hyshmily.zeta.worker.detection.rule.SliceTotalWindow;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
@@ -71,7 +73,9 @@ public final class TenantRuntime {
   private final WorkerLifecycle lifecycle;
   private final SessionRegistry sessions;
   private final HotKeyRegistry registry;
+  private final ShadowTracker shadow;
   private final RuleResolver rules;
+  private final RuleAdmin ruleAdmin;
   private final byte[] tenantField;
   private final String appName;
 
@@ -81,6 +85,8 @@ public final class TenantRuntime {
     SlidingWindowDetector detector,
     WorkerDetectionMetrics metrics,
     RuleResolver rules,
+    RuleAdmin ruleAdmin,
+    ShadowTracker shadow,
     HotKeyRegistry registry,
     WorkerBroadcaster broadcaster,
     DecisionDispatcher dispatcher,
@@ -98,6 +104,8 @@ public final class TenantRuntime {
     this.detector = detector;
     this.metrics = metrics;
     this.rules = rules;
+    this.ruleAdmin = ruleAdmin;
+    this.shadow = shadow;
     this.registry = registry;
     this.broadcaster = broadcaster;
     this.dispatcher = dispatcher;
@@ -146,8 +154,9 @@ public final class TenantRuntime {
 
     WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(meterRegistry, appName);
     int admitThreshold =
-      settings.maxTrackedKeys() > 0L ? SlidingWindowDetector.admitThresholdFor(ruleSet.minHotCount()) : 0;
+      settings.maxTrackedKeys() > 0L ? SlidingWindowDetector.admitThresholdFor(ruleSet.admitMinHotCount()) : 0;
     SlidingWindowDetector detector = new SlidingWindowDetector(window, settings.maxTrackedKeys(), admitThreshold);
+    ShadowTracker shadow = new ShadowTracker(settings.maxHotKeys());
     RuleResolver rules = new RuleResolver(
       ruleSet,
       settings.maxHotKeys(),
@@ -155,9 +164,13 @@ public final class TenantRuntime {
       window,
       reloaded ->
         detector.setAdmitThreshold(
-          settings.maxTrackedKeys() > 0L ? SlidingWindowDetector.admitThresholdFor(reloaded.minHotCount()) : 0
+          settings.maxTrackedKeys() > 0L ? SlidingWindowDetector.admitThresholdFor(reloaded.admitMinHotCount()) : 0
         ),
-      settings.maxTrackedKeys()
+      settings.maxTrackedKeys(),
+      shadow
+    );
+    RuleAdmin ruleAdmin = new RuleAdmin(rules, (payload, order) ->
+      DetectionSettings.resolveSingleRule(window, DetectionSettings.parseRuleSpec(payload), order)
     );
 
     AtomicLong decisionVersion = new AtomicLong(0L);
@@ -203,6 +216,7 @@ public final class TenantRuntime {
       rules,
       registry,
       dispatcher,
+      shadow,
       settings.retentionMs(),
       settings.enabled()
     );
@@ -258,6 +272,7 @@ public final class TenantRuntime {
     );
     metrics.bindTrafficWindow(() -> trafficWindow.sumAt(TimeSource.monotonicMillis()));
     metrics.bindLifecycleState(lifecycle::state);
+    metrics.bindShadowCapacityRejected(shadow::rejected);
 
     return new TenantRuntime(
       appName,
@@ -265,6 +280,8 @@ public final class TenantRuntime {
       detector,
       metrics,
       rules,
+      ruleAdmin,
+      shadow,
       registry,
       broadcaster,
       dispatcher,
@@ -291,7 +308,9 @@ public final class TenantRuntime {
       () -> trafficWindow.sumAt(TimeSource.monotonicMillis()),
       reloader,
       token -> server.verifyAuthToken(appName, token),
-      lifecycle
+      lifecycle,
+      shadow,
+      ruleAdmin
     );
   }
 
@@ -313,6 +332,14 @@ public final class TenantRuntime {
 
   public RuleResolver rules() {
     return rules;
+  }
+
+  public RuleAdmin ruleAdmin() {
+    return ruleAdmin;
+  }
+
+  public ShadowTracker shadow() {
+    return shadow;
   }
 
   public HotKeyRegistry registry() {

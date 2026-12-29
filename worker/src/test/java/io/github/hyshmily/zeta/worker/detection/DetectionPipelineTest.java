@@ -49,6 +49,7 @@ class DetectionPipelineTest {
   void setUp() {
     detector = mock(SlidingWindowDetector.class);
     view = mock(RuleResolver.View.class);
+    when(view.isStaticActiveOnly()).thenReturn(true);
     rules = mock(RuleResolver.class);
     when(rules.current()).thenReturn(view);
     registry = mock(HotKeyRegistry.class);
