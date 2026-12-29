@@ -496,6 +496,7 @@ class BroadcastBufferTest {
     Executor rejecting = command -> {
       throw new RejectedExecutionException("saturated");
     };
+    AtomicInteger minDepth = new AtomicInteger(Integer.MAX_VALUE);
     AtomicInteger maxDepth = new AtomicInteger();
     AtomicInteger published = new AtomicInteger();
     AtomicReference<BroadcastBuffer> bufferRef = new AtomicReference<>();
@@ -503,6 +504,7 @@ class BroadcastBufferTest {
       String key = inv.getArgument(0);
       long version = inv.getArgument(1);
       int depth = Thread.currentThread().getStackTrace().length;
+      minDepth.accumulateAndGet(depth, Math::min);
       maxDepth.accumulateAndGet(depth, Math::max);
       int seq = published.incrementAndGet();
       if (seq < iterations) {
@@ -516,6 +518,7 @@ class BroadcastBufferTest {
     doAnswer(inv -> {
       List<SyncEntry> batch = inv.getArgument(0);
       int depth = Thread.currentThread().getStackTrace().length;
+      minDepth.accumulateAndGet(depth, Math::min);
       maxDepth.accumulateAndGet(depth, Math::max);
       int seq = published.addAndGet(batch.size());
       if (seq < iterations) {
@@ -531,7 +534,12 @@ class BroadcastBufferTest {
     buf.invalidate("k-0", 1L);
 
     assertThat(published.get()).isEqualTo(iterations);
-    assertThat(maxDepth.get()).isLessThan(100);
+    // Iterative draining re-enters every publish at the same stack depth. A recursive drain grows
+    // the stack on each re-entrant invalidation; comparing the range stays independent of how deep
+    // the surrounding test harness itself is (for example under PIT instrumentation).
+    assertThat(maxDepth.get() - minDepth.get())
+      .as("re-entrant invalidation must drain iteratively at a constant stack depth")
+      .isLessThan(32);
   }
 
   @Test
