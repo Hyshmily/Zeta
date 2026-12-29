@@ -33,7 +33,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Shadow entries never enter {@link HotKeyRegistry}, {@code CoolingWheels}, {@code HE}, or wire
  * broadcasts. Ingest threads pay only a lock-free {@link #isHot(String)} map lookup when a key is
- * already shadow-hot; all cooling checks run exclusively on {@link #sweep(long, HotKeyRegistry.WindowProbe)}.
+ * already shadow-hot; all cooling checks run exclusively on
+ * {@link #sweep(long, HotKeyRegistry.WindowProbe, RuleResolver.View)}.
  *
  * <p>Seat conservation holds at every quiescent point: {@code availableSeats() + activeCount() == capacity()}.
  * Removal commits through identity-matched {@code entries.remove(key, entry)} under the entry monitor
