@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
@@ -59,6 +60,15 @@ public class WorkerProperties {
 
   /** Minimum supported window and heartbeat interval in milliseconds. */
   public static final long MIN_INTERVAL_MS = 100L;
+
+  /** Snapshot interval, age, rate, entry, and hold bounds. */
+  public static final long MIN_EXPORT_INTERVAL_MS = 10_000L;
+  public static final long MIN_REPLAY_HOLD_MS = 1_000L;
+  public static final long MAX_REPLAY_HOLD_MS = 86_400_000L;
+  public static final int MIN_SNAPSHOT_ENTRIES = 1;
+  public static final int MAX_SNAPSHOT_ENTRIES = 100_000;
+  public static final int MIN_REPLAY_RATE = 1;
+  public static final int MAX_REPLAY_RATE = 10_000;
 
   /** Allowed tenant identifier syntax, matching {@code ZetaAppProperties}. */
   static final Pattern TENANT_KEY_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
@@ -126,6 +136,11 @@ public class WorkerProperties {
   @Valid
   @NotNull
   private final BroadcastRate broadcastRate = new BroadcastRate();
+
+  /** Optional hotspot memory snapshot persistence and paced replay defaults. */
+  @Valid
+  @NotNull
+  private final Snapshot snapshot = new Snapshot();
 
   /** Default rule applied to keys unmatched by {@link #rules}. */
   @Valid
@@ -206,6 +221,9 @@ public class WorkerProperties {
         spec.getAllowedClientIdentities() != null &&
         !TransportProperties.areAllowedClientIdentitiesValid(spec.getAllowedClientIdentities())
       ) {
+        return false;
+      }
+      if (spec.getSnapshot() != null && !spec.getSnapshot().isDurationsValid()) {
         return false;
       }
     }
@@ -312,6 +330,126 @@ public class WorkerProperties {
     private RuleMode mode = RuleMode.ACTIVE;
   }
 
+  /** Snapshot persistence and predictive replay settings under {@code zeta.worker.snapshot}. */
+  @Data
+  public static class Snapshot {
+
+    /** Enables automated periodic/shutdown disk export and startup replay file loading. */
+    private boolean enabled = false;
+
+    /** Snapshot directory; blank derives the normalized {@code epoch-file} parent or {@code java.io.tmpdir}. */
+    @NotNull
+    private String dir = "";
+
+    /** Periodic export interval ({@code 0} disables; positive values must be {@code >= 10s}). */
+    @NotNull
+    private Duration exportInterval = Duration.ofMinutes(5);
+
+    /** Writes a best-effort snapshot during graceful shutdown after emitting {@code DRAINING} heartbeats. */
+    private boolean exportOnShutdown = true;
+
+    /** Automatically replays the persisted snapshot once active with at least one connected App session. */
+    private boolean replayOnStartup = false;
+
+    /** Maximum top-K entries retained per snapshot ({@code [1, 100000]}). */
+    @Min(MIN_SNAPSHOT_ENTRIES)
+    @Max(MAX_SNAPSHOT_ENTRIES)
+    private int maxEntries = 1_000;
+
+    /** Maximum snapshot age accepted by replay ({@code >= 0}). */
+    @NotNull
+    private Duration maxAge = Duration.ofHours(24);
+
+    /** Sustained replay promotion rate in keys per second ({@code [1, 10000]}). */
+    @Min(MIN_REPLAY_RATE)
+    @Max(MAX_REPLAY_RATE)
+    private int replayRate = 50;
+
+    /** Duration a replayed key stays in {@code REPLAY_HOLD} before graduating or expiring ({@code [1s, 24h]}). */
+    @NotNull
+    private Duration replayHold = Duration.ofMinutes(5);
+
+    @JsonIgnore
+    @AssertTrue(message = "zeta.worker.snapshot.export-interval must be 0 or >= 10s")
+    public boolean isExportIntervalValid() {
+      return isZeroOrAtLeast(exportInterval, MIN_EXPORT_INTERVAL_MS);
+    }
+
+    @JsonIgnore
+    @AssertTrue(message = "zeta.worker.snapshot.max-age must be >= 0")
+    public boolean isMaxAgeValid() {
+      return isAtLeast(maxAge, 0L);
+    }
+
+    @JsonIgnore
+    @AssertTrue(message = "zeta.worker.snapshot.replay-hold must be in [1s, 24h]")
+    public boolean isReplayHoldValid() {
+      return isBetween(replayHold, MIN_REPLAY_HOLD_MS, MAX_REPLAY_HOLD_MS);
+    }
+  }
+
+  /** Nullable per-tenant snapshot override block inheriting unset fields from {@code zeta.worker.snapshot.*}. */
+  @Data
+  public static class SnapshotOverride {
+
+    private @Nullable Boolean enabled;
+
+    private @Nullable String dir;
+
+    private @Nullable Duration exportInterval;
+
+    private @Nullable Boolean exportOnShutdown;
+
+    private @Nullable Boolean replayOnStartup;
+
+    @Min(MIN_SNAPSHOT_ENTRIES)
+    @Max(MAX_SNAPSHOT_ENTRIES)
+    private @Nullable Integer maxEntries;
+
+    private @Nullable Duration maxAge;
+
+    @Min(MIN_REPLAY_RATE)
+    @Max(MAX_REPLAY_RATE)
+    private @Nullable Integer replayRate;
+
+    private @Nullable Duration replayHold;
+
+    @JsonIgnore
+    boolean isDurationsValid() {
+      if (exportInterval != null && !isZeroOrAtLeast(exportInterval, MIN_EXPORT_INTERVAL_MS)) {
+        return false;
+      }
+      if (maxAge != null && !isAtLeast(maxAge, 0L)) {
+        return false;
+      }
+      return replayHold == null || isBetween(replayHold, MIN_REPLAY_HOLD_MS, MAX_REPLAY_HOLD_MS);
+    }
+  }
+
+  private static boolean isZeroOrAtLeast(@Nullable Duration duration, long minPositiveMs) {
+    if (duration == null) {
+      return false;
+    }
+    try {
+      long ms = duration.toMillis();
+      return ms == 0L || ms >= minPositiveMs;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
+  private static boolean isBetween(@Nullable Duration duration, long minMs, long maxMs) {
+    if (duration == null) {
+      return false;
+    }
+    try {
+      long ms = duration.toMillis();
+      return ms >= minMs && ms <= maxMs;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
   /**
    * Per-tenant override block under {@code zeta.worker.tenants.<appName>}. Every unset ({@code null})
    * field inherits from top-level {@code zeta.worker.*}, {@code zeta.transport.auth-tokens}, or
@@ -340,6 +478,9 @@ public class WorkerProperties {
 
     @Valid
     private @Nullable BroadcastRate broadcastRate;
+
+    @Valid
+    private @Nullable SnapshotOverride snapshot;
 
     @Valid
     private @Nullable RuleDefaults defaults;

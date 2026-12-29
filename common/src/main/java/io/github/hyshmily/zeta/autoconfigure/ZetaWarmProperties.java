@@ -21,6 +21,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotNull;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import lombok.Getter;
@@ -54,6 +55,9 @@ public class ZetaWarmProperties {
   /** Maximum lead time before a keep-warm deadline. */
   public static final long KEEP_WARM_LEAD_MAX_MS = 30_000L;
 
+  /** Maximum dispersion jitter applied to cluster-triggered cold prewarms. */
+  public static final long PREWARM_JITTER_MAX_MS = 30_000L;
+
   /** Global kill switch for prewarm and keep-warm. */
   private boolean enabled = true;
 
@@ -71,6 +75,13 @@ public class ZetaWarmProperties {
    */
   private double keepWarmJitter = 0.15d;
 
+  /**
+   * Maximum random delay ({@code [0s, 30s]}) before executing a cluster-triggered cold prewarm to
+   * disperse synchronized origin load across large App fleets. {@code 0s} disables scheduling.
+   */
+  @NotNull
+  private Duration prewarmJitter = Duration.ZERO;
+
   /** Operator trigger overrides keyed by key pattern; never carry a loader or TTL. */
   @Valid
   private Map<String, TriggerOverride> overrides = new LinkedHashMap<>();
@@ -80,6 +91,26 @@ public class ZetaWarmProperties {
   @AssertTrue(message = "zeta.warm.keep-warm-jitter must be finite and in [0.0, 0.5]")
   public boolean isKeepWarmJitterValid() {
     return Double.isFinite(keepWarmJitter) && keepWarmJitter >= 0.0d && keepWarmJitter <= 0.5d;
+  }
+
+  /** Validates that {@link #prewarmJitter} is within {@code [0s, 30s]}. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.warm.prewarm-jitter must be in [0s, 30s]")
+  public boolean isPrewarmJitterValid() {
+    if (prewarmJitter == null) {
+      return false;
+    }
+    try {
+      long ms = prewarmJitter.toMillis();
+      return ms >= 0L && ms <= PREWARM_JITTER_MAX_MS;
+    } catch (ArithmeticException e) {
+      return false;
+    }
+  }
+
+  /** Returns {@link #prewarmJitter} in milliseconds. */
+  public long prewarmJitterMillis() {
+    return prewarmJitter != null ? prewarmJitter.toMillis() : 0L;
   }
 
   /** One pattern's trigger override; a {@code null} field keeps the declared trigger. */

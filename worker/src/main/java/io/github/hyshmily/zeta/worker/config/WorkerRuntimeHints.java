@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.config;
 
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
+import io.github.hyshmily.zeta.worker.snapshot.HotspotSnapshot;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 import org.springframework.aot.hint.MemberCategory;
@@ -40,9 +41,13 @@ public final class WorkerRuntimeHints implements RuntimeHintsRegistrar {
   private static final Class<?>[] REFLECTION_TYPES = {
     WorkerProperties.class,
     WorkerProperties.BroadcastRate.class,
+    WorkerProperties.Snapshot.class,
+    WorkerProperties.SnapshotOverride.class,
     WorkerProperties.RuleDefaults.class,
     WorkerProperties.RuleSpec.class,
     WorkerProperties.TenantSpec.class,
+    HotspotSnapshot.class,
+    HotspotSnapshot.Entry.class,
     ZetaWorkerEndpoint.class,
   };
 

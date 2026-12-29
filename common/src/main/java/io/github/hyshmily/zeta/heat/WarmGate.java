@@ -22,7 +22,13 @@ import io.github.hyshmily.zeta.policy.KeyPolicyStore;
 import io.github.hyshmily.zeta.policy.ResolvedKeyPolicy;
 import io.github.hyshmily.zeta.policy.Ttl;
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -86,6 +92,86 @@ public final class WarmGate {
       return WarmOutcome.TRIGGER_REJECTED.stage();
     }
     return cache.warmAsync(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
+  }
+
+  /**
+   * Cluster-triggered prewarm variant with optional random dispersion jitter scheduled on
+   * {@code scheduler}. Delegates the full admission gate sequence to {@link #prewarm(String,
+   * KeyPolicyStore, HotKeyCache, HeatView)} both immediately and when a delayed task fires, so
+   * there is a single owner for the gate order.
+   */
+  public static CompletionStage<WarmOutcome> prewarm(
+    String key,
+    KeyPolicyStore policies,
+    HotKeyCache cache,
+    @Nullable HeatView heatView,
+    long prewarmJitterMs,
+    @Nullable ScheduledExecutorService scheduler
+  ) {
+    if (prewarmJitterMs <= 0L || scheduler == null || heatView == null) {
+      return prewarm(key, policies, cache, heatView);
+    }
+    if (!policies.isWarmEnabled()) {
+      return WarmOutcome.DISABLED.stage();
+    }
+    if (cache.hasLiveEntry(key)) {
+      return WarmOutcome.ALREADY_RESIDENT.stage();
+    }
+
+    long delayMs = ThreadLocalRandom.current().nextLong(prewarmJitterMs + 1L);
+    if (delayMs == 0L) {
+      return prewarm(key, policies, cache, heatView);
+    }
+
+    DelayedPrewarmFuture result = new DelayedPrewarmFuture();
+    try {
+      ScheduledFuture<?> scheduled = scheduler.schedule(
+        () -> {
+          if (result.isCancelled()) {
+            return;
+          }
+          try {
+            prewarm(key, policies, cache, heatView).whenComplete((outcome, error) -> {
+              if (error != null) {
+                result.completeExceptionally(error);
+              } else {
+                result.complete(outcome);
+              }
+            });
+          } catch (Throwable t) {
+            result.completeExceptionally(t);
+          }
+        },
+        delayMs,
+        TimeUnit.MILLISECONDS
+      );
+      result.attach(scheduled);
+    } catch (RejectedExecutionException rejected) {
+      result.complete(policies.isWarmEnabled() ? WarmOutcome.SATURATED : WarmOutcome.DISABLED);
+    }
+    return result;
+  }
+
+  private static final class DelayedPrewarmFuture extends CompletableFuture<WarmOutcome> {
+
+    private volatile @Nullable ScheduledFuture<?> task;
+
+    private void attach(ScheduledFuture<?> scheduled) {
+      this.task = scheduled;
+      if (isCancelled()) {
+        scheduled.cancel(false);
+      }
+    }
+
+    @Override
+    public boolean cancel(boolean mayInterruptIfRunning) {
+      boolean cancelled = super.cancel(mayInterruptIfRunning);
+      ScheduledFuture<?> scheduled = this.task;
+      if (cancelled && scheduled != null) {
+        scheduled.cancel(false);
+      }
+      return cancelled;
+    }
   }
 
   /**

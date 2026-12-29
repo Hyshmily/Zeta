@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.worker.endpoint;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.hyshmily.zeta.endpoint.KeyRedactor;
@@ -36,6 +35,9 @@ import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
+import io.github.hyshmily.zeta.worker.snapshot.HotspotSnapshot;
+import io.github.hyshmily.zeta.worker.snapshot.SnapshotAdmin;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -55,8 +57,10 @@ import org.springframework.lang.Nullable;
 /**
  * Actuator {@code /actuator/zeta} endpoint on the Worker (id {@code zeta}): exposes identity,
  * session counts, window geometry, rule counters, shadow summary and live active-vs-shadow diffs,
- * optional approaching-hot preview, optional per-key diagnostic state, live rule reloads, and
- * authenticated runtime rule mutations ({@code upsert}, {@code promote}, {@code discard}).
+ * redacted snapshot metadata and replay progress, optional approaching-hot preview, optional
+ * per-key diagnostic state, live rule reloads, and authenticated runtime operations for
+ * {@code rules} ({@code upsert}, {@code promote}, {@code discard}) and {@code snapshot}
+ * ({@code export}, {@code import}, {@code replay}, {@code cancel}).
  *
  * <p>Per-key queries reject blank keys with HTTP 400 and redact keys when
  * {@code zeta.monitor.redact-keys=true}. {@code candidates} and shadow diff {@code limit} must be
@@ -70,10 +74,10 @@ public class ZetaWorkerEndpoint {
   public static final int MAX_CANDIDATES = 200;
 
   /** Maximum JSON payload size accepted by {@link #operate} (4 MiB). */
-  public static final int MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+  public static final int MAX_PAYLOAD_BYTES = HotspotSnapshot.MAX_BYTES;
 
   private static final TypeReference<Map<String, Object>> JSON_MAP_TYPE = new TypeReference<>() {};
-  private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+  private static final ObjectMapper PAYLOAD_MAPPER = new ObjectMapper();
   private static final int DEFAULT_SHADOW_LIMIT = 20;
 
   private final @org.jspecify.annotations.Nullable TenantView soleTenant;
@@ -96,7 +100,8 @@ public class ZetaWorkerEndpoint {
     Predicate<@org.jspecify.annotations.Nullable String> authVerifier,
     @org.jspecify.annotations.Nullable WorkerLifecycle lifecycle,
     @org.jspecify.annotations.Nullable ShadowTracker shadow,
-    @org.jspecify.annotations.Nullable RuleAdmin ruleAdmin
+    @org.jspecify.annotations.Nullable RuleAdmin ruleAdmin,
+    @org.jspecify.annotations.Nullable SnapshotAdmin snapshotAdmin
   ) {}
 
   /** Single-tenant convenience constructor. */
@@ -127,6 +132,7 @@ public class ZetaWorkerEndpoint {
           null,
           reloader,
           authVerifier,
+          null,
           null,
           null,
           null
@@ -186,7 +192,8 @@ public class ZetaWorkerEndpoint {
   /**
    * Reads a named diagnostic subsection under {@code /actuator/zeta/{section}}.
    *
-   * <p>Supports {@code shadow} (active-vs-shadow live diff with redacted key samples).
+   * <p>Supports {@code shadow} (active-vs-shadow live diff with redacted key samples) and
+   * {@code snapshot} (redacted snapshot metadata and replay progress).
    */
   @ReadOperation
   public Map<String, Object> readSection(
@@ -197,6 +204,7 @@ public class ZetaWorkerEndpoint {
   ) {
     return switch (section) {
       case "shadow" -> shadowDiff(resolveTenant(app), ruleId, limit);
+      case "snapshot" -> requireSnapshotAdmin(resolveTenant(app)).status();
       default -> throw new InvalidEndpointRequestException(
         "unknown section: " + section,
         "Unknown section '" + section + "'"
@@ -231,8 +239,10 @@ public class ZetaWorkerEndpoint {
    *
    * <p>Spring Boot Actuator's web handler binds JSON request bodies as {@code Map<String, String>},
    * so {@code payload} is passed as a JSON object string (capped at {@link #MAX_PAYLOAD_BYTES}
-   * UTF-8 bytes) to preserve nested structures for {@code upsert}. Scalar operations ({@code promote}
-   * and {@code discard}) take top-level {@code ruleId} and {@code replaceMatchingActive} fields.
+   * UTF-8 bytes) for {@code rules} {@code upsert} and {@code snapshot} {@code import}/{@code replay}.
+   * Scalar operations accept top-level fields: {@code ruleId} and {@code replaceMatchingActive} for
+   * {@code rules} {@code promote}/{@code discard}, and {@code includeEntries} for {@code snapshot}
+   * {@code export} ({@code cancel} takes no payload).
    */
   @WriteOperation
   public Map<String, Object> operate(
@@ -242,12 +252,14 @@ public class ZetaWorkerEndpoint {
     @Nullable String action,
     @Nullable String ruleId,
     @Nullable Boolean replaceMatchingActive,
+    @Nullable Boolean includeEntries,
     @Nullable String payload
   ) {
     TenantView tenant = requireAuthorizedTenant(app, token);
     Map<String, Object> parsedPayload = parseJsonPayload(payload);
     return switch (section) {
       case "rules" -> operateRules(tenant, action, ruleId, replaceMatchingActive, parsedPayload);
+      case "snapshot" -> executeSnapshotAction(requireSnapshotAdmin(tenant), action, includeEntries, parsedPayload);
       default -> throw new InvalidEndpointRequestException(
         "unknown section: " + section,
         "Unknown section '" + section + "'"
@@ -265,14 +277,21 @@ public class ZetaWorkerEndpoint {
         "The 'payload' parameter must not be blank"
       );
     }
-    if (payload.length() > MAX_PAYLOAD_BYTES || payload.getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD_BYTES) {
+    if (payload.length() > MAX_PAYLOAD_BYTES) {
+      throw new InvalidEndpointRequestException(
+        "payload exceeds " + MAX_PAYLOAD_BYTES + " bytes",
+        "The 'payload' parameter exceeds " + MAX_PAYLOAD_BYTES + " bytes"
+      );
+    }
+    byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+    if (bytes.length > MAX_PAYLOAD_BYTES) {
       throw new InvalidEndpointRequestException(
         "payload exceeds " + MAX_PAYLOAD_BYTES + " bytes",
         "The 'payload' parameter exceeds " + MAX_PAYLOAD_BYTES + " bytes"
       );
     }
     try {
-      Map<String, Object> parsed = JSON_MAPPER.readValue(payload, JSON_MAP_TYPE);
+      Map<String, Object> parsed = PAYLOAD_MAPPER.readValue(bytes, JSON_MAP_TYPE);
       if (parsed == null) {
         throw new InvalidEndpointRequestException(
           "payload must be a JSON object",
@@ -280,9 +299,10 @@ public class ZetaWorkerEndpoint {
         );
       }
       return parsed;
-    } catch (JsonProcessingException e) {
+    } catch (IOException e) {
+      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
       throw new InvalidEndpointRequestException(
-        "invalid JSON payload: " + e.getOriginalMessage(),
+        "invalid JSON payload: " + detail,
         "The 'payload' parameter must be a valid JSON object",
         e
       );
@@ -351,6 +371,28 @@ public class ZetaWorkerEndpoint {
       throw new IllegalArgumentException("ruleId must be a non-blank string");
     }
     return ruleId.trim();
+  }
+
+  private static SnapshotAdmin requireSnapshotAdmin(TenantView tenant) {
+    SnapshotAdmin admin = tenant.snapshotAdmin();
+    if (admin == null) {
+      throw new InvalidEndpointRequestException("not-configured", "snapshot admin is not configured");
+    }
+    return admin;
+  }
+
+  private static Map<String, Object> executeSnapshotAction(
+    SnapshotAdmin admin,
+    @Nullable String action,
+    @Nullable Boolean includeEntries,
+    @Nullable Map<String, Object> payload
+  ) {
+    try {
+      return admin.operate(action, includeEntries, payload);
+    } catch (RuntimeException e) {
+      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+      throw new InvalidEndpointRequestException("snapshot failed: " + detail, detail, e);
+    }
   }
 
   private static RuleReloader.ReloadResult executeReload(TenantView tenant) {
@@ -690,6 +732,7 @@ public class ZetaWorkerEndpoint {
     view.put("shadowRule", shadowRule);
     view.put("windowSum", tenant.detector().windowSum(key));
     if (entry == null) {
+      view.put("replayHold", false);
       view.put("promotedForMs", null);
       view.put("belowForMs", null);
       view.put("nextCheckInMs", null);
@@ -700,6 +743,7 @@ public class ZetaWorkerEndpoint {
     long nextCheckAt = entry.nextCheckAt();
     long now = TimeSource.monotonicMillis();
     Long nextCheckInMs = nextCheckAt == Long.MAX_VALUE ? null : nextCheckAt - now;
+    view.put("replayHold", entry.isReplayHold());
     view.put("promotedForMs", Math.max(0L, now - entry.promotedAt()));
     view.put("belowForMs", belowSince == HE.NOT_BELOW ? null : Math.max(0L, now - belowSince));
     view.put("nextCheckInMs", nextCheckInMs);

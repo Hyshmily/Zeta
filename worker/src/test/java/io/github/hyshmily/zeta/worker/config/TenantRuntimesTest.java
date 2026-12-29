@@ -106,7 +106,7 @@ class TenantRuntimesTest {
           wheels,
           null,
           new ManualScheduledExecutor(),
-          Runnable::run
+          new ManualScheduledExecutor()
         )
       )
         .isInstanceOf(IllegalStateException.class)
@@ -128,7 +128,7 @@ class TenantRuntimesTest {
           wheels,
           null,
           new ManualScheduledExecutor(),
-          Runnable::run
+          new ManualScheduledExecutor()
         )
       )
         .isInstanceOf(IllegalStateException.class)
@@ -168,7 +168,7 @@ class TenantRuntimesTest {
         wheels,
         null,
         new ManualScheduledExecutor(),
-        Runnable::run
+        new ManualScheduledExecutor()
       )
     ) {
       assertThat(runtimes.size()).isEqualTo(2);

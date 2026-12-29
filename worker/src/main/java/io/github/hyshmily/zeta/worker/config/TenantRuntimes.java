@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
+import io.github.hyshmily.zeta.worker.snapshot.SnapshotSettings;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
 import java.util.Collection;
@@ -31,7 +32,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -90,12 +90,51 @@ public final class TenantRuntimes implements AutoCloseable {
     }
   }
 
+  private static SnapshotSettings resolveSnapshot(
+    WorkerProperties properties,
+    WorkerProperties.@Nullable SnapshotOverride override
+  ) {
+    WorkerProperties.Snapshot base = properties.getSnapshot();
+    boolean enabled = pick(override == null ? null : override.getEnabled(), base.isEnabled());
+    String dir = pick(override == null ? null : override.getDir(), base.getDir());
+    java.time.Duration interval = pick(
+      override == null ? null : override.getExportInterval(),
+      base.getExportInterval()
+    );
+    boolean exportOnShutdown = pick(
+      override == null ? null : override.getExportOnShutdown(),
+      base.isExportOnShutdown()
+    );
+    boolean replayOnStartup = pick(override == null ? null : override.getReplayOnStartup(), base.isReplayOnStartup());
+    int maxEntries = pick(override == null ? null : override.getMaxEntries(), base.getMaxEntries());
+    java.time.Duration maxAge = pick(override == null ? null : override.getMaxAge(), base.getMaxAge());
+    int replayRate = pick(override == null ? null : override.getReplayRate(), base.getReplayRate());
+    java.time.Duration replayHold = pick(override == null ? null : override.getReplayHold(), base.getReplayHold());
+    return new SnapshotSettings(
+      enabled,
+      dir,
+      properties.getEpochFile(),
+      interval.toMillis(),
+      exportOnShutdown,
+      replayOnStartup,
+      maxEntries,
+      maxAge.toMillis(),
+      replayRate,
+      replayHold.toMillis()
+    );
+  }
+
+  private static <T> T pick(@Nullable T override, T fallback) {
+    return override != null ? override : fallback;
+  }
+
   record TenantPlan(
     String tenant,
     DetectionSettings settings,
     GrpcWorkerServer.TenantAccess access,
     WorkerProperties.RuleDefaults baseDefaults,
     List<WorkerProperties.RuleSpec> baseRules,
+    SnapshotSettings snapshot,
     @Nullable Path rulesPath,
     boolean seeded,
     byte @Nullable [] initialFingerprint
@@ -136,6 +175,7 @@ public final class TenantRuntimes implements AutoCloseable {
         DetectionSettings.of(properties, false),
         DetectionSettings.effectiveDefaults(properties, null),
         DetectionSettings.effectiveRules(properties, null),
+        resolveSnapshot(properties, null),
         inheritedTokens,
         inheritedIdentities,
         explicitPath,
@@ -185,6 +225,7 @@ public final class TenantRuntimes implements AutoCloseable {
         DetectionSettings.ofTenant(tenant, properties, spec, false),
         DetectionSettings.effectiveDefaults(properties, spec),
         DetectionSettings.effectiveRules(properties, spec),
+        resolveSnapshot(properties, spec.getSnapshot()),
         tokens,
         identities,
         explicitPath,
@@ -201,6 +242,7 @@ public final class TenantRuntimes implements AutoCloseable {
     DetectionSettings baseSettings,
     WorkerProperties.RuleDefaults baseDefaults,
     List<WorkerProperties.RuleSpec> baseRules,
+    SnapshotSettings snapshot,
     List<String> baseTokens,
     List<String> baseIdentities,
     @Nullable Path explicitPath,
@@ -241,6 +283,7 @@ public final class TenantRuntimes implements AutoCloseable {
       new GrpcWorkerServer.TenantAccess(tokens, identities),
       baseDefaults,
       baseRules,
+      snapshot,
       rulesPath,
       explicitPath != null,
       initialFingerprint
@@ -272,7 +315,7 @@ public final class TenantRuntimes implements AutoCloseable {
     CoolingWheels wheels,
     @Nullable MeterRegistry meterRegistry,
     ScheduledExecutorService controlScheduler,
-    Executor activationExecutor
+    ScheduledExecutorService sweepScheduler
   ) {
     return create(
       resolveStartup(properties, appProperties, transportProperties, environment),
@@ -283,13 +326,13 @@ public final class TenantRuntimes implements AutoCloseable {
       wheels,
       meterRegistry,
       controlScheduler,
-      activationExecutor
+      sweepScheduler
     );
   }
 
   /**
    * Creates every {@link TenantRuntime} from a pre-resolved {@link StartupPlan} with shared
-   * control and activation schedulers driving per-tenant {@code WorkerLifecycle} warm-up.
+   * control and sweep schedulers driving warm-up, activation, and hotspot replay.
    */
   public static TenantRuntimes create(
     StartupPlan plan,
@@ -300,7 +343,7 @@ public final class TenantRuntimes implements AutoCloseable {
     CoolingWheels wheels,
     @Nullable MeterRegistry meterRegistry,
     ScheduledExecutorService controlScheduler,
-    Executor activationExecutor
+    ScheduledExecutorService sweepScheduler
   ) {
     if (plan.multiTenant() && customFrameSender != null) {
       throw new IllegalStateException("Custom FrameSender override is not supported in multi-tenant mode");
@@ -324,7 +367,7 @@ public final class TenantRuntimes implements AutoCloseable {
             wheels,
             meterRegistry,
             controlScheduler,
-            activationExecutor,
+            sweepScheduler,
             checkServerSessions
           )
         );
@@ -343,6 +386,12 @@ public final class TenantRuntimes implements AutoCloseable {
       runtime.lifecycle().close();
     } catch (RuntimeException e) {
       log.debug("Failed closing lifecycle for tenant '{}'", runtime.appName(), e);
+    }
+
+    try {
+      runtime.replayer().cancel();
+    } catch (RuntimeException e) {
+      log.debug("Failed cancelling hotspot replay for tenant '{}'", runtime.appName(), e);
     }
 
     try {
@@ -395,10 +444,18 @@ public final class TenantRuntimes implements AutoCloseable {
     return byName.size();
   }
 
-  /** Marks every tenant lifecycle as draining and broadcasts an immediate draining heartbeat. */
+  /** Cancels active replays, marks every tenant draining, and broadcasts an immediate draining heartbeat. */
   public void markDraining() {
     for (TenantRuntime runtime : byName.values()) {
+      runtime.replayer().cancel();
       runtime.lifecycle().markDraining();
+    }
+  }
+
+  /** Runs best-effort shutdown snapshot exports across all tenants configured for export-on-shutdown. */
+  public void exportSnapshotsOnShutdown() {
+    for (TenantRuntime runtime : byName.values()) {
+      runtime.exportSnapshotOnShutdown();
     }
   }
 

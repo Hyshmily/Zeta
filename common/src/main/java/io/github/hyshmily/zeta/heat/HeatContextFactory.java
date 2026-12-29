@@ -20,6 +20,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.policy.KeyPolicyStore;
 import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.concurrent.ScheduledExecutorService;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -91,6 +92,30 @@ public interface HeatContextFactory {
     @Nullable WarmScheduler warmScheduler,
     TtlPolicy ttlPolicy
   ) {
-    return new DefaultHeatContextFactory(cache, heatView, policies, warmScheduler, ttlPolicy);
+    return new DefaultHeatContextFactory(cache, heatView, policies, warmScheduler, ttlPolicy, 0L, null);
+  }
+
+  /**
+   * Binds the factory with optional cluster-triggered prewarm jitter scheduled on
+   * {@code prewarmScheduler}.
+   */
+  static HeatContextFactory of(
+    HotKeyCache cache,
+    HeatView heatView,
+    KeyPolicyStore policies,
+    @Nullable WarmScheduler warmScheduler,
+    TtlPolicy ttlPolicy,
+    long prewarmJitterMs,
+    @Nullable ScheduledExecutorService prewarmScheduler
+  ) {
+    return new DefaultHeatContextFactory(
+      cache,
+      heatView,
+      policies,
+      warmScheduler,
+      ttlPolicy,
+      prewarmJitterMs,
+      prewarmScheduler
+    );
   }
 }

@@ -257,7 +257,9 @@ public class ZetaClusterAutoConfiguration {
     @Bean
     public WorkerListener zetaWorkerListener(
       DecisionProperties properties,
+      ZetaWarmProperties warmProperties,
       @Qualifier("zetaDecisionScheduler") ScheduledExecutorService decisionScheduler,
+      @Qualifier("zetaScheduler") ObjectProvider<ScheduledExecutorService> prewarmSchedulerProvider,
       HeatDirectory heatDirectory,
       HeatPolicy policy,
       ObjectProvider<HeatListener> listenerProvider,
@@ -271,7 +273,15 @@ public class ZetaClusterAutoConfiguration {
     ) {
       KeepWarm keepWarm = warmProvider.getIfAvailable();
       TtlPolicy ttlPolicy = entryLifecycle.ttlPolicy();
-      HeatContextFactory contexts = HeatContextFactory.of(hotKeyCache, heatView, policies, keepWarm, ttlPolicy);
+      HeatContextFactory contexts = HeatContextFactory.of(
+        hotKeyCache,
+        heatView,
+        policies,
+        keepWarm,
+        ttlPolicy,
+        warmProperties.prewarmJitterMillis(),
+        prewarmSchedulerProvider.getIfAvailable()
+      );
       return new WorkerListener(
         properties,
         decisionScheduler,

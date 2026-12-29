@@ -145,6 +145,7 @@
             <dep>com.fasterxml.jackson.core:jackson-annotations</dep>
             <dep>com.fasterxml.jackson.core:jackson-core</dep>
             <dep>com.fasterxml.jackson.core:jackson-databind</dep>
+            <dep>org.springframework:spring-test</dep>
             <dep>org.springframework:spring-web</dep>
             <dep>ch.qos.logback:logback-classic</dep>
             <dep>ch.qos.logback:logback-core</dep>
