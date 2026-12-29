@@ -340,21 +340,19 @@ class KeyReporterTest {
   @Test
   void flush_locateNodeThrows_shouldCountFailureAndKeepFlushLoopAlive() throws Exception {
     AtomicInteger routeCalls = new AtomicInteger();
-    ConsistentHashRing failingRing = mock(ConsistentHashRing.class);
-    // onFlush() first materialises the alive set via rebuildIfPossible; without this stub
-    // the mock returns null, onFlush NPEs on aliveNodes.isEmpty() and the routing-failure counter
-    // path is never exercised.
-    // Two admitted targets: with one, routing answers that target without consulting the ring.
-    when(failingRing.rebuildIfPossible(any())).thenReturn(Set.of("worker-1", "worker-2"));
-    // Route to a node the admission did not capture so the reporter exercises the admitted-target
-    // fallback, which owns the simulated failure.
-    when(failingRing.locateNode(anyString())).thenReturn("new-worker");
-    when(failingRing.locateNode(anyString(), any(java.util.function.Predicate.class))).thenAnswer(inv -> {
+    ConsistentHashRing.RingSnapshot throwingSnapshot = mock(ConsistentHashRing.RingSnapshot.class);
+    when(throwingSnapshot.isEmpty()).thenReturn(false);
+    when(throwingSnapshot.activeNodes()).thenReturn(Set.of("worker-1", "worker-2"));
+    when(throwingSnapshot.warmingNodes()).thenReturn(Set.of());
+    when(throwingSnapshot.locatePrimary(anyString())).thenReturn("new-worker");
+    when(throwingSnapshot.locatePrimary(anyString(), any(java.util.function.Predicate.class))).thenAnswer(inv -> {
       if (routeCalls.incrementAndGet() <= 1) {
         throw new IllegalStateException("ring boom");
       }
       return "worker-1";
     });
+    ConsistentHashRing failingRing = mock(ConsistentHashRing.class);
+    when(failingRing.reconcile(any())).thenReturn(throwingSnapshot);
 
     DefaultKeyReporter failing = new DefaultKeyReporter(
       testPublisher,

@@ -26,6 +26,7 @@ import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import java.util.List;
 import java.util.function.Predicate;
 import net.jqwik.api.Arbitraries;
@@ -99,9 +100,9 @@ class WireCodecPropertiesTest {
     @ForAll @LongRange(min = 0L) long epoch,
     @ForAll("validKey") String workerId,
     @ForAll("nullableText") @Nullable String appName,
-    @ForAll boolean draining
+    @ForAll WorkerState state
   ) {
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, draining);
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, state);
 
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
   }

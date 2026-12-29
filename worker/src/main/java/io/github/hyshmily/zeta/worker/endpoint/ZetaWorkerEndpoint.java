@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.endpoint;
 
 import io.github.hyshmily.zeta.endpoint.KeyRedactor;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.transport.grpc.worker.SessionRegistry;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -29,6 +30,7 @@ import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
+import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -75,8 +77,37 @@ public class ZetaWorkerEndpoint {
     SessionRegistry sessions,
     @org.jspecify.annotations.Nullable LongSupplier trafficWindowTotal,
     @org.jspecify.annotations.Nullable RuleReloader reloader,
-    Predicate<@org.jspecify.annotations.Nullable String> authVerifier
-  ) {}
+    Predicate<@org.jspecify.annotations.Nullable String> authVerifier,
+    @org.jspecify.annotations.Nullable WorkerLifecycle lifecycle
+  ) {
+    /** Convenience constructor for views without an explicit {@link WorkerLifecycle}. */
+    public TenantView(
+      String appName,
+      RuleResolver rules,
+      WindowGeometry window,
+      HotKeyRegistry registry,
+      CoolingWheels wheels,
+      SlidingWindowDetector detector,
+      SessionRegistry sessions,
+      @org.jspecify.annotations.Nullable LongSupplier trafficWindowTotal,
+      @org.jspecify.annotations.Nullable RuleReloader reloader,
+      Predicate<@org.jspecify.annotations.Nullable String> authVerifier
+    ) {
+      this(
+        appName,
+        rules,
+        window,
+        registry,
+        wheels,
+        detector,
+        sessions,
+        trafficWindowTotal,
+        reloader,
+        authVerifier,
+        null
+      );
+    }
+  }
 
   /** Single-tenant convenience constructor. */
   public ZetaWorkerEndpoint(
@@ -208,15 +239,22 @@ public class ZetaWorkerEndpoint {
 
   private Map<String, Object> multiTenantSummary() {
     Map<String, Object> info = new LinkedHashMap<>();
+    WorkerState aggregateState = WorkerState.DRAINING;
+    Map<String, Object> tenantViews = new LinkedHashMap<>(tenants.size());
+    for (Map.Entry<String, TenantView> entry : tenants.entrySet()) {
+      TenantView view = entry.getValue();
+      WorkerLifecycle lc = view.lifecycle();
+      WorkerState tenantState = lc == null ? WorkerState.ACTIVE : lc.state();
+      if (tenantState.ordinal() < aggregateState.ordinal()) {
+        aggregateState = tenantState;
+      }
+      tenantViews.put(entry.getKey(), tenantSummary(view, null));
+    }
+    info.put("state", aggregateState.name());
     Map<String, Object> identityView = new LinkedHashMap<>();
     identityView.put("nodeId", identity.nodeId());
     identityView.put("epoch", identity.epoch());
     info.put("identity", identityView);
-
-    Map<String, Object> tenantViews = new LinkedHashMap<>(tenants.size());
-    for (Map.Entry<String, TenantView> entry : tenants.entrySet()) {
-      tenantViews.put(entry.getKey(), tenantSummary(entry.getValue(), null));
-    }
     info.put("tenants", tenantViews);
     return info;
   }
@@ -224,6 +262,13 @@ public class ZetaWorkerEndpoint {
   private Map<String, Object> tenantSummary(TenantView tenant, @Nullable Integer candidates) {
     long nowMonoMs = TimeSource.monotonicMillis();
     Map<String, Object> info = new LinkedHashMap<>();
+
+    WorkerLifecycle lifecycle = tenant.lifecycle();
+    Map<String, Object> lifecycleView = new LinkedHashMap<>();
+    lifecycleView.put("state", lifecycle == null ? WorkerState.ACTIVE.name() : lifecycle.state().name());
+    lifecycleView.put("warmupDurationMs", lifecycle == null ? 0L : lifecycle.warmupDurationMs());
+    lifecycleView.put("warmupRemainingMs", lifecycle == null ? 0L : lifecycle.warmupRemainingMs());
+    info.put("lifecycle", lifecycleView);
 
     Map<String, Object> identityView = new LinkedHashMap<>();
     identityView.put("nodeId", identity.nodeId());

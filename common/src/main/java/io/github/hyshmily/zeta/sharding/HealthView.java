@@ -16,8 +16,10 @@
 package io.github.hyshmily.zeta.sharding;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.Set;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Cluster-wide view of Worker health, maintained by consuming periodic
@@ -124,6 +126,72 @@ public interface HealthView {
    */
   default boolean isAlive(String workerId, long now) {
     return isAlive(workerId);
+  }
+
+  /**
+   * Get the IDs of Workers currently in {@link WorkerState#ACTIVE} and inside their liveness window.
+   * Implementations without lifecycle states treat every routable Worker as active.
+   */
+  default Set<String> getActiveWorkerIds() {
+    return getRoutableWorkerIds();
+  }
+
+  /**
+   * Get the IDs of Workers currently in {@link WorkerState#WARMING} and inside their liveness
+   * window. Implementations without warm-up support return an empty set.
+   */
+  default Set<String> getWarmingWorkerIds() {
+    return Set.of();
+  }
+
+  /**
+   * Returns the number of alive Workers currently in {@link WorkerState#WARMING}.
+   */
+  default int warmingWorkerCount() {
+    return getWarmingWorkerIds().size();
+  }
+
+  /**
+   * Returns the number of alive Workers currently in {@link WorkerState#DRAINING}.
+   */
+  default int drainingWorkerCount() {
+    return 0;
+  }
+
+  /**
+   * Whether the alive {@code (ACTIVE, WARMING)} topology exactly equals {@code (active, warming)}.
+   *
+   * @param active  expected {@link WorkerState#ACTIVE} Worker-ID set; never {@code null}
+   * @param warming expected {@link WorkerState#WARMING} Worker-ID set; never {@code null}
+   * @return {@code true} if both partitions match exactly
+   */
+  default boolean matchesRoutableTopology(Set<String> active, Set<String> warming) {
+    return warming.isEmpty()
+      ? matchesRoutableWorkers(active)
+      : getActiveWorkerIds().equals(active) && getWarmingWorkerIds().equals(warming);
+  }
+
+  /**
+   * Returns the last recorded {@link WorkerState} for {@code workerId}, or {@code null} if unknown.
+   */
+  default @Nullable WorkerState stateOf(String workerId) {
+    return isDraining(workerId) ? WorkerState.DRAINING : isAlive(workerId) ? WorkerState.ACTIVE : null;
+  }
+
+  /**
+   * Returns {@link WorkerState#ACTIVE} or {@link WorkerState#WARMING} when {@code workerId} is
+   * alive and routable as of {@code now}, or {@code null} otherwise.
+   */
+  default @Nullable WorkerState routableStateOf(String workerId, long now) {
+    return isRoutable(workerId, now) ? WorkerState.ACTIVE : null;
+  }
+
+  /**
+   * Returns the Worker's current epoch if it is alive and routable as of {@code now}, or
+   * {@link #UNKNOWN_EPOCH} otherwise.
+   */
+  default long routableEpochOf(String workerId, long now) {
+    return isRoutable(workerId, now) ? aliveEpochOf(workerId, now) : UNKNOWN_EPOCH;
   }
 
   /**

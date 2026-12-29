@@ -86,6 +86,7 @@ class FullSpringBootWiringE2ETest {
         "zeta.worker.epoch-file=" + tempDir.resolve("epoch-boot"),
         "zeta.worker.heartbeat-interval=100ms",
         "zeta.worker.window=1s",
+        "zeta.worker.warmup-duration=0s",
         "zeta.worker.defaults.hot-qps=5",
         "zeta.worker.defaults.cool-qps=1",
         "zeta.worker.defaults.cool-for=2s"

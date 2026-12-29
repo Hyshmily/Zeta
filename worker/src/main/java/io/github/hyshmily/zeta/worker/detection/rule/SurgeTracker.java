@@ -92,6 +92,36 @@ final class SurgeTracker {
     }
   }
 
+  /**
+   * Computes the read-only EWMA baseline for {@code key} as of {@code nowSlice}, applying window
+   * rollover and idle decay without mutating or allocating a slot.
+   *
+   * @param key      cache key
+   * @param nowSlice absolute slice index
+   * @return {@link Double#POSITIVE_INFINITY} when no baseline window has completed yet, otherwise
+   *         the decayed completed-window EWMA baseline ({@code >= 0.0})
+   */
+  double currentBaseline(String key, long nowSlice) {
+    long windowIdx = nowSlice >> windowShift;
+    BaselineSlot slot = slots.getIfPresent(key);
+    if (slot == null) {
+      return Double.POSITIVE_INFINITY;
+    }
+    synchronized (slot) {
+      if (windowIdx > slot.windowIdx) {
+        double baseline = !Double.isFinite(slot.ewmaBaseline)
+          ? slot.currentSum
+          : ALPHA * slot.currentSum + DECAY * slot.ewmaBaseline;
+        long gap = windowIdx - slot.windowIdx - 1L;
+        if (gap >= MAX_DECAY_STEPS) {
+          return 0.0d;
+        }
+        return gap > 0L ? baseline * DECAY_POWERS[(int) gap] : baseline;
+      }
+      return slot.ewmaBaseline;
+    }
+  }
+
   private static final class BaselineSlot {
 
     @GuardedBy("this")

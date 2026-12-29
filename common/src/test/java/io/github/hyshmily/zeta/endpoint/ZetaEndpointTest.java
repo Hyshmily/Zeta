@@ -105,8 +105,12 @@ class ZetaEndpointTest {
     when(healthView.isClusterHealthy()).thenReturn(true);
     when(healthView.isCurrentIncarnation("w1", 2L)).thenReturn(true);
     when(healthView.aliveWorkerCount()).thenReturn(2);
+    when(healthView.warmingWorkerCount()).thenReturn(1);
+    when(healthView.drainingWorkerCount()).thenReturn(1);
     when(ring.getNodes()).thenReturn(Set.of("w2", "w1"));
+    when(ring.getWarmingNodes()).thenReturn(Set.of("w2"));
     when(ring.locateNode("users:42", healthView)).thenReturn("w1");
+    when(ring.locateWarmingOwner("users:42")).thenReturn("w2");
   }
 
   private ZetaEndpoint fullEndpoint(KeyRedactor redactor) {
@@ -185,7 +189,10 @@ class ZetaEndpointTest {
     assertThat(cluster)
       .containsEntry("health", "healthy")
       .containsEntry("aliveWorkers", 2)
+      .containsEntry("warmingWorkers", 1)
+      .containsEntry("drainingWorkers", 1)
       .containsEntry("ringNodes", List.of("w1", "w2"))
+      .containsEntry("warmingNodes", List.of("w2"))
       .containsEntry("msSinceLastAnyHeartbeat", -1L)
       .containsEntry("leases", 4)
       .containsEntry("foreignAppDrops", 8L)
@@ -239,6 +246,7 @@ class ZetaEndpointTest {
       .containsEntry("clusterHot", true)
       .containsEntry("keepWarmArmed", true)
       .containsEntry("ringOwner", "w1")
+      .containsEntry("warmingOwner", "w2")
       .doesNotContainKey("value");
     assertThat(keyInfo.values()).doesNotContain("super-secret");
     assertThat((Long) keyInfo.get("remainingHardMs")).isPositive();

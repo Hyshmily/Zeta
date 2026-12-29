@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.dispatch.connection;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -23,20 +24,22 @@ import io.github.hyshmily.zeta.util.TimeSource;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Structured Worker heartbeat sender.
+ * Stateless encoder and sender for structured Worker heartbeat frames.
  *
- * <p>Each heartbeat carries the node id, this incarnation's epoch and the sender's tenant key. The
- * App's health gate reads epoch and arrival cadence; a heartbeat is liveness evidence the moment it
- * is sent, so the Worker declares itself observable from its first frame — there is no start-up
- * window in which a bound port is reported as unavailable.
+ * <p>Each heartbeat carries the node id, this incarnation's epoch, the sender's tenant key, and the
+ * caller-supplied lifecycle state. The App's health gate reads epoch, lifecycle state, and arrival
+ * cadence; a heartbeat is liveness evidence the moment it is sent, so the Worker declares itself
+ * observable from its first frame — there is no start-up window in which a bound port is reported
+ * as unavailable.
  *
  * <p>The epoch is node-local: {@code WorkerEpochStore} persists and increments it on each process
  * start, and the same value is stamped on this Worker's HOT/COOL decisions.
  *
  * <p>One message per call; the cadence belongs to {@code WorkerScheduling}, which owns every
- * periodic Worker task and calls this method from its single control-plane thread. The same frame
- * is also handed to a session that has just opened its downlink, so a reconnecting or newly scaled
- * App learns the Worker's epoch before the first decision arrives.
+ * periodic Worker task and calls {@link #sendHeartbeat(WorkerState)} from its single control-plane
+ * thread. The same frame is also handed to a session that has just opened its downlink, so a
+ * reconnecting or newly scaled App learns the Worker's epoch and state before the first decision
+ * arrives.
  */
 @Slf4j
 public class WorkerHeartbeatProducer {
@@ -45,15 +48,11 @@ public class WorkerHeartbeatProducer {
   private final FrameSender sender;
   /** This process's immutable node id and epoch. */
   private final WorkerIdentity identity;
-
   /** This application's tenant key, stamped so another App on the transport can drop the heartbeat. */
   private final String appName;
 
-  /** Flipped once when graceful shutdown starts; every subsequent heartbeat carries {@code draining=true}. */
-  private volatile boolean draining;
-
   /**
-   * Creates a producer that stamps its application name on every heartbeat.
+   * Creates a producer that stamps its node identity and application name on every heartbeat.
    *
    * @param sender   hands one encoded heartbeat to the transport and returns the number of sessions
    *                 that accepted it
@@ -67,30 +66,27 @@ public class WorkerHeartbeatProducer {
   }
 
   /**
-   * Encodes one heartbeat frame for this Worker incarnation.
+   * Encodes one heartbeat frame carrying {@code state} for this Worker incarnation.
    *
+   * @param state current lifecycle state to stamp on the wire
    * @return the frame, ready to be offered to one session or to every session of the tenant
    */
-  public WireFrame heartbeatFrame() {
+  public WireFrame heartbeatFrame(WorkerState state) {
     return WireCodec.encodeHeartbeat(
-      new WorkerHeartbeatMessage(TimeSource.currentTimeMillis(), identity.nodeId(), identity.epoch(), appName, draining)
+      new WorkerHeartbeatMessage(TimeSource.currentTimeMillis(), identity.nodeId(), identity.epoch(), appName, state)
     );
   }
 
-  /** Marks this producer as draining and immediately sends a draining heartbeat. */
-  public void markDraining() {
-    draining = true;
-    sendHeartbeat();
-  }
-
   /**
-   * Builds and sends one heartbeat to every connected App.
+   * Builds and sends one heartbeat carrying {@code state} to every connected App.
    *
    * <p>A failure is logged at WARN and otherwise ignored (fire-and-forget).
+   *
+   * @param state current lifecycle state to stamp on the wire
    */
-  public void sendHeartbeat() {
+  public void sendHeartbeat(WorkerState state) {
     try {
-      sender.send(heartbeatFrame());
+      sender.send(heartbeatFrame(state));
     } catch (Exception e) {
       log.warn("Scheduled sendHeartbeat failed", e);
     }

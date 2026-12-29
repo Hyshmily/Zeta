@@ -29,6 +29,7 @@ import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -55,6 +56,7 @@ class WireCodecFuzzTest {
   private static final int MAX_SNAPSHOT_ENTRIES = 16;
   private static final SyncType[] SYNC_TYPES = SyncType.values();
   private static final DecisionKind[] DECISION_KINDS = DecisionKind.values();
+  private static final WorkerState[] WORKER_STATES = WorkerState.values();
   private static final Predicate<@Nullable String> ACCEPT_ALL = app -> true;
   private static final Predicate<@Nullable String> REJECT_ALL = app -> false;
   private static final WireCodec.ReportGate ACCEPT_REPORT = (app, ts, epoch, size) -> true;
@@ -340,16 +342,16 @@ class WireCodecFuzzTest {
     long epoch = cursor.nextNonNegativeLong();
     String workerId = normalize(cursor.nextKey(MAX_TEXT_CHARS));
     String appName = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
-    boolean draining = cursor.nextBoolean();
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, draining);
+    WorkerState state = WORKER_STATES[cursor.nextInt(WORKER_STATES.length)];
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, state);
 
     WireFrame encoded = WireCodec.encodeHeartbeat(original);
     assertThat(WireCodec.decodeHeartbeat(encoded)).isEqualTo(original);
 
-    // Unknown trailing flag bits must always be rejected.
-    byte[] badFlags = encoded.bytes().clone();
-    badFlags[badFlags.length - 1] |= 0x02;
-    assertThat(WireCodec.decodeHeartbeat(new WireFrame(badFlags))).isNull();
+    // Unknown trailing state codes must always be rejected.
+    byte[] badState = encoded.bytes().clone();
+    badState[badState.length - 1] = (byte) (3 + cursor.nextInt(253));
+    assertThat(WireCodec.decodeHeartbeat(new WireFrame(badState))).isNull();
   }
 
   private static void roundTripHotSnapshot(Cursor cursor) {

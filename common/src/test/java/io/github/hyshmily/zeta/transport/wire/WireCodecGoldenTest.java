@@ -27,6 +27,7 @@ import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.io.IOException;
 import java.io.InputStream;
@@ -161,13 +162,21 @@ class WireCodecGoldenTest {
 
     assertThat(WireCodec.decodeHeartbeat(frame)).isEqualTo(expected);
 
-    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", true);
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.DRAINING);
     WireFrame drainingFrame = verifyOrUpdate(
       "heartbeat-draining.hex",
       WireFrame.Tag.HEARTBEAT,
       WireCodec.encodeHeartbeat(draining)
     );
     assertThat(WireCodec.decodeHeartbeat(drainingFrame)).isEqualTo(draining);
+
+    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.WARMING);
+    WireFrame warmingFrame = verifyOrUpdate(
+      "heartbeat-warming.hex",
+      WireFrame.Tag.HEARTBEAT,
+      WireCodec.encodeHeartbeat(warming)
+    );
+    assertThat(WireCodec.decodeHeartbeat(warmingFrame)).isEqualTo(warming);
   }
 
   @Test

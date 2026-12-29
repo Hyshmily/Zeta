@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.hyshmily.zeta.sharding.ClusterHealth;
 import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import io.github.hyshmily.zeta.testkit.time.VirtualClock;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -450,7 +451,7 @@ class ClusterHealthViewTest {
     assertThat(view.getRoutableWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
     assertThat(view.isDraining("w1")).isFalse();
 
-    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, true));
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, WorkerState.DRAINING));
     assertThat(view.isDraining("w1")).isTrue();
     assertThat(view.isAlive("w1")).isTrue();
     assertThat(view.isCurrentIncarnation("w1", 2L, now)).isTrue();
@@ -463,7 +464,7 @@ class ClusterHealthViewTest {
     assertThat(view.isClusterHealthy()).isTrue();
 
     // A restarted incarnation clears draining state.
-    view.onHeartbeat(new WorkerHeartbeatMessage(2L, "w1", 3L, null, false));
+    view.onHeartbeat(new WorkerHeartbeatMessage(2L, "w1", 3L, null, WorkerState.ACTIVE));
     assertThat(view.isDraining("w1")).isFalse();
     assertThat(view.isRoutable("w1", now)).isTrue();
     assertThat(view.getRoutableWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
@@ -472,7 +473,7 @@ class ClusterHealthViewTest {
   @Test
   void supersededDrainingHeartbeatIsIgnored() {
     view.onHeartbeat(hb("w1", 3));
-    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, true));
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, WorkerState.DRAINING));
 
     assertThat(view.isDraining("w1")).isFalse();
     assertThat(view.epochOf("w1")).isEqualTo(3L);

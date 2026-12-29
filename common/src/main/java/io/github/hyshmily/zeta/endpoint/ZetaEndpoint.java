@@ -181,12 +181,15 @@ public class ZetaEndpoint {
     if (hv != null) {
       cluster.put("health", hv.isClusterHealthy() ? "healthy" : "unhealthy");
       cluster.put("aliveWorkers", hv.aliveWorkerCount());
+      cluster.put("warmingWorkers", hv.warmingWorkerCount());
+      cluster.put("drainingWorkers", hv.drainingWorkerCount());
       long last = hv.getLastAnyHeartbeatTime();
       cluster.put("msSinceLastAnyHeartbeat", last == 0L ? -1L : TimeSource.monotonicMillis() - last);
     }
     ConsistentHashRing activeRing = reconciledRing();
     if (activeRing != null) {
       cluster.put("ringNodes", activeRing.getNodes().stream().sorted().toList());
+      cluster.put("warmingNodes", activeRing.getWarmingNodes().stream().sorted().toList());
     }
     if (heatDirectory != null) {
       cluster.put("leases", heatDirectory.leaseCount());
@@ -235,6 +238,7 @@ public class ZetaEndpoint {
     result.put("keepWarmArmed", keepWarm != null && keepWarm.isArmed(key));
     result.put("policy", formatPolicy(key));
     result.put("ringOwner", locateOwner(key));
+    result.put("warmingOwner", locateWarmingOwner(key));
     return result;
   }
 
@@ -273,6 +277,11 @@ public class ZetaEndpoint {
       return null;
     }
     return healthView != null ? activeRing.locateNode(key, healthView) : activeRing.locateNode(key);
+  }
+
+  private @Nullable String locateWarmingOwner(String key) {
+    ConsistentHashRing activeRing = reconciledRing();
+    return activeRing == null ? null : activeRing.locateWarmingOwner(key);
   }
 
   private @Nullable ConsistentHashRing reconciledRing() {

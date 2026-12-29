@@ -134,6 +134,7 @@ class MultiTenantWorkerE2ETest {
         "zeta.worker.epoch-file=" + tempDir.resolve("epoch-mt"),
         "zeta.worker.heartbeat-interval=100ms",
         "zeta.worker.window=1s",
+        "zeta.worker.warmup-duration=0s",
         "management.endpoints.web.exposure.include=zeta",
         "zeta.worker.tenants.orders.auth-tokens[0]=" + ORDERS_TOKEN,
         "zeta.worker.tenants.orders.rules-file=" + ordersRules,

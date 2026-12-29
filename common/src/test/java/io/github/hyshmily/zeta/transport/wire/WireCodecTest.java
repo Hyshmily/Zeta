@@ -27,6 +27,7 @@ import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -170,8 +171,11 @@ class WireCodecTest {
     WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order");
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
 
-    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", true);
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.DRAINING);
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(draining))).isEqualTo(draining);
+
+    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.WARMING);
+    assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(warming))).isEqualTo(warming);
 
     ByteWriter writer = new ByteWriter(32);
     writer.writeByte(WireFrame.TAG_HEARTBEAT);
@@ -188,7 +192,7 @@ class WireCodecTest {
     badFlags.writeLong(1L);
     badFlags.writeLong(1L);
     badFlags.writeString("worker-1");
-    badFlags.writeByte(0x02);
+    badFlags.writeByte(0x03);
     assertThat(WireCodec.decodeHeartbeat(new WireFrame(badFlags.toByteArray()))).isNull();
   }
 

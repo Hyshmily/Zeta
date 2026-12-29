@@ -31,6 +31,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.env.Environment;
@@ -268,7 +270,9 @@ public final class TenantRuntimes implements AutoCloseable {
     GrpcWorkerServer server,
     @Nullable FrameSender customFrameSender,
     CoolingWheels wheels,
-    @Nullable MeterRegistry meterRegistry
+    @Nullable MeterRegistry meterRegistry,
+    ScheduledExecutorService controlScheduler,
+    Executor activationExecutor
   ) {
     return create(
       resolveStartup(properties, appProperties, transportProperties, environment),
@@ -277,11 +281,16 @@ public final class TenantRuntimes implements AutoCloseable {
       server,
       customFrameSender,
       wheels,
-      meterRegistry
+      meterRegistry,
+      controlScheduler,
+      activationExecutor
     );
   }
 
-  /** Creates every {@link TenantRuntime} from a pre-resolved {@link StartupPlan}. */
+  /**
+   * Creates every {@link TenantRuntime} from a pre-resolved {@link StartupPlan} with shared
+   * control and activation schedulers driving per-tenant {@code WorkerLifecycle} warm-up.
+   */
   public static TenantRuntimes create(
     StartupPlan plan,
     TransportProperties transportProperties,
@@ -289,13 +298,16 @@ public final class TenantRuntimes implements AutoCloseable {
     GrpcWorkerServer server,
     @Nullable FrameSender customFrameSender,
     CoolingWheels wheels,
-    @Nullable MeterRegistry meterRegistry
+    @Nullable MeterRegistry meterRegistry,
+    ScheduledExecutorService controlScheduler,
+    Executor activationExecutor
   ) {
     if (plan.multiTenant() && customFrameSender != null) {
       throw new IllegalStateException("Custom FrameSender override is not supported in multi-tenant mode");
     }
 
     int maxFrameBytes = transportProperties.maxFrameBytes();
+    boolean checkServerSessions = customFrameSender == null;
     Map<String, TenantRuntime> runtimes = new LinkedHashMap<>(plan.tenants().size());
     try {
       for (TenantPlan tenantPlan : plan.tenants()) {
@@ -303,7 +315,18 @@ public final class TenantRuntimes implements AutoCloseable {
         FrameSender sender = customFrameSender != null ? customFrameSender : frame -> server.broadcast(tenant, frame);
         runtimes.put(
           tenant,
-          TenantRuntime.create(tenantPlan, maxFrameBytes, identity, server, sender, wheels, meterRegistry)
+          TenantRuntime.create(
+            tenantPlan,
+            maxFrameBytes,
+            identity,
+            server,
+            sender,
+            wheels,
+            meterRegistry,
+            controlScheduler,
+            activationExecutor,
+            checkServerSessions
+          )
         );
       }
       return new TenantRuntimes(runtimes);
@@ -316,6 +339,12 @@ public final class TenantRuntimes implements AutoCloseable {
   }
 
   private static void closeQuietly(TenantRuntime runtime) {
+    try {
+      runtime.lifecycle().close();
+    } catch (RuntimeException e) {
+      log.debug("Failed closing lifecycle for tenant '{}'", runtime.appName(), e);
+    }
+
     try {
       runtime.reloader().close();
     } catch (RuntimeException e) {
@@ -366,10 +395,10 @@ public final class TenantRuntimes implements AutoCloseable {
     return byName.size();
   }
 
-  /** Marks every tenant's heartbeat producer as draining and broadcasts an immediate heartbeat. */
+  /** Marks every tenant lifecycle as draining and broadcasts an immediate draining heartbeat. */
   public void markDraining() {
     for (TenantRuntime runtime : byName.values()) {
-      runtime.heartbeat().markDraining();
+      runtime.lifecycle().markDraining();
     }
   }
 

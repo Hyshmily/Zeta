@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.worker.dispatch;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
@@ -46,7 +47,7 @@ class WorkerHeartbeatProducerTest {
       "tenant-a"
     );
 
-    producer.sendHeartbeat();
+    producer.sendHeartbeat(WorkerState.ACTIVE);
 
     WorkerHeartbeatMessage message = sink.only();
     assertThat(message.epoch()).isEqualTo(7L);
@@ -71,8 +72,8 @@ class WorkerHeartbeatProducerTest {
       "tenant-a"
     );
 
-    WorkerHeartbeatMessage unicast = WireCodec.decodeHeartbeat(producer.heartbeatFrame());
-    producer.sendHeartbeat();
+    WorkerHeartbeatMessage unicast = WireCodec.decodeHeartbeat(producer.heartbeatFrame(WorkerState.ACTIVE));
+    producer.sendHeartbeat(WorkerState.ACTIVE);
     WorkerHeartbeatMessage broadcast = sink.only();
 
     assertThat(unicast).isNotNull();
@@ -96,8 +97,8 @@ class WorkerHeartbeatProducerTest {
       "tenant-a"
     );
 
-    producer.sendHeartbeat();
-    producer.sendHeartbeat();
+    producer.sendHeartbeat(WorkerState.ACTIVE);
+    producer.sendHeartbeat(WorkerState.ACTIVE);
 
     assertThat(sink.sent()).hasSize(2);
   }
@@ -116,8 +117,8 @@ class WorkerHeartbeatProducerTest {
       "tenant-a"
     );
 
-    producer.sendHeartbeat();
-    producer.sendHeartbeat();
+    producer.sendHeartbeat(WorkerState.ACTIVE);
+    producer.sendHeartbeat(WorkerState.ACTIVE);
 
     assertThat(sink.sent()).hasSize(2);
   }

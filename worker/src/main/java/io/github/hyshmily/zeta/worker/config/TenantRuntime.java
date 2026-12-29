@@ -37,9 +37,13 @@ import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProduce
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
+import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -64,6 +68,7 @@ public final class TenantRuntime {
   private final ReportConsumer reportConsumer;
   private final DetectionPipeline pipeline;
   private final DetectionSettings settings;
+  private final WorkerLifecycle lifecycle;
   private final SessionRegistry sessions;
   private final HotKeyRegistry registry;
   private final RuleResolver rules;
@@ -82,6 +87,7 @@ public final class TenantRuntime {
     DetectionPipeline pipeline,
     SliceTotalWindow trafficWindow,
     ReportConsumer reportConsumer,
+    WorkerLifecycle lifecycle,
     WorkerHeartbeatProducer heartbeat,
     HotSnapshotPublisher snapshots,
     WorkerConfigReloader reloader,
@@ -98,6 +104,7 @@ public final class TenantRuntime {
     this.pipeline = pipeline;
     this.trafficWindow = trafficWindow;
     this.reportConsumer = reportConsumer;
+    this.lifecycle = lifecycle;
     this.heartbeat = heartbeat;
     this.snapshots = snapshots;
     this.reloader = reloader;
@@ -112,19 +119,24 @@ public final class TenantRuntime {
     GrpcWorkerServer server,
     FrameSender sender,
     CoolingWheels wheels,
-    @Nullable MeterRegistry meterRegistry
+    @Nullable MeterRegistry meterRegistry,
+    ScheduledExecutorService controlScheduler,
+    Executor activationExecutor,
+    boolean checkServerSessionsOnActivation
   ) {
     String appName = plan.tenant();
     DetectionSettings settings = plan.settings();
     RuleSet ruleSet = settings.ruleSet();
     WindowGeometry window = settings.window();
+    long warmupMs = settings.warmupDurationMs();
     log.info(
-      "Worker tenant '{}': enabled={}, window={}ms/{} (slice {}ms), maxTrackedKeys={}, maxHotKeys={}, rules={}, rulesHash={}, minHotCount={}",
+      "Worker tenant '{}': enabled={}, window={}ms/{} (slice {}ms), warmupMs={}, maxTrackedKeys={}, maxHotKeys={}, rules={}, rulesHash={}, minHotCount={}",
       appName,
       settings.enabled(),
       window.windowMs(),
       window.alignedSlices(),
       window.sliceMs(),
+      warmupMs,
       settings.maxTrackedKeys(),
       settings.maxHotKeys(),
       ruleSet.rules().size(),
@@ -194,8 +206,29 @@ public final class TenantRuntime {
       settings.retentionMs(),
       settings.enabled()
     );
-    ReportConsumer reportConsumer = new ReportConsumer(pipeline, identity.epoch(), metrics, appName, trafficWindow);
+    SessionRegistry sessions = server.sessions(appName);
     WorkerHeartbeatProducer heartbeat = new WorkerHeartbeatProducer(sender, identity, appName);
+    BooleanSupplier hasReceivers = checkServerSessionsOnActivation ? () -> sessions.size() > 0 : () -> true;
+    WorkerLifecycle lifecycle = new WorkerLifecycle(
+      appName,
+      warmupMs,
+      controlScheduler,
+      activationExecutor,
+      heartbeat::sendHeartbeat,
+      keepPromoting -> {
+        if (hasReceivers.getAsBoolean()) {
+          metrics.countWarmupPromoted(pipeline.promoteWarmKeys(keepPromoting));
+        }
+      }
+    );
+    ReportConsumer reportConsumer = new ReportConsumer(
+      pipeline,
+      identity.epoch(),
+      metrics,
+      appName,
+      trafficWindow,
+      lifecycle
+    );
     HotSnapshotPublisher snapshots = new HotSnapshotPublisher(registry, broadcaster, identity, appName, maxFrameBytes);
     WorkerConfigReloader reloader = new WorkerConfigReloader(
       plan.rulesPath(),
@@ -224,6 +257,7 @@ public final class TenantRuntime {
       wheels::scheduledCount
     );
     metrics.bindTrafficWindow(() -> trafficWindow.sumAt(TimeSource.monotonicMillis()));
+    metrics.bindLifecycleState(lifecycle::state);
 
     return new TenantRuntime(
       appName,
@@ -237,10 +271,11 @@ public final class TenantRuntime {
       pipeline,
       trafficWindow,
       reportConsumer,
+      lifecycle,
       heartbeat,
       snapshots,
       reloader,
-      server.sessions(appName)
+      sessions
     );
   }
 
@@ -255,7 +290,8 @@ public final class TenantRuntime {
       sessions,
       () -> trafficWindow.sumAt(TimeSource.monotonicMillis()),
       reloader,
-      token -> server.verifyAuthToken(appName, token)
+      token -> server.verifyAuthToken(appName, token),
+      lifecycle
     );
   }
 
@@ -301,6 +337,10 @@ public final class TenantRuntime {
 
   public ReportConsumer reportConsumer() {
     return reportConsumer;
+  }
+
+  public WorkerLifecycle lifecycle() {
+    return lifecycle;
   }
 
   public WorkerHeartbeatProducer heartbeat() {

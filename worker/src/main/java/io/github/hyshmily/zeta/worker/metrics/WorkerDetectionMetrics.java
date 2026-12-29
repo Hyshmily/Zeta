@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.metrics;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.heat.DecisionKind;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Meter;
@@ -31,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -100,6 +102,10 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_RULE_WINDOW_TOTAL = "zeta.worker.rule.window.total";
   /** Timer: per-report-batch evaluation latency. */
   public static final String METRIC_REPORT_EVAL = "zeta.worker.report.eval";
+  /** Gauge: current Worker lifecycle state ({@code 0=WARMING, 1=ACTIVE, 2=DRAINING}). */
+  public static final String METRIC_LIFECYCLE_STATE = "zeta.worker.lifecycle.state";
+  /** FunctionCounter: keys promoted by the post-warm-up sweep. */
+  public static final String METRIC_WARMUP_PROMOTED = "zeta.worker.warmup.promoted";
 
   private static final String DEFAULT_APP_NAME = "default";
 
@@ -115,6 +121,7 @@ public class WorkerDetectionMetrics {
   private final LongAdder disabledReports = new LongAdder();
   private final LongAdder abortedPromotions = new LongAdder();
   private final LongAdder lowQpsCools = new LongAdder();
+  private final LongAdder warmupPromoted = new LongAdder();
   private final LongAdder expireCools = new LongAdder();
   private final LongAdder rechecks = new LongAdder();
   private final Timer coolingLateness;
@@ -235,6 +242,16 @@ public class WorkerDetectionMetrics {
       "cools",
       "Cool-downs triggered by fixed expiration"
     );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_WARMUP_PROMOTED,
+      warmupPromoted,
+      null,
+      null,
+      "promotions",
+      "Keys promoted during post-warm-up activation"
+    );
 
     this.reportEval = Timer.builder(METRIC_REPORT_EVAL)
       .tag("app", appName)
@@ -335,6 +352,31 @@ public class WorkerDetectionMetrics {
       .description("Total valid reported accesses for this tenant in the active sliding window")
       .strongReference(true)
       .register(registry);
+  }
+
+  /** Registers the Worker lifecycle state gauge ({@code 0=WARMING, 1=ACTIVE, 2=DRAINING}). */
+  public void bindLifecycleState(Supplier<WorkerState> stateSupplier) {
+    Gauge.builder(
+      METRIC_LIFECYCLE_STATE,
+      stateSupplier,
+      supplier ->
+        switch (supplier.get()) {
+          case WARMING -> 0.0d;
+          case ACTIVE -> 1.0d;
+          case DRAINING -> 2.0d;
+        }
+    )
+      .tag("app", appName)
+      .description("Worker lifecycle state (0=WARMING, 1=ACTIVE, 2=DRAINING)")
+      .strongReference(true)
+      .register(registry);
+  }
+
+  /** Records keys promoted during the post-warm-up sweep. */
+  public void countWarmupPromoted(long count) {
+    if (count > 0L) {
+      warmupPromoted.add(count);
+    }
   }
 
   public void countSentDecision(DecisionKind kind) {

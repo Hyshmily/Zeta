@@ -103,8 +103,8 @@ ZETA_APP_NAME=order-service \
 - `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`
 - Dedicated `emptyDir` mounted at `/tmp`, ConfigMap mounted read-only at `/etc/zeta`, PVC mounted at `/var/lib/zeta`
 - `persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }`
-- `terminationGracePeriodSeconds: 45`, `lifecycle.preStop` `sleep 5`, `readinessProbe.periodSeconds: 5`, and `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"` so `WorkerGracefulShutdown` flips readiness to `REFUSING_TRAFFIC`, broadcasts an immediate draining heartbeat flag (`draining=true`) so App hash rings shift new reports off the terminating Worker while existing `HeatLease`s remain valid, and lets CoreDNS / EndpointSlices drop the pod before gRPC drains
-- `startupProbe`, `livenessProbe`, and `readinessProbe` with `timeoutSeconds: 3` (see [MONITOR §1](MONITOR.md#1-endpoint-exposure-and-health-probes))
+- `terminationGracePeriodSeconds: 45`, `lifecycle.preStop` `sleep 5`, `readinessProbe.periodSeconds: 5`, and `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"` so `WorkerGracefulShutdown` flips readiness to `REFUSING_TRAFFIC`, broadcasts an immediate draining heartbeat (`WorkerState.DRAINING`) so App hash rings shift new reports off the terminating Worker while existing `HeatLease`s remain valid, and lets CoreDNS / EndpointSlices drop the pod before gRPC drains
+- `startupProbe`, `livenessProbe`, and `readinessProbe` with `timeoutSeconds: 3` (`readinessProbe` stays `200 UP` during join `WARMING` so CoreDNS / EndpointSlices expose warming pods for dual-reporting; see [MONITOR §1](MONITOR.md#1-endpoint-exposure-and-health-probes))
 - Headless Service exposes both `stream` (`9090`) and `management` (`8080`) with Prometheus scrape annotations
 - `NetworkPolicy` admits port `9090` from same-namespace pods (`podSelector: {}`) and port `8080` from the `monitoring` namespace
 

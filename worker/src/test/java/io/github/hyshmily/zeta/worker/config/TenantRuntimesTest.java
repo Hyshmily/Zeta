@@ -25,6 +25,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
@@ -103,7 +104,9 @@ class TenantRuntimesTest {
           server,
           frame -> 1,
           wheels,
-          null
+          null,
+          new ManualScheduledExecutor(),
+          Runnable::run
         )
       )
         .isInstanceOf(IllegalStateException.class)
@@ -114,7 +117,19 @@ class TenantRuntimesTest {
       props.getTenants().put("cart", invalid);
 
       assertThatThrownBy(() ->
-        TenantRuntimes.create(props, app, transport, new StandardEnvironment(), identity, server, null, wheels, null)
+        TenantRuntimes.create(
+          props,
+          app,
+          transport,
+          new StandardEnvironment(),
+          identity,
+          server,
+          null,
+          wheels,
+          null,
+          new ManualScheduledExecutor(),
+          Runnable::run
+        )
       )
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("max-hot-keys");
@@ -151,7 +166,9 @@ class TenantRuntimesTest {
         server,
         null,
         wheels,
-        null
+        null,
+        new ManualScheduledExecutor(),
+        Runnable::run
       )
     ) {
       assertThat(runtimes.size()).isEqualTo(2);

@@ -287,17 +287,23 @@ key to the old node — the old lease survives and the key stays hot on a node t
 When the live lease belongs to a different incarnation than the batch, the batch runs verbatim so the
 HOT moves ownership first. Owner: `WorkerListener.applyDecisions`.
 
-**The ghost-COOL ring reconcile is lock-free-only.** The heartbeat listener reconciles the ring
-on membership changes. `isStaleCrossNodeCool` reconciles inline only in the lock-free pre-check,
-and only when the entry's owner is absent from the published ring, closing the race where a newly
-joined owner arrives before the rebuild. The in-compute re-check reads the same published
-snapshot and fails open when the owner is absent: moving `rebuildIfPossible` under the bin lock
-serialized every key hashing to that bin behind the health-view walk, so one unlucky concurrent
-COOL could stall unrelated reads and writes for the whole probe. The refusal reason is captured
-inside the entry compute, so one COOL performs one ownership probe and emits one ghost line even
-when a concurrent replacement made the outer snapshot stale. Owner:
-`HeatDirectory.isStaleCrossNodeCool`, `ConsistentHashRing.rebuildIfPossible`, the heartbeat
-listener.
+**The ghost-COOL ring reconcile runs unconditionally on cross-node COOL and checks `isOwner`.**
+On any cross-node COOL (`!owner.equals(sender)`), `reconcileRingForCrossNodeCool` calls the
+lock-free, allocation-free-when-unchanged `ring.rebuildIfPossible(healthView)` unconditionally in
+the lock-free pre-check (never inside the entry compute, where walking the health view would stall
+unrelated bin operations) so a `WARMING -> ACTIVE` transition of an already-present node is never
+missed. The in-compute re-check reads the published snapshot and captures the refusal reason so one
+COOL performs one ownership probe and emits one ghost line. `isStaleCrossNodeCool`
+uses `ConsistentHashRing.isOwner(key, ownerNode, healthView)`, returning `true` for any routable
+`WARMING` node encountered clockwise before the first routable `ACTIVE` node OR that first `ACTIVE`
+node itself. Failures prevented: during `N -> N+k` warm-up, checking only node presence missed
+state flips, and checking only the first warming node let an old owner's cross-node `COOL` revoke a
+newly activated Worker's live `HOT` lease when its `ACTIVE` heartbeat was delayed or dropped.
+Same-owner `COOL` still revokes normally so genuinely cold keys never leak zombie leases. Previous
+shape: checking `!nodes.contains(owner) || !nodes.contains(sender)` and
+`ownerNode.equals(ring.locateNode(key, healthView))`. Owner:
+`HeatDirectory.reconcileRingForCrossNodeCool`, `HeatDirectory.isStaleCrossNodeCool`,
+`ConsistentHashRing.isOwner`.
 
 ## Access counting
 

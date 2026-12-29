@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.sharding;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -26,6 +27,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Cluster-wide view of Worker health, maintained by consuming periodic
@@ -190,6 +192,7 @@ public class ClusterHealth implements HealthView {
   public void onHeartbeat(WorkerHeartbeatMessage hb) {
     boolean joined;
     boolean rejoined;
+    boolean activated;
     boolean invalidate;
     long previousEpoch;
     boolean startedDraining;
@@ -203,16 +206,20 @@ public class ClusterHealth implements HealthView {
       }
 
       if (record == null || hb.epoch() > record.epoch) {
-        records.put(hb.workerId(), new WorkerHealthRecord(hb.workerId(), hb.epoch(), now, hb.draining()));
+        records.put(hb.workerId(), new WorkerHealthRecord(hb.workerId(), hb.epoch(), now, hb.state()));
         previousEpoch = record == null ? UNKNOWN_EPOCH : record.epoch;
+        startedDraining = hb.state() == WorkerState.DRAINING;
         joined = record == null;
         rejoined = !joined;
-        startedDraining = hb.draining();
+        activated = false;
         invalidate = true;
       } else {
         boolean wasAlive = aliveAt(record, now);
-        startedDraining = !record.draining && hb.draining();
-        record.draining = hb.draining();
+        WorkerState previousState = record.state;
+        WorkerState nextState = hb.state().ordinal() > previousState.ordinal() ? hb.state() : previousState;
+        startedDraining = previousState != WorkerState.DRAINING && nextState == WorkerState.DRAINING;
+        activated = previousState == WorkerState.WARMING && nextState == WorkerState.ACTIVE;
+        record.state = nextState;
         record.onHeartbeatSample(now, heartbeatTimeoutMs);
         invalidate = wasAlive != aliveAt(record, now);
         previousEpoch = UNKNOWN_EPOCH;
@@ -229,11 +236,19 @@ public class ClusterHealth implements HealthView {
       invalidateHealthCache();
     }
     // Logged after the lock so a slow appender cannot delay heartbeats. The decision was
-    // made under the lock, which keeps join/re-join/draining logs exactly-once under races.
+    // made under the lock, which keeps lifecycle transition logs exactly-once under races.
     if (joined) {
-      log.info("Worker joined cluster: {} (epoch={})", hb.workerId(), hb.epoch());
+      log.info("Worker joined cluster: {} (epoch={}, state={})", hb.workerId(), hb.epoch(), hb.state());
     } else if (rejoined) {
-      log.info("Worker re-joined with new epoch: {} (epoch {} -> {})", hb.workerId(), previousEpoch, hb.epoch());
+      log.info(
+        "Worker re-joined with new epoch: {} (epoch {} -> {}, state={})",
+        hb.workerId(),
+        previousEpoch,
+        hb.epoch(),
+        hb.state()
+      );
+    } else if (activated) {
+      log.info("Worker activated after warm-up: {} (epoch={})", hb.workerId(), hb.epoch());
     }
     if (startedDraining) {
       log.info("Worker entering draining state: {} (epoch={})", hb.workerId(), hb.epoch());
@@ -263,8 +278,8 @@ public class ClusterHealth implements HealthView {
    *
    * <p>A Worker is considered alive while the time since its last heartbeat is below the effective
    * window — the static heartbeat timeout, or the adaptive per-Worker estimate when an adaptive floor
-   * is configured. A heartbeat is liveness evidence on its own: the Worker binds its port before the
-   * first frame can arrive, so there is no start-up state a peer has to wait out.
+   * is configured. A heartbeat is liveness evidence for any lifecycle state ({@code WARMING},
+   * {@code ACTIVE}, or {@code DRAINING}).
    *
    * <p>The cluster is healthy when the count of alive Workers is at least the
    * minimum threshold. When {@code minAliveWorkers} is not configured ({@code <= 0}),
@@ -481,10 +496,109 @@ public class ClusterHealth implements HealthView {
     return record != null && routableAt(record, now);
   }
 
+  /**
+   * Returns the set of Worker IDs that are currently alive and {@link WorkerState#ACTIVE}.
+   *
+   * @return a set of active Worker IDs, never {@code null}
+   */
+  @Override
+  public Set<String> getActiveWorkerIds() {
+    return workerIdsInState(WorkerState.ACTIVE);
+  }
+
+  /**
+   * Returns the set of Worker IDs that are currently alive and {@link WorkerState#WARMING}.
+   *
+   * @return a set of warming Worker IDs, never {@code null}
+   */
+  @Override
+  public Set<String> getWarmingWorkerIds() {
+    return workerIdsInState(WorkerState.WARMING);
+  }
+
+  private Set<String> workerIdsInState(WorkerState target) {
+    long now = TimeSource.monotonicMillis();
+    Set<String> matched = new HashSet<>(CollectionSizing.capacity(records.size()));
+    for (WorkerHealthRecord record : records.values()) {
+      if (aliveAt(record, now) && record.state == target) {
+        matched.add(record.workerId);
+      }
+    }
+    return matched;
+  }
+
+  @Override
+  public int warmingWorkerCount() {
+    return countAliveInState(WorkerState.WARMING);
+  }
+
+  @Override
+  public int drainingWorkerCount() {
+    return countAliveInState(WorkerState.DRAINING);
+  }
+
+  private int countAliveInState(WorkerState target) {
+    long now = TimeSource.monotonicMillis();
+    int count = 0;
+    for (WorkerHealthRecord record : records.values()) {
+      if (aliveAt(record, now) && record.state == target) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  @Override
+  public boolean matchesRoutableTopology(Set<String> active, Set<String> warming) {
+    long now = TimeSource.monotonicMillis();
+    int activeCount = 0;
+    int warmingCount = 0;
+    for (WorkerHealthRecord record : records.values()) {
+      if (!aliveAt(record, now)) {
+        continue;
+      }
+      WorkerState state = record.state;
+      if (state == WorkerState.ACTIVE) {
+        if (!active.contains(record.workerId)) {
+          return false;
+        }
+        activeCount++;
+      } else if (state == WorkerState.WARMING) {
+        if (!warming.contains(record.workerId)) {
+          return false;
+        }
+        warmingCount++;
+      }
+    }
+    return activeCount == active.size() && warmingCount == warming.size();
+  }
+
+  @Override
+  public @Nullable WorkerState stateOf(String workerId) {
+    WorkerHealthRecord record = records.get(workerId);
+    return record != null ? record.state : null;
+  }
+
+  @Override
+  public @Nullable WorkerState routableStateOf(String workerId, long now) {
+    WorkerHealthRecord record = records.get(workerId);
+    if (record == null || !aliveAt(record, now)) {
+      return null;
+    }
+    WorkerState state = record.state;
+    return state == WorkerState.DRAINING ? null : state;
+  }
+
+  @Override
+  public long routableEpochOf(String workerId, long now) {
+    WorkerHealthRecord record = records.get(workerId);
+    return record != null && routableAt(record, now) ? record.epoch : UNKNOWN_EPOCH;
+  }
+
   @Override
   public boolean isDraining(String workerId) {
     WorkerHealthRecord record = records.get(workerId);
-    return record != null && record.draining;
+    return record != null && record.state == WorkerState.DRAINING;
   }
 
   /**
@@ -551,7 +665,7 @@ public class ClusterHealth implements HealthView {
 
   /** Routing eligibility: alive inside the liveness window and not draining. */
   private boolean routableAt(WorkerHealthRecord record, long now) {
-    return aliveAt(record, now) && !record.draining;
+    return aliveAt(record, now) && record.state != WorkerState.DRAINING;
   }
 
   /**
@@ -579,8 +693,8 @@ public class ClusterHealth implements HealthView {
     public final String workerId;
     public final long epoch;
 
-    /** Whether the Worker reported itself as draining in this incarnation. */
-    volatile boolean draining;
+    /** Monotonic lifecycle state of this Worker incarnation. */
+    volatile WorkerState state;
 
     /**
      * The last alive-evidence instant on the monotonic axis. One volatile write publishes a new
@@ -607,20 +721,20 @@ public class ClusterHealth implements HealthView {
      * @param now      the monotonic instant of the heartbeat that created the record
      */
     public WorkerHealthRecord(String workerId, long epoch, long now) {
-      this(workerId, epoch, now, false);
+      this(workerId, epoch, now, WorkerState.ACTIVE);
     }
 
     /**
      * @param workerId the Worker node ID; immutable for the life of the record
      * @param epoch    the Worker's restart counter; immutable for the life of the record
      * @param now      the monotonic instant of the heartbeat that created the record
-     * @param draining whether the Worker is draining in this incarnation
+     * @param state    lifecycle state reported for this incarnation
      */
-    public WorkerHealthRecord(String workerId, long epoch, long now, boolean draining) {
+    public WorkerHealthRecord(String workerId, long epoch, long now, WorkerState state) {
       this.epoch = epoch;
       this.workerId = workerId;
       this.aliveState = now;
-      this.draining = draining;
+      this.state = state;
     }
 
     /** The last heartbeat arrival instant. */

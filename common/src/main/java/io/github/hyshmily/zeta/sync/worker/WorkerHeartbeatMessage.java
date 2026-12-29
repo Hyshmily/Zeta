@@ -39,17 +39,23 @@ import org.jspecify.annotations.Nullable;
  * @param workerId unique identifier of the originating Worker node; must not be {@code null}
  * @param epoch    Worker restart counter
  * @param appName  the sending application name, or {@code null} when the sender declares none
- * @param draining {@code true} when the Worker is shutting down and should stop receiving new routed traffic
+ * @param state    lifecycle state of the Worker incarnation; must not be {@code null}
  */
 @Internal
-public record WorkerHeartbeatMessage(long id, String workerId, long epoch, @Nullable String appName, boolean draining) {
-  /** Creates a non-draining heartbeat message. */
+public record WorkerHeartbeatMessage(
+  long id,
+  String workerId,
+  long epoch,
+  @Nullable String appName,
+  WorkerState state
+) {
+  /** Creates an {@link WorkerState#ACTIVE} heartbeat message. */
   public WorkerHeartbeatMessage(long id, String workerId, long epoch, @Nullable String appName) {
-    this(id, workerId, epoch, appName, false);
+    this(id, workerId, epoch, appName, WorkerState.ACTIVE);
   }
 
   /**
-   * Normalizes the identity and the optional tenant; a missing identity cannot be recorded.
+   * Normalizes the identity and the optional tenant; a missing identity or state cannot be recorded.
    *
    * <p>A negative epoch is rejected at the type, not only at the decoder: every same-node comparison
    * treats a higher epoch as the newer incarnation, so one negative record would outrank nothing
@@ -63,6 +69,7 @@ public record WorkerHeartbeatMessage(long id, String workerId, long epoch, @Null
     if (epoch < 0L) {
       throw new IllegalArgumentException("epoch must not be negative: " + epoch);
     }
+    Objects.requireNonNull(state, "state must not be null");
     appName = appName == null || appName.isBlank() ? null : appName;
   }
 }

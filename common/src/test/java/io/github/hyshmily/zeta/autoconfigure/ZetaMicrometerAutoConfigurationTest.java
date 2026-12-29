@@ -329,6 +329,8 @@ class ZetaMicrometerAutoConfigurationTest {
       assertGauge("zeta.refresh.permits.available", 3.0d);
       assertGauge("zeta.cluster.healthy", 1.0d);
       assertGauge("zeta.cluster.workers.alive", 1.0d);
+      assertGauge("zeta.cluster.workers.warming", 0.0d);
+      assertGauge("zeta.cluster.workers.draining", 0.0d);
       assertThat(health.aliveWorkerCount()).isEqualTo(health.getAliveWorkerIds().size());
       assertCounter("zeta.decision.cool.rejected", 0.0d);
       assertCounter("zeta.decision.epoch.regress.skipped", (double) skipsBefore);
@@ -337,11 +339,12 @@ class ZetaMicrometerAutoConfigurationTest {
       assertCounter("zeta.isolation.foreign.dropped", "plane", "sync", 0.0d);
       assertGauge("zeta.reporter.queue.depth", 0.0d);
       assertCounter("zeta.reporter.dropped", 0.0d);
+      assertCounter("zeta.reporter.dual.keys", 0.0d);
       assertCounter("zeta.reporter.publish.failed", 0.0d);
       assertGauge("zeta.reporter.pending.keys", 2.0d);
       assertCounter("zeta.reporter.queue.expired", "reason", "dead_worker", 0.0d);
       assertCounter("zeta.reporter.queue.expired", "reason", "stale", 0.0d);
-      assertThat(registry.getMeters()).hasSize(20);
+      assertThat(registry.getMeters()).hasSize(23);
       assertThat(registry.getMeters()).allSatisfy(meter -> {
         assertThat(meter.getId().getName()).doesNotEndWith(".total");
         assertThat(meter.getId().getDescription()).isNotBlank();

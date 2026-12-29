@@ -26,6 +26,7 @@ import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.local.SyncEntry;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -60,8 +61,10 @@ public final class WireCodec {
   private static final byte DECISION_WIRE_HOT = 1;
   private static final byte DECISION_WIRE_COOL = 2;
 
-  /** Bitmask flags carried in the trailing byte of heartbeat frames. */
-  private static final byte HEARTBEAT_FLAG_DRAINING = 1;
+  /** Mutually exclusive state codes carried in the trailing byte of heartbeat frames; independent of enum order. */
+  private static final byte WORKER_STATE_ACTIVE = 0;
+  private static final byte WORKER_STATE_DRAINING = 1;
+  private static final byte WORKER_STATE_WARMING = 2;
 
   /** Wire operation codes carried in sync frames; explicit values are independent of enum order. */
   private static final byte SYNC_WIRE_INVALIDATE = 1;
@@ -247,7 +250,7 @@ public final class WireCodec {
   /**
    * Encodes one heartbeat.
    *
-   * <p>Layout: {@code [tag][appName][messageId][epoch][workerId][flags]}.
+   * <p>Layout: {@code [tag][appName][messageId][epoch][workerId][state]}.
    *
    * @param message the heartbeat
    * @return the frame
@@ -265,13 +268,13 @@ public final class WireCodec {
     writer.writeLong(message.id());
     writer.writeLong(message.epoch());
     writer.writeString(message.workerId());
-    writer.writeByte(message.draining() ? HEARTBEAT_FLAG_DRAINING : (byte) 0);
+    writer.writeByte(workerStateWireCode(message.state()));
     return new WireFrame(writer.takeBytes());
   }
 
   /**
-   * Decodes one heartbeat. A heartbeat without a Worker identity, with a negative epoch, with
-   * unknown flag bits, or with trailing bytes is dropped.
+   * Decodes one heartbeat. A heartbeat without a Worker identity, with a negative epoch, with an
+   * unknown state code, or with trailing bytes is dropped.
    *
    * @param frame the heartbeat frame
    * @return the heartbeat, or {@code null} when the frame is invalid
@@ -282,12 +285,12 @@ public final class WireCodec {
     long id = reader.readLong();
     long epoch = reader.readLong();
     String workerId = reader.readString();
-    byte flags = reader.readByte();
+    WorkerState state = decodeWorkerState(reader.readByte());
     // A negative epoch is not an incarnation this or any Worker could have minted; letting it into
     // the health table would make every same-node comparison treat the record as the newest.
-    return workerId.isBlank() || epoch < 0L || (flags & ~HEARTBEAT_FLAG_DRAINING) != 0 || reader.remaining() != 0
+    return workerId.isBlank() || epoch < 0L || state == null || reader.remaining() != 0
       ? null
-      : new WorkerHeartbeatMessage(id, workerId, epoch, appName, (flags & HEARTBEAT_FLAG_DRAINING) != 0);
+      : new WorkerHeartbeatMessage(id, workerId, epoch, appName, state);
   }
 
   /**
@@ -813,6 +816,23 @@ public final class WireCodec {
       return null;
     }
     return new BatchSync(origin, originNodeId, entries, maxVersion);
+  }
+
+  private static byte workerStateWireCode(WorkerState state) {
+    return switch (state) {
+      case ACTIVE -> WORKER_STATE_ACTIVE;
+      case DRAINING -> WORKER_STATE_DRAINING;
+      case WARMING -> WORKER_STATE_WARMING;
+    };
+  }
+
+  private static @Nullable WorkerState decodeWorkerState(byte code) {
+    return switch (code) {
+      case WORKER_STATE_ACTIVE -> WorkerState.ACTIVE;
+      case WORKER_STATE_DRAINING -> WorkerState.DRAINING;
+      case WORKER_STATE_WARMING -> WorkerState.WARMING;
+      default -> null;
+    };
   }
 
   private static byte decisionWireCode(DecisionKind kind) {
