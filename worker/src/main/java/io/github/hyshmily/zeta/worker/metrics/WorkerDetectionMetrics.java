@@ -356,9 +356,17 @@ public class WorkerDetectionMetrics {
 
   /** Registers the Worker lifecycle state gauge ({@code 0=WARMING, 1=ACTIVE, 2=DRAINING}). */
   public void bindLifecycleState(Supplier<WorkerState> stateSupplier) {
-    Gauge.builder(METRIC_LIFECYCLE_STATE, stateSupplier, supplier -> supplier.get().ordinal())
+    Gauge.builder(
+      METRIC_LIFECYCLE_STATE,
+      stateSupplier,
+      supplier ->
+        switch (supplier.get()) {
+          case WARMING -> 0.0d;
+          case ACTIVE -> 1.0d;
+          case DRAINING -> 2.0d;
+        }
+    )
       .tag("app", appName)
-      .baseUnit("state")
       .description("Worker lifecycle state (0=WARMING, 1=ACTIVE, 2=DRAINING)")
       .strongReference(true)
       .register(registry);

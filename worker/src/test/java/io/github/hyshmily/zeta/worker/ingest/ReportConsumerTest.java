@@ -26,6 +26,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.reporting.ReportMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
@@ -90,8 +91,8 @@ class ReportConsumerTest {
     verify(pipeline).enabled();
     verify(pipeline).sliceIndex(anyLong());
     verify(pipeline).snapshotView();
-    verify(pipeline).onReport(eq(view), eq("k"), eq(1L), anyLong());
-    verify(pipeline, never()).onReport(eq(view), eq("x"), eq(1L), anyLong());
+    verify(pipeline).onReport(eq(view), eq("k"), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
+    verify(pipeline, never()).onReport(eq(view), eq("x"), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
     verifyNoMoreInteractions(pipeline);
   }
 
@@ -99,8 +100,8 @@ class ReportConsumerTest {
   void forwardsEveryWellFormedEntry() {
     consumer().onFrame(frame(EPOCH, Map.of("a", 1L, "b", 2L)));
     verify(pipeline).snapshotView();
-    verify(pipeline).onReport(eq(view), eq("a"), eq(1L), anyLong());
-    verify(pipeline).onReport(eq(view), eq("b"), eq(2L), anyLong());
+    verify(pipeline).onReport(eq(view), eq("a"), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
+    verify(pipeline).onReport(eq(view), eq("b"), eq(2L), anyLong(), eq(WorkerState.ACTIVE));
   }
 
   @Test
@@ -122,11 +123,11 @@ class ReportConsumerTest {
 
     consumer().onFrame(frame(EPOCH, counts));
 
-    verify(pipeline).onReport(eq(view), eq("ok"), eq(3L), anyLong());
-    verify(pipeline, never()).onReport(eq(view), eq(""), eq(1L), anyLong());
-    verify(pipeline, never()).onReport(eq(view), eq("   "), eq(1L), anyLong());
-    verify(pipeline, never()).onReport(eq(view), eq("zero"), eq(0L), anyLong());
-    verify(pipeline, never()).onReport(eq(view), eq("negative"), eq(-1L), anyLong());
+    verify(pipeline).onReport(eq(view), eq("ok"), eq(3L), anyLong(), eq(WorkerState.ACTIVE));
+    verify(pipeline, never()).onReport(eq(view), eq(""), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
+    verify(pipeline, never()).onReport(eq(view), eq("   "), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
+    verify(pipeline, never()).onReport(eq(view), eq("zero"), eq(0L), anyLong(), eq(WorkerState.ACTIVE));
+    verify(pipeline, never()).onReport(eq(view), eq("negative"), eq(-1L), anyLong(), eq(WorkerState.ACTIVE));
   }
 
   @Test
@@ -168,7 +169,13 @@ class ReportConsumerTest {
 
     assertThatThrownBy(() -> consumer().onFrame(frame)).isInstanceOf(RuntimeException.class);
     verify(pipeline, Mockito.atLeastOnce()).enabled();
-    verify(pipeline, never()).onReport(ArgumentMatchers.any(), ArgumentMatchers.anyString(), anyLong(), anyLong());
+    verify(pipeline, never()).onReport(
+      ArgumentMatchers.any(),
+      ArgumentMatchers.anyString(),
+      anyLong(),
+      anyLong(),
+      ArgumentMatchers.any()
+    );
     verifyNoMoreInteractions(pipeline);
   }
 
@@ -177,13 +184,13 @@ class ReportConsumerTest {
     lenient()
       .doThrow(new IllegalStateException("boom"))
       .when(pipeline)
-      .onReport(eq(view), eq("bad"), eq(1L), anyLong());
+      .onReport(eq(view), eq("bad"), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
     Map<String, Long> counts = new LinkedHashMap<>();
     counts.put("bad", 1L);
     counts.put("good", 2L);
 
     assertThatThrownBy(() -> consumer().onFrame(frame(EPOCH, counts))).isInstanceOf(IllegalStateException.class);
-    verify(pipeline, never()).onReport(eq(view), eq("good"), eq(2L), anyLong());
+    verify(pipeline, never()).onReport(eq(view), eq("good"), eq(2L), anyLong(), eq(WorkerState.ACTIVE));
   }
 
   private static WireFrame frame(long epoch, Map<String, Long> counts) {

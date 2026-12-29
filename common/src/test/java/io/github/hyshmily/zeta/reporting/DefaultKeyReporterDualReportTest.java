@@ -148,7 +148,7 @@ class DefaultKeyReporterDualReportTest {
 
       Await.until(() -> targets.size() >= 2, AWAIT_TIMEOUT);
       assertThat(targets).containsExactly("w1", "w1");
-      assertThat(reporter.routingStats().dualReportedKeys()).isEqualTo(1L);
+      assertThat(reporter.routingStats().dualReportedKeys()).isZero();
     } finally {
       releaseSink.countDown();
       reporter.stop();

@@ -101,10 +101,17 @@ public class DetectionPipeline {
   }
 
   /**
-   * Feeds one reported count as {@link WorkerState#ACTIVE} with the batch's precomputed window slice.
+   * Feeds one reported count as {@link WorkerState#ACTIVE} with the batch's precomputed window
+   * slice.
+   *
+   * <p>
+   * The caller owns the enablement gate: {@code ReportConsumer} calls this only while
+   * {@link #enabled()} is {@code true}, so the report path pays no second switch. The promotion
+   * instant is not the batch sample: {@link HotKeyRegistry#promote} reads the clock under its
+   * stripe lock, so a large batch or a pause during the walk cannot backdate an entry's lifetime.
    *
    * @param key      the cache key
-   * @param count    the positive access count
+   * @param count    the accesses reported for it; callers drop non-positive counts before this point
    * @param nowSlice the slice sampled once for the whole batch
    */
   public void onReport(String key, long count, long nowSlice) {
@@ -113,7 +120,8 @@ public class DetectionPipeline {
 
   /**
    * Feeds one reported count as {@link WorkerState#ACTIVE} against a batch-captured
-   * {@link RuleResolver.View} and precomputed window slice.
+   * {@link RuleResolver.View} and precomputed window slice, eliminating per-key volatile view reads
+   * and duplicate exact-rule lookups.
    */
   public void onReport(RuleResolver.View view, String key, long count, long nowSlice) {
     onReport(view, key, count, nowSlice, WorkerState.ACTIVE);
@@ -140,6 +148,8 @@ public class DetectionPipeline {
     boolean promoteAllowed = state == WorkerState.ACTIVE;
     if (!view.hasShareRules() && !view.hasSurgeRules()) {
       if (registry.isHot(key)) {
+        // The count still feeds the cool-down window; the sum is re-read under the key lock when
+        // the cooling check runs, so computing it here would only be discarded.
         detector.recordCountAtSlice(key, count, nowSlice);
         return;
       }
@@ -150,8 +160,11 @@ public class DetectionPipeline {
         return;
       }
       // The window sum never exceeds the batch that just entered it, so the maximum only repairs
-      // a refused admission at the tracked-key cap or a write older than the window.
+      // the two paths that drop the add: a refused admission at the tracked-key cap and a write
+      // that arrived after its slice had slid out of the window.
       long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, exact != null), count);
+      // Effective EXACT rules are indexed before the floor so a low EXACT threshold cannot pull
+      // every warm key into the match cache.
       RuleBinding binding = view.resolveIfEligible(key, sum, exact);
       if (binding != null) {
         promote(key, binding);
@@ -161,6 +174,7 @@ public class DetectionPipeline {
 
     RuleBinding binding = view.resolveBinding(key);
     if (binding.hasShare()) {
+      // Count every report (including already-hot and single-hit keys) in the rule's traffic total.
       binding.recordTraffic(nowSlice, count);
     }
     double baseline = binding.hasSurge() ? binding.recordSurge(key, nowSlice, count) : 0.0d;
@@ -184,16 +198,6 @@ public class DetectionPipeline {
     }
     binding.recordMatch();
     promote(key, binding);
-  }
-
-  /**
-   * Walks live windows above the current rule-set floor once after {@code WARMING -> ACTIVE} and
-   * promotes every eligible key without waiting for a follow-up report.
-   *
-   * @return the number of keys promoted during this sweep
-   */
-  public long promoteWarmKeys() {
-    return promoteWarmKeys(() -> true);
   }
 
   /**
@@ -244,12 +248,21 @@ public class DetectionPipeline {
     if (promoted == null) {
       return false;
     }
+    // From here the dispatcher owns delivery and returns the seat if the HOT is refused, dropped
+    // before it reaches the wire, or the submission itself fails (design decisions: decision
+    // delivery). The entry carries the key and version, so the decision needs no second map lookup.
     dispatcher.submit(promoted);
     return true;
   }
 
   /**
    * Periodic housekeeping: reclaim idle windows, then re-link overdue cool-down checks.
+   *
+   * <p>
+   * A rejected admission at the tracked-key cap arms the reclaimer's relief signal, so the next scan
+   * uses the detector's window-aligned idle boundary instead of the configured retention: a key is
+   * locked out for at most one sweep interval. The configured retention remains the explicit memory
+   * bound.
    *
    * @return the number of overdue cool-down checks the repair pass re-linked
    */

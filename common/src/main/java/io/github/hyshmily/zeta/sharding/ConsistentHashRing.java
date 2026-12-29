@@ -73,8 +73,13 @@ public class ConsistentHashRing {
   }
 
   /**
-   * Immutable ring snapshot published atomically so a full report flush routes every key against a
-   * single membership and lifecycle-state view without tearing.
+   * Immutable ring snapshot, held only behind an {@link AtomicReference} and always consumed
+   * field-wise so a full report flush routes every key against a single membership and
+   * lifecycle-state view without tearing.
+   *
+   * <p>A ring slot's physical node is {@code nodes[indexes[slot]]}: {@code indexes} stores the
+   * index rather than the node ID, so each slot costs one {@code int}
+   * (design decisions: topology).
    */
   @Internal
   public static final class RingSnapshot {
@@ -285,6 +290,10 @@ public class ConsistentHashRing {
   /** Current immutable ring snapshot, thread-safe via {@link AtomicReference}. */
   private final AtomicReference<RingSnapshot> currentState = new AtomicReference<>(EMPTY_SNAPSHOT);
 
+  /**
+   * The published snapshot. The reference starts at {@link #EMPTY_SNAPSHOT} and is only ever set to
+   * a non-null snapshot, so this never answers {@code null}.
+   */
   private RingSnapshot state() {
     RingSnapshot ring = currentState.get();
     return ring != null ? ring : EMPTY_SNAPSHOT;
@@ -292,7 +301,9 @@ public class ConsistentHashRing {
 
   /**
    * @param virtualNodeCount replicas per physical node
-   * @throws IllegalArgumentException when the count is not positive
+   * @throws IllegalArgumentException when the count is not positive: a ring with no virtual node
+   *                                  cannot route anything, and the failure belongs to the
+   *                                  configuration that produced it
    */
   public ConsistentHashRing(int virtualNodeCount) {
     if (virtualNodeCount <= 0) {
@@ -303,6 +314,10 @@ public class ConsistentHashRing {
 
   /**
    * Atomically replaces the ring with one built from the given {@code ACTIVE} nodes.
+   *
+   * <p>Uses the same monitor as {@link #reconcile(HealthView)}: the two entry points both publish a
+   * whole snapshot, and without a shared monitor a background reconcile could overwrite a caller's
+   * explicit rebuild (or vice versa) with a set the other never saw.
    *
    * @param liveNodes the set of active physical node IDs; must not be {@code null}
    */
@@ -369,24 +384,39 @@ public class ConsistentHashRing {
       return reused;
     }
 
-    // Sorted iteration ensures deterministic collision winners across independent instances.
+    // Sorted iteration: when two physical nodes hash to the same ring slot, the lower node
+    // index owns it. Without a total order two instances holding the same node set could
+    // pick different owners for the colliding slot and route the same key to different
+    // Workers.
     String[] nodes = live.stream().sorted().toArray(String[]::new);
     int slots = Math.multiplyExact(nodes.length, virtualNodeCount);
 
+    // 1. Place every virtual node. Each vnode is mixed integer arithmetic — no per-vnode
+    // String, no TreeMap entry — and the (hash, nodeIdx) pairs are packed into one long[]
+    // that the sort below orders and deduplicates in the same pass.
     long[] packed = new long[slots];
     int placed = 0;
     for (int node = 0; node < nodes.length; node++) {
       long base = Hashes.mix64(nodes[node]);
       for (int i = 0; i < virtualNodeCount; i++) {
-        // Stable per-node seed: virtual positions depend solely on nodeId and vnode index.
+        // Stable per-node seed: a node's virtual positions depend only on its own ID and
+        // the vnode index, so adding or removing another node never shifts them. The 64-bit
+        // base keeps two IDs that collide in String.hashCode from sharing their whole set; the
+        // golden-ratio stride separates the virtual positions of one node.
         long mixed = Hashes.mix64(base + i * 0x9E3779B97F4A7C15L);
         int hash = Long.hashCode(mixed);
         packed[placed++] = ((long) hash << 32) | (node & 0xFFFFFFFFL);
       }
     }
 
+    // 2. Sort the packed pairs. The high 32 bits are the signed hash, so long ordering
+    // matches Arrays.binarySearch(int[]); within one hash, the low 32 bits order node
+    // indexes ascending, which is what makes the collision winner deterministic.
     Arrays.sort(packed);
 
+    // 3. Drop duplicate hashes. A 32-bit placement space collides at large cluster sizes;
+    // the first entry of each equal-hash run wins, so the lexicographically smaller node
+    // keeps the slot and a node's virtual positions depend only on its own ID.
     int unique = 1;
     for (int i = 1; i < packed.length; i++) {
       if ((int) (packed[i] >> 32) != (int) (packed[i - 1] >> 32)) {
@@ -610,7 +640,11 @@ public class ConsistentHashRing {
    * Reconciles the ring against {@code healthView}'s {@code (ACTIVE, WARMING)} topology and returns
    * the immutable {@link RingSnapshot} representing that topology.
    *
-   * <p>The unchanged-topology fast path is lock-free and allocation-free.
+   * <p>The unchanged-set fast path is lock-free and allocation-free: the health view compares its
+   * routable records against the published snapshot without materialising a set, so a report flush
+   * or a COOL probe that finds no membership change neither allocates nor serialises on the rebuild
+   * lock. Only a real change enters the monitor and re-checks against the snapshot another writer
+   * may have published.
    */
   public RingSnapshot reconcile(HealthView healthView) {
     RingSnapshot ring = state();
@@ -622,6 +656,10 @@ public class ConsistentHashRing {
     RingSnapshot previous;
     synchronized (this) {
       ring = state();
+      // Always re-read under the monitor: another caller may have published a newer topology
+      // between the lock-free probe and this point. Publishing the pre-lock sample would
+      // overwrite that newer snapshot with an older membership, and returning it would skip a
+      // membership change the health view already observed.
       Set<String> active = healthView.getActiveWorkerIds();
       Set<String> warming = healthView.getWarmingWorkerIds();
       if (ring.active.equals(active) && ring.warmingNodes.equals(warming)) {
@@ -630,6 +668,8 @@ public class ConsistentHashRing {
       rebuilt = applyRebuild(active, warming);
       previous = ring;
     }
+    // Logged outside the monitor: the rebuild log is per membership change, and a blocking appender
+    // must not hold the lock every routed key's refresh takes.
     log.info(
       "Ring rebuilt: {} -> {} workers (active={}, warming={}) [{}]",
       previous.live.size(),
@@ -682,6 +722,15 @@ public class ConsistentHashRing {
     return slot == hashes.length ? 0 : slot;
   }
 
+  /**
+   * Compute a 32-bit ring position for the given key. The full string is hashed with the 64-bit
+   * FNV-1a seed and then folded to 32 bits, so two keys that collide in
+   * {@link String#hashCode()} still land on different ring positions; a cached 32-bit hash would
+   * hand both to the same Worker for the whole life of the ring.
+   *
+   * @param key the string to hash; must not be {@code null}
+   * @return the hash value (may be negative)
+   */
   private static int hash(String key) {
     return Long.hashCode(Hashes.mix64(key));
   }

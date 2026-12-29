@@ -42,7 +42,6 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /** Pins {@link WorkerLifecycle} lazy arming, heartbeat-before-promotion ordering, draining cancellation, and warm promotion. */
@@ -54,14 +53,14 @@ class WorkerLifecycleTest {
   @Test
   void rejectsNegativeWarmupDuration() {
     assertThatThrownBy(() ->
-      new WorkerLifecycle("app", -1L, new ManualScheduledExecutor(), Runnable::run, () -> {}, () -> {})
+      new WorkerLifecycle("app", -1L, new ManualScheduledExecutor(), Runnable::run, state -> {}, ignored -> {})
     ).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
   void zeroDurationStartsActiveAndIgnoresArmWarmup() {
     ManualScheduledExecutor control = new ManualScheduledExecutor();
-    WorkerLifecycle lifecycle = new WorkerLifecycle("app", 0L, control, Runnable::run, () -> {}, () -> {});
+    WorkerLifecycle lifecycle = new WorkerLifecycle("app", 0L, control, Runnable::run, state -> {}, ignored -> {});
 
     assertThat(lifecycle.state()).isEqualTo(WorkerState.ACTIVE);
     assertThat(lifecycle.isActive()).isTrue();
@@ -77,19 +76,14 @@ class WorkerLifecycleTest {
     ManualScheduledExecutor control = new ManualScheduledExecutor();
     RecordingExecutor activation = RecordingExecutor.manual();
     List<String> events = new ArrayList<>();
-    AtomicReference<WorkerLifecycle> ref = new AtomicReference<>();
     WorkerLifecycle lifecycle = new WorkerLifecycle(
       "orders",
       2_000L,
       control,
       activation,
-      () -> {
-        WorkerLifecycle lc = ref.get();
-        events.add("heartbeat:" + lc.state() + ":promote=" + lc.isPromoteEnabled());
-      },
-      () -> events.add("promoteWarmKeys")
+      state -> events.add("heartbeat:" + state),
+      keepPromoting -> events.add("promoteWarmKeys:" + keepPromoting.getAsBoolean())
     );
-    ref.set(lifecycle);
     lifecycle.onActivated(() -> events.add("hook"));
 
     assertThat(lifecycle.state()).isEqualTo(WorkerState.WARMING);
@@ -108,11 +102,11 @@ class WorkerLifecycleTest {
     assertThat(lifecycle.state()).isEqualTo(WorkerState.ACTIVE);
     assertThat(lifecycle.isPromoteEnabled()).isTrue();
     assertThat(lifecycle.warmupRemainingMs()).isZero();
-    // Heartbeat(ACTIVE) MUST run while promoteEnabled is still false; activation work is offloaded.
-    assertThat(events).containsExactly("heartbeat:ACTIVE:promote=false");
+    // Heartbeat(ACTIVE) MUST be emitted before activation work runs; activation work is offloaded.
+    assertThat(events).containsExactly("heartbeat:ACTIVE");
 
     activation.runAll();
-    assertThat(events).containsExactly("heartbeat:ACTIVE:promote=false", "promoteWarmKeys", "hook");
+    assertThat(events).containsExactly("heartbeat:ACTIVE", "promoteWarmKeys:true", "hook");
   }
 
   @Test
@@ -127,8 +121,8 @@ class WorkerLifecycleTest {
       5_000L,
       control,
       activation,
-      heartbeats::incrementAndGet,
-      () -> promoted.set(true)
+      state -> heartbeats.incrementAndGet(),
+      ignored -> promoted.set(true)
     );
     lifecycle.onActivated(() -> hooked.set(true));
 
@@ -153,8 +147,8 @@ class WorkerLifecycleTest {
       1_000L,
       control,
       activation,
-      () -> {},
-      () -> promoted.set(true)
+      state -> {},
+      ignored -> promoted.set(true)
     );
     racing.onActivated(() -> hooked.set(true));
     racing.armWarmup();
@@ -168,7 +162,14 @@ class WorkerLifecycleTest {
   @Test
   void closeCancelsPendingWarmupTimerWithoutEnablingPromotions() {
     ManualScheduledExecutor control = new ManualScheduledExecutor();
-    WorkerLifecycle lifecycle = new WorkerLifecycle("orders", 5_000L, control, Runnable::run, () -> {}, () -> {});
+    WorkerLifecycle lifecycle = new WorkerLifecycle(
+      "orders",
+      5_000L,
+      control,
+      Runnable::run,
+      state -> {},
+      ignored -> {}
+    );
     lifecycle.armWarmup();
     assertThat(control.pendingCount()).isEqualTo(1);
 
@@ -225,7 +226,7 @@ class WorkerLifecycleTest {
     assertThat(detector.rejectedNewKeys()).isGreaterThanOrEqualTo(1L);
 
     // Activating promotes only warm eligible keys and records match counters.
-    long promoted = pipeline.promoteWarmKeys();
+    long promoted = pipeline.promoteWarmKeys(() -> true);
     assertThat(promoted).isEqualTo(1L);
     assertThat(sent).containsExactly("hot:1");
     assertThat(registry.isHot("hot:1")).isTrue();

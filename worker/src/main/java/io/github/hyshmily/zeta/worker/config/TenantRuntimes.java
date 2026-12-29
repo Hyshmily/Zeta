@@ -270,7 +270,9 @@ public final class TenantRuntimes implements AutoCloseable {
     GrpcWorkerServer server,
     @Nullable FrameSender customFrameSender,
     CoolingWheels wheels,
-    @Nullable MeterRegistry meterRegistry
+    @Nullable MeterRegistry meterRegistry,
+    ScheduledExecutorService controlScheduler,
+    Executor activationExecutor
   ) {
     return create(
       resolveStartup(properties, appProperties, transportProperties, environment),
@@ -279,21 +281,10 @@ public final class TenantRuntimes implements AutoCloseable {
       server,
       customFrameSender,
       wheels,
-      meterRegistry
+      meterRegistry,
+      controlScheduler,
+      activationExecutor
     );
-  }
-
-  /** Creates every {@link TenantRuntime} from a pre-resolved {@link StartupPlan} without warm-up schedulers. */
-  public static TenantRuntimes create(
-    StartupPlan plan,
-    TransportProperties transportProperties,
-    WorkerIdentity identity,
-    GrpcWorkerServer server,
-    @Nullable FrameSender customFrameSender,
-    CoolingWheels wheels,
-    @Nullable MeterRegistry meterRegistry
-  ) {
-    return create(plan, transportProperties, identity, server, customFrameSender, wheels, meterRegistry, null, null);
   }
 
   /**
@@ -308,8 +299,8 @@ public final class TenantRuntimes implements AutoCloseable {
     @Nullable FrameSender customFrameSender,
     CoolingWheels wheels,
     @Nullable MeterRegistry meterRegistry,
-    @Nullable ScheduledExecutorService controlScheduler,
-    @Nullable Executor activationExecutor
+    ScheduledExecutorService controlScheduler,
+    Executor activationExecutor
   ) {
     if (plan.multiTenant() && customFrameSender != null) {
       throw new IllegalStateException("Custom FrameSender override is not supported in multi-tenant mode");

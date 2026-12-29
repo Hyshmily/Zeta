@@ -256,7 +256,13 @@ public class WorkerAutoConfiguration {
         new WorkerScheduling.Task(dataPlaneScheduler, () -> runSweep(runtime), sweepInterval, sweepInterval, false)
       );
       tasks.add(
-        new WorkerScheduling.Task(controlScheduler, runtime.heartbeat()::sendHeartbeat, 0L, heartbeatInterval, true)
+        new WorkerScheduling.Task(
+          controlScheduler,
+          () -> runtime.heartbeat().sendHeartbeat(runtime.lifecycle().state()),
+          0L,
+          heartbeatInterval,
+          true
+        )
       );
     }
     return new WorkerScheduling(tasks);
@@ -630,7 +636,7 @@ public class WorkerAutoConfiguration {
             tenant -> {
               TenantRuntime runtime = runtimes.require(tenant);
               runtime.lifecycle().armWarmup();
-              return runtime.heartbeat().heartbeatFrame();
+              return runtime.heartbeat().heartbeatFrame(runtime.lifecycle().state());
             },
             (tenant, sender) -> runtimes.require(tenant).dispatcher().submitSnapshot(sender)
           );

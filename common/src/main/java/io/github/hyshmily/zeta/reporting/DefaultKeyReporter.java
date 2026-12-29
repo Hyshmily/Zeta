@@ -514,7 +514,8 @@ public class DefaultKeyReporter implements KeyReporter {
       counts,
       n,
       TimeSource.monotonicMillis(),
-      deadlineNanos
+      deadlineNanos,
+      false
     );
   }
 
@@ -549,7 +550,8 @@ public class DefaultKeyReporter implements KeyReporter {
       validCounts,
       size,
       TimeSource.monotonicMillis(),
-      deadlineNanos
+      deadlineNanos,
+      false
     );
   }
 
@@ -577,9 +579,6 @@ public class DefaultKeyReporter implements KeyReporter {
         continue;
       }
       boolean nonBlockingWarming = admission.dualReport() && admission.warming()[i];
-      if (nonBlockingWarming) {
-        dualReportedCounter.addAndGet(bucket.size);
-      }
       enqueueTarget(
         admission.targets()[i],
         admission.epochs()[i],
@@ -589,7 +588,8 @@ public class DefaultKeyReporter implements KeyReporter {
         bucket.counts,
         bucket.size,
         enqueuedAt,
-        nonBlockingWarming ? 0L : deadlineNanos
+        nonBlockingWarming ? 0L : deadlineNanos,
+        nonBlockingWarming
       );
     }
   }
@@ -603,7 +603,8 @@ public class DefaultKeyReporter implements KeyReporter {
     long[] counts,
     int totalSize,
     long enqueuedAt,
-    long deadlineNanos
+    long deadlineNanos,
+    boolean dualReport
   ) {
     boolean hasBudget = deadlineNanos != 0L;
     // A frame may declare neither more entries than the wire's decoder accepts nor more bytes
@@ -624,7 +625,11 @@ public class DefaultKeyReporter implements KeyReporter {
       );
       offset += size;
       long remainingNanos = hasBudget ? Math.max(0L, deadlineNanos - System.nanoTime()) : 0L;
-      if (!current.enqueue(batch, remainingNanos)) {
+      if (current.enqueue(batch, remainingNanos)) {
+        if (dualReport) {
+          dualReportedCounter.addAndGet(size);
+        }
+      } else {
         long dropped = droppedCounter.addAndGet(size);
         log.debug(
           "report queue full, dropped target={} keys={}, depth={}/{}, cumulativeDrops={}",

@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.worker.config;
 
-import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.grpc.worker.SessionRegistry;
@@ -41,16 +40,9 @@ import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
 import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.util.Collection;
-import java.util.List;
-import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -128,15 +120,15 @@ public final class TenantRuntime {
     FrameSender sender,
     CoolingWheels wheels,
     @Nullable MeterRegistry meterRegistry,
-    @Nullable ScheduledExecutorService controlScheduler,
-    @Nullable Executor activationExecutor,
+    ScheduledExecutorService controlScheduler,
+    Executor activationExecutor,
     boolean checkServerSessionsOnActivation
   ) {
     String appName = plan.tenant();
     DetectionSettings settings = plan.settings();
     RuleSet ruleSet = settings.ruleSet();
     WindowGeometry window = settings.window();
-    long effectiveWarmupMs = controlScheduler != null && activationExecutor != null ? settings.warmupDurationMs() : 0L;
+    long warmupMs = settings.warmupDurationMs();
     log.info(
       "Worker tenant '{}': enabled={}, window={}ms/{} (slice {}ms), warmupMs={}, maxTrackedKeys={}, maxHotKeys={}, rules={}, rulesHash={}, minHotCount={}",
       appName,
@@ -144,7 +136,7 @@ public final class TenantRuntime {
       window.windowMs(),
       window.alignedSlices(),
       window.sliceMs(),
-      effectiveWarmupMs,
+      warmupMs,
       settings.maxTrackedKeys(),
       settings.maxHotKeys(),
       ruleSet.rules().size(),
@@ -215,29 +207,20 @@ public final class TenantRuntime {
       settings.enabled()
     );
     SessionRegistry sessions = server.sessions(appName);
-    WorkerState initialState = effectiveWarmupMs == 0L ? WorkerState.ACTIVE : WorkerState.WARMING;
-    AtomicReference<@Nullable WorkerLifecycle> lifecycleRef = new AtomicReference<>();
-    WorkerHeartbeatProducer heartbeat = new WorkerHeartbeatProducer(sender, identity, appName, () -> {
-      WorkerLifecycle current = lifecycleRef.get();
-      return current != null ? current.state() : initialState;
-    });
+    WorkerHeartbeatProducer heartbeat = new WorkerHeartbeatProducer(sender, identity, appName);
     BooleanSupplier hasReceivers = checkServerSessionsOnActivation ? () -> sessions.size() > 0 : () -> true;
-    ScheduledExecutorService lifecycleControl = controlScheduler != null ? controlScheduler : NoOpScheduler.INSTANCE;
-    Executor lifecycleActivation = activationExecutor != null ? activationExecutor : Runnable::run;
     WorkerLifecycle lifecycle = new WorkerLifecycle(
       appName,
-      effectiveWarmupMs,
-      lifecycleControl,
-      lifecycleActivation,
+      warmupMs,
+      controlScheduler,
+      activationExecutor,
       heartbeat::sendHeartbeat,
-      () -> {
-        WorkerLifecycle current = lifecycleRef.get();
-        if (current != null && hasReceivers.getAsBoolean()) {
-          metrics.countWarmupPromoted(pipeline.promoteWarmKeys(current::isPromoteEnabled));
+      keepPromoting -> {
+        if (hasReceivers.getAsBoolean()) {
+          metrics.countWarmupPromoted(pipeline.promoteWarmKeys(keepPromoting));
         }
       }
     );
-    lifecycleRef.set(lifecycle);
     ReportConsumer reportConsumer = new ReportConsumer(
       pipeline,
       identity.epoch(),
@@ -378,94 +361,5 @@ public final class TenantRuntime {
 
   public byte[] tenantField() {
     return tenantField;
-  }
-
-  /** Placeholder scheduler used only when warm-up is disabled; spawns no threads and rejects scheduling. */
-  private static final class NoOpScheduler implements ScheduledExecutorService {
-
-    static final ScheduledExecutorService INSTANCE = new NoOpScheduler();
-
-    @Override
-    public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public <V> ScheduledFuture<V> schedule(Callable<V> callable, long delay, TimeUnit unit) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public ScheduledFuture<?> scheduleAtFixedRate(Runnable command, long initialDelay, long period, TimeUnit unit) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public void shutdown() {}
-
-    @Override
-    public List<Runnable> shutdownNow() {
-      return List.of();
-    }
-
-    @Override
-    public boolean isShutdown() {
-      return true;
-    }
-
-    @Override
-    public boolean isTerminated() {
-      return true;
-    }
-
-    @Override
-    public boolean awaitTermination(long timeout, TimeUnit unit) {
-      return true;
-    }
-
-    @Override
-    public <T> Future<T> submit(Callable<T> task) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public <T> Future<T> submit(Runnable task, T result) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public Future<?> submit(Runnable task) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public <T> T invokeAny(Collection<? extends Callable<T>> tasks) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public <T> T invokeAny(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
-
-    @Override
-    public void execute(Runnable command) {
-      throw new UnsupportedOperationException("Warm-up scheduler is not configured");
-    }
   }
 }

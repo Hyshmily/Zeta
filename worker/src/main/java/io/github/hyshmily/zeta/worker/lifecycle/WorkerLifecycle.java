@@ -26,6 +26,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -47,11 +49,11 @@ import org.jspecify.annotations.Nullable;
 public final class WorkerLifecycle implements AutoCloseable {
 
   private final CopyOnWriteArrayList<Runnable> activatedHooks = new CopyOnWriteArrayList<>();
+  private final Consumer<BooleanSupplier> promoteWarmKeys;
   private final ScheduledExecutorService controlScheduler;
+  private final Consumer<WorkerState> emitHeartbeat;
   private final Object transitionLock = new Object();
   private final Executor activationExecutor;
-  private final Runnable promoteWarmKeys;
-  private final Runnable emitHeartbeat;
   private final long warmupDurationMs;
   private final String appName;
 
@@ -75,16 +77,16 @@ public final class WorkerLifecycle implements AutoCloseable {
    * @param warmupDurationMs   warm-up duration in milliseconds ({@code 0} starts directly in {@code ACTIVE})
    * @param controlScheduler   scheduler running the warm-up completion timer
    * @param activationExecutor off-control executor running warm-key promotion and activation hooks
-   * @param emitHeartbeat      non-blocking callback enqueuing a heartbeat carrying {@link #state()}
-   * @param promoteWarmKeys    post-activation sweep promoting already-warm keys
+   * @param emitHeartbeat      non-blocking callback enqueuing a heartbeat carrying the transition state
+   * @param promoteWarmKeys    post-activation sweep promoting already-warm keys while the guard holds
    */
   public WorkerLifecycle(
     String appName,
     long warmupDurationMs,
     ScheduledExecutorService controlScheduler,
     Executor activationExecutor,
-    Runnable emitHeartbeat,
-    Runnable promoteWarmKeys
+    Consumer<WorkerState> emitHeartbeat,
+    Consumer<BooleanSupplier> promoteWarmKeys
   ) {
     if (warmupDurationMs < 0L) {
       throw new IllegalArgumentException("warmupDurationMs must be >= 0, got " + warmupDurationMs);
@@ -182,7 +184,7 @@ public final class WorkerLifecycle implements AutoCloseable {
       state = WorkerState.DRAINING;
       warmupEndsAtMonoMs = 0L;
       cancelWarmupFuture();
-      emitHeartbeatSafely();
+      emitHeartbeatSafely(WorkerState.DRAINING);
     }
     log.info("Worker entered DRAINING state for tenant '{}'", appName);
   }
@@ -211,7 +213,7 @@ public final class WorkerLifecycle implements AutoCloseable {
       warmupEndsAtMonoMs = 0L;
       state = WorkerState.ACTIVE;
       // Enqueue Heartbeat(ACTIVE) before enabling promotions so HOT cannot overtake it on any shard FIFO.
-      emitHeartbeatSafely();
+      emitHeartbeatSafely(WorkerState.ACTIVE);
       promoteEnabled = true;
     }
     log.info("Worker warm-up completed for tenant '{}'; state=ACTIVE", appName);
@@ -227,7 +229,7 @@ public final class WorkerLifecycle implements AutoCloseable {
       return;
     }
     try {
-      promoteWarmKeys.run();
+      promoteWarmKeys.accept(this::isPromoteEnabled);
     } catch (RuntimeException e) {
       log.error("Warm-key promotion failed for tenant '{}'", appName, e);
     }
@@ -243,9 +245,9 @@ public final class WorkerLifecycle implements AutoCloseable {
     }
   }
 
-  private void emitHeartbeatSafely() {
+  private void emitHeartbeatSafely(WorkerState transitionState) {
     try {
-      emitHeartbeat.run();
+      emitHeartbeat.accept(transitionState);
     } catch (RuntimeException e) {
       log.warn("Lifecycle transition heartbeat failed for tenant '{}'", appName, e);
     }

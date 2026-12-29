@@ -15,7 +15,6 @@
  */
 package io.github.hyshmily.zeta.it.testkit;
 
-import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
@@ -164,27 +163,19 @@ public final class E2EWorker implements AutoCloseable {
     this.heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(
       new ZetaThreadFactory("zeta-e2e-worker-heartbeat")
     );
-    java.util.concurrent.atomic.AtomicReference<WorkerLifecycle> lifecycleRef =
-      new java.util.concurrent.atomic.AtomicReference<>();
-    WorkerState initialState = spec.warmupDurationMs == 0L ? WorkerState.ACTIVE : WorkerState.WARMING;
-    this.heartbeatProducer = new WorkerHeartbeatProducer(server::broadcast, identity, spec.appName, () -> {
-      WorkerLifecycle current = lifecycleRef.get();
-      return current != null ? current.state() : initialState;
-    });
+    this.heartbeatProducer = new WorkerHeartbeatProducer(server::broadcast, identity, spec.appName);
     this.lifecycle = new WorkerLifecycle(
       spec.appName,
       spec.warmupDurationMs,
       heartbeatScheduler,
       callExecutor,
       heartbeatProducer::sendHeartbeat,
-      () -> {
-        WorkerLifecycle current = lifecycleRef.get();
-        if (current != null && server.sessions().size() > 0) {
-          metrics.countWarmupPromoted(pipeline.promoteWarmKeys(current::isPromoteEnabled));
+      keepPromoting -> {
+        if (server.sessions().size() > 0) {
+          metrics.countWarmupPromoted(pipeline.promoteWarmKeys(keepPromoting));
         }
       }
     );
-    lifecycleRef.set(this.lifecycle);
     this.metrics.bindLifecycleState(this.lifecycle::state);
     this.consumer = new ReportConsumer(pipeline, identity.epoch(), metrics, spec.appName, null, this.lifecycle);
     this.snapshotPublisher = new HotSnapshotPublisher(
@@ -206,7 +197,7 @@ public final class E2EWorker implements AutoCloseable {
     dispatcher.setSnapshotPublisher(snapshotPublisher::publishAll);
     server.onSessionOpened(() -> {
       lifecycle.armWarmup();
-      return heartbeatProducer.heartbeatFrame();
+      return heartbeatProducer.heartbeatFrame(lifecycle.state());
     }, dispatcher::submitSnapshot);
   }
 
@@ -245,7 +236,7 @@ public final class E2EWorker implements AutoCloseable {
 
   /** Broadcasts a heartbeat carrying this Worker's node id and epoch to all connected sessions. */
   public void sendHeartbeat() {
-    heartbeatProducer.sendHeartbeat();
+    heartbeatProducer.sendHeartbeat(lifecycle.state());
   }
 
   /** Returns the cumulative count for a Micrometer counter name, or {@code 0} when unregistered. */

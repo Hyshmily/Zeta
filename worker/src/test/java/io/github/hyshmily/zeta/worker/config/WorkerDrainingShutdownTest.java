@@ -29,7 +29,6 @@ import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import io.github.hyshmily.zeta.worker.testkit.RecordingMembershipSink;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -46,29 +45,22 @@ class WorkerDrainingShutdownTest {
   void marksHeartbeatDrainingAfterRefusingTrafficAndBeforePause() {
     List<String> events = new ArrayList<>();
     RecordingMembershipSink sink = new RecordingMembershipSink();
-    AtomicReference<WorkerLifecycle> lifecycleRef = new AtomicReference<>();
-    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      sink,
-      new WorkerIdentity("worker-d", 9L),
-      "orders",
-      () -> lifecycleRef.get().state()
-    );
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(sink, new WorkerIdentity("worker-d", 9L), "orders");
     WorkerLifecycle lifecycle = new WorkerLifecycle(
       "orders",
       0L,
       new ManualScheduledExecutor(),
       Runnable::run,
       producer::sendHeartbeat,
-      () -> {}
+      ignored -> {}
     );
-    lifecycleRef.set(lifecycle);
     ApplicationEventPublisher publisher = event -> {
       if (event instanceof AvailabilityChangeEvent<?> change) {
         events.add("state:" + change.getState());
       }
     };
 
-    producer.sendHeartbeat();
+    producer.sendHeartbeat(lifecycle.state());
     assertThat(sink.sent().get(0).state()).isEqualTo(WorkerState.ACTIVE);
 
     WorkerGracefulShutdown shutdown = new WorkerGracefulShutdown(
@@ -90,6 +82,8 @@ class WorkerDrainingShutdownTest {
     assertThat(drainingMsg.workerId()).isEqualTo("worker-d");
     assertThat(drainingMsg.epoch()).isEqualTo(9L);
     assertThat(drainingMsg.appName()).isEqualTo("orders");
-    assertThat(WireCodec.decodeHeartbeat(producer.heartbeatFrame()).state()).isEqualTo(WorkerState.DRAINING);
+    assertThat(WireCodec.decodeHeartbeat(producer.heartbeatFrame(lifecycle.state())).state()).isEqualTo(
+      WorkerState.DRAINING
+    );
   }
 }
