@@ -209,10 +209,16 @@ class ZetaWorkerEndpointTest {
       .containsEntry("appName", "order");
     assertThat((Map<String, Object>) summary.get("sessions")).containsOnlyKeys("active", "opened", "dropped");
     assertThat((Map<String, Object>) summary.get("detection"))
-      .containsOnlyKeys("window", "minHotCount", "rulesHash", "rulesReloads", "rulesFile")
+      .containsOnlyKeys("window", "minHotCount", "rulesHash", "rulesReloads", "rulesFile", "runtimeOverride")
       .containsEntry("window", "992ms/16")
       .containsEntry("rulesReloads", 0L)
-      .containsEntry("rulesFile", source.toString());
+      .containsEntry("rulesFile", source.toString())
+      .containsEntry("runtimeOverride", false);
+    assertThat((Map<String, Object>) summary.get("shadow"))
+      .containsEntry("rules", 0)
+      .containsEntry("active", 0)
+      .containsEntry("capacity", 0)
+      .containsEntry("rejected", 0L);
     assertThat((Map<String, Object>) summary.get("detector"))
       .containsEntry("activeWindows", 4321)
       .containsEntry("rejectedNewKeys", 7L)

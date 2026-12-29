@@ -100,6 +100,18 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_RULE_ABORTS = "zeta.worker.rule.aborts";
   /** Gauge tagged {@code rule}: rule-level traffic total in the active sliding window (share-gated rules). */
   public static final String METRIC_RULE_WINDOW_TOTAL = "zeta.worker.rule.window.total";
+  /** Gauge tagged {@code rule}: shadow-hot keys bound to a shadow rule. */
+  public static final String METRIC_SHADOW_ACTIVE = "zeta.worker.shadow.active";
+  /** FunctionCounter tagged {@code rule}: reports clearing a shadow rule's promotion threshold. */
+  public static final String METRIC_SHADOW_MATCHED = "zeta.worker.shadow.matched";
+  /** FunctionCounter tagged {@code rule}: shadow promotions per shadow rule. */
+  public static final String METRIC_SHADOW_PROMOTED = "zeta.worker.shadow.promoted";
+  /** FunctionCounter tagged {@code rule}: shadow cool-downs per shadow rule. */
+  public static final String METRIC_SHADOW_COOLED = "zeta.worker.shadow.cooled";
+  /** Gauge tagged {@code rule}: shadow rule-level traffic total in the active sliding window. */
+  public static final String METRIC_SHADOW_WINDOW_TOTAL = "zeta.worker.shadow.window.total";
+  /** FunctionCounter: shadow promotions refused because every shadow seat was taken. */
+  public static final String METRIC_SHADOW_CAPACITY_REJECTED = "zeta.worker.shadow.capacity.rejected";
   /** Timer: per-report-batch evaluation latency. */
   public static final String METRIC_REPORT_EVAL = "zeta.worker.report.eval";
   /** Gauge: current Worker lifecycle state ({@code 0=WARMING, 1=ACTIVE, 2=DRAINING}). */
@@ -132,6 +144,15 @@ public class WorkerDetectionMetrics {
 
   @GuardedBy("this")
   private final Map<String, Meter.Id> ruleWindowMeters = new HashMap<>();
+
+  @GuardedBy("this")
+  private final Map<String, List<Meter.Id>> shadowMeters = new HashMap<>();
+
+  @GuardedBy("this")
+  private final Map<String, Meter.Id> shadowWindowMeters = new HashMap<>();
+
+  @GuardedBy("this")
+  private boolean shadowCapacityBound;
 
   @GuardedBy("this")
   private boolean metersBound;
@@ -428,6 +449,19 @@ public class WorkerDetectionMetrics {
     }
   }
 
+  /** Registers the tenant-level shadow capacity rejection counter once. */
+  public synchronized void bindShadowCapacityRejected(LongSupplier rejected) {
+    if (shadowCapacityBound) {
+      return;
+    }
+    shadowCapacityBound = true;
+    FunctionCounter.builder(METRIC_SHADOW_CAPACITY_REJECTED, this, ignored -> rejected.getAsLong())
+      .tag("app", appName)
+      .baseUnit("promotions")
+      .description("Shadow promotions refused because every shadow seat was taken")
+      .register(registry);
+  }
+
   public void ruleMatches(String ruleId, LongAdder total) {
     ruleCounter(METRIC_RULE_MATCHED, ruleId, total, "reports", "Reports that cleared the rule's promotion threshold");
   }
@@ -442,6 +476,60 @@ public class WorkerDetectionMetrics {
 
   public void ruleAborts(String ruleId, LongAdder total) {
     ruleCounter(METRIC_RULE_ABORTS, ruleId, total, "aborts", "Aborted promotions per rule");
+  }
+
+  /** Registers (or replaces) the shadow-active gauge for one shadow rule. */
+  public synchronized void shadowActive(String ruleId, IntSupplier active) {
+    Meter meter = Gauge.builder(METRIC_SHADOW_ACTIVE, active, IntSupplier::getAsInt)
+      .tag("app", appName)
+      .tag("rule", ruleId)
+      .baseUnit("keys")
+      .description("Keys currently marked shadow-hot by this shadow rule")
+      .strongReference(true)
+      .register(registry);
+    shadowMeters.computeIfAbsent(ruleId, ignored -> new ArrayList<>(4)).add(meter.getId());
+  }
+
+  public void shadowMatches(String ruleId, LongAdder total) {
+    shadowCounter(
+      METRIC_SHADOW_MATCHED,
+      ruleId,
+      total,
+      "reports",
+      "Reports that cleared the shadow rule's promotion threshold"
+    );
+  }
+
+  public void shadowPromotions(String ruleId, LongAdder total) {
+    shadowCounter(METRIC_SHADOW_PROMOTED, ruleId, total, "promotions", "Shadow promotions per shadow rule");
+  }
+
+  public void shadowCools(String ruleId, LongAdder total) {
+    shadowCounter(METRIC_SHADOW_COOLED, ruleId, total, "cools", "Shadow cool-downs per shadow rule");
+  }
+
+  /** Registers (or replaces) the sliding-window traffic total gauge for a share-gated shadow rule. */
+  public synchronized void shadowWindowTotal(String ruleId, LongSupplier windowTotal) {
+    Meter.Id previous = shadowWindowMeters.remove(ruleId);
+    if (previous != null) {
+      registry.remove(previous);
+    }
+    Meter meter = Gauge.builder(METRIC_SHADOW_WINDOW_TOTAL, windowTotal, LongSupplier::getAsLong)
+      .tag("app", appName)
+      .tag("rule", ruleId)
+      .baseUnit("reports")
+      .description("Total accesses matched by this share-gated shadow rule in the active sliding window")
+      .strongReference(true)
+      .register(registry);
+    shadowWindowMeters.put(ruleId, meter.getId());
+  }
+
+  /** Removes only the shadow window-total gauge registered for {@code ruleId}. */
+  public synchronized void unbindShadowRuleWindow(String ruleId) {
+    Meter.Id id = shadowWindowMeters.remove(ruleId);
+    if (id != null) {
+      registry.remove(id);
+    }
   }
 
   /** Registers (or replaces) the sliding-window traffic total gauge for a share-gated rule. */
@@ -484,29 +572,64 @@ public class WorkerDetectionMetrics {
    * Removes all per-rule meters (counters and window-total gauge) registered for {@code ruleId}.
    * No-op when none are tracked.
    *
-   * @param ruleId retired rule identifier
+   * @param ruleId retired active rule identifier
    */
   public synchronized void unbindRule(String ruleId) {
-    List<Meter.Id> ids = ruleMeters.remove(ruleId);
+    removeMeters(ruleMeters, ruleWindowMeters, ruleId);
+  }
+
+  /**
+   * Removes all per-rule shadow meters (active gauge, counters, and window-total gauge) registered
+   * for {@code ruleId}. No-op when none are tracked.
+   *
+   * @param ruleId retired or promoted shadow rule identifier
+   */
+  public synchronized void unbindShadowRule(String ruleId) {
+    removeMeters(shadowMeters, shadowWindowMeters, ruleId);
+  }
+
+  private void removeMeters(Map<String, List<Meter.Id>> seriesMap, Map<String, Meter.Id> windowMap, String ruleId) {
+    List<Meter.Id> ids = seriesMap.remove(ruleId);
     if (ids != null) {
       for (Meter.Id id : ids) {
         registry.remove(id);
       }
     }
-    Meter.Id windowId = ruleWindowMeters.remove(ruleId);
+    Meter.Id windowId = windowMap.remove(ruleId);
     if (windowId != null) {
       registry.remove(windowId);
     }
   }
 
   private synchronized void ruleCounter(String name, String ruleId, LongAdder total, String unit, String description) {
+    registerRuleCounter(ruleMeters, name, ruleId, total, unit, description);
+  }
+
+  private synchronized void shadowCounter(
+    String name,
+    String ruleId,
+    LongAdder total,
+    String unit,
+    String description
+  ) {
+    registerRuleCounter(shadowMeters, name, ruleId, total, unit, description);
+  }
+
+  private void registerRuleCounter(
+    Map<String, List<Meter.Id>> target,
+    String name,
+    String ruleId,
+    LongAdder total,
+    String unit,
+    String description
+  ) {
     Meter meter = FunctionCounter.builder(name, total, LongAdder::sum)
       .tag("app", appName)
       .tag("rule", ruleId)
       .baseUnit(unit)
       .description(description)
       .register(registry);
-    ruleMeters.computeIfAbsent(ruleId, ignored -> new ArrayList<>(4)).add(meter.getId());
+    target.computeIfAbsent(ruleId, ignored -> new ArrayList<>(4)).add(meter.getId());
   }
 
   private static void registerCounter(

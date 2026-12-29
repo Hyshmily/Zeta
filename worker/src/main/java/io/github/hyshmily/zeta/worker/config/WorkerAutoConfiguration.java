@@ -32,6 +32,7 @@ import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingScheduler;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
+import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerEpochStore;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
@@ -226,10 +227,11 @@ public class WorkerAutoConfiguration {
     @Qualifier("workerSweepScheduler") ScheduledExecutorService dataPlaneScheduler
   ) {
     long heartbeatInterval = properties.heartbeatIntervalMillis();
-    List<WorkerScheduling.Task> tasks = new ArrayList<>(runtimes.size() * 2);
+    List<WorkerScheduling.Task> tasks = new ArrayList<>(runtimes.size() * 3);
     for (TenantRuntime runtime : runtimes.all()) {
       DetectionSettings settings = runtime.settings();
       long sweepInterval = settings.sweepIntervalMs();
+      long shadowSweepInterval = ShadowTracker.sweepPeriodMs(settings.window().windowMs());
       long reliefInterval = Math.max(1L, settings.window().windowMs());
       SlidingWindowDetector detector = runtime.detector();
       DetectionPipeline pipeline = runtime.pipeline();
@@ -254,6 +256,15 @@ public class WorkerAutoConfiguration {
       });
       tasks.add(
         new WorkerScheduling.Task(dataPlaneScheduler, () -> runSweep(runtime), sweepInterval, sweepInterval, false)
+      );
+      tasks.add(
+        new WorkerScheduling.Task(
+          dataPlaneScheduler,
+          pipeline::sweepShadow,
+          shadowSweepInterval,
+          shadowSweepInterval,
+          false
+        )
       );
       tasks.add(
         new WorkerScheduling.Task(

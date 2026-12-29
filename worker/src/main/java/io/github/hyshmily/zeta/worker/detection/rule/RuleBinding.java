@@ -90,9 +90,18 @@ public final class RuleBinding {
     this.coolingTarget = coolingTarget;
   }
 
-  /** Registers this binding's counters under {@code rule.id()}. */
+  /** Registers this binding's counters under {@code rule.id()} for its active or shadow plane. */
   void bind(WorkerDetectionMetrics metrics) {
-    counters.bind(rule.id(), metrics);
+    if (rule.isShadow()) {
+      counters.bindShadow(rule.id(), metrics);
+    } else {
+      counters.bind(rule.id(), metrics);
+    }
+  }
+
+  /** @return {@code true} when this binding belongs to the shadow plane */
+  public boolean isShadow() {
+    return rule.isShadow();
   }
 
   /** @return {@code true} when this binding tracks rule-level traffic for share gating */
@@ -185,6 +194,12 @@ public final class RuleBinding {
       metrics.rulePromotions(ruleId, promotions);
       metrics.ruleCools(ruleId, cools);
       metrics.ruleAborts(ruleId, aborts);
+    }
+
+    void bindShadow(String ruleId, WorkerDetectionMetrics metrics) {
+      metrics.shadowMatches(ruleId, matches);
+      metrics.shadowPromotions(ruleId, promotions);
+      metrics.shadowCools(ruleId, cools);
     }
   }
 }

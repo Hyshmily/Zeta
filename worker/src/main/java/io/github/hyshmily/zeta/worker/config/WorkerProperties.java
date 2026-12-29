@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.config;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.hyshmily.zeta.transport.TransportProperties;
+import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
@@ -269,6 +270,10 @@ public class WorkerProperties {
     private @Nullable Duration coolFor;
 
     private @Nullable Duration coolAfter;
+
+    /** Evaluation plane ({@code ACTIVE} or {@code SHADOW}); defaults to {@code ACTIVE}. */
+    @NotNull
+    private RuleMode mode = RuleMode.ACTIVE;
   }
 
   /**
@@ -301,6 +306,10 @@ public class WorkerProperties {
     private @Nullable Duration coolFor;
 
     private @Nullable Duration coolAfter;
+
+    /** Evaluation plane ({@code ACTIVE} or {@code SHADOW}); defaults to {@code ACTIVE}. */
+    @NotNull
+    private RuleMode mode = RuleMode.ACTIVE;
   }
 
   /**

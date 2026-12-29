@@ -123,7 +123,10 @@ class ApproachingHotEndpointTest {
             new SessionRegistry(),
             () -> tenantWindow.sumAt(clock.monoMillis()),
             null,
-            token -> true
+            token -> true,
+            null,
+            null,
+            null
           )
         ),
         KeyRedactor.of(true),
@@ -179,7 +182,10 @@ class ApproachingHotEndpointTest {
             new SessionRegistry(),
             () -> tenantWindow.sumAt(clock.monoMillis()),
             null,
-            token -> true
+            token -> true,
+            null,
+            null,
+            null
           )
         ),
         KeyRedactor.of(false),

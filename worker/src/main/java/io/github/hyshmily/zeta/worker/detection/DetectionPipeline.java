@@ -22,8 +22,10 @@ import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
+import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import java.util.function.BooleanSupplier;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The detection entry point: window first, rules only when the sum is worth resolving.
@@ -50,6 +52,7 @@ import java.util.function.BooleanSupplier;
  */
 public class DetectionPipeline {
 
+  private final @Nullable ShadowTracker shadowTracker;
   private final SlidingWindowDetector detector;
   private final HotKeyRegistry registry;
   private final DecisionSink dispatcher;
@@ -59,7 +62,7 @@ public class DetectionPipeline {
   private final boolean enabled;
 
   /**
-   * Creates the pipeline.
+   * Creates a pipeline without shadow evaluation.
    *
    * @param detector    the shared window table
    * @param rules       the published rule set and its match cache
@@ -77,12 +80,36 @@ public class DetectionPipeline {
     long retentionMs,
     boolean enabled
   ) {
+    this(detector, rules, registry, dispatcher, null, retentionMs, enabled);
+  }
+
+  /**
+   * Creates a pipeline with optional {@link ShadowTracker} evaluation.
+   *
+   * @param detector      the shared window table
+   * @param rules         the published rule set and its match cache
+   * @param registry      the authoritative HOT set
+   * @param dispatcher    the single decision submission point
+   * @param shadowTracker isolated shadow state table, or {@code null} when shadow tracking is disabled
+   * @param retentionMs   idle-window reclamation threshold
+   * @param enabled       the detection switch
+   */
+  public DetectionPipeline(
+    SlidingWindowDetector detector,
+    RuleResolver rules,
+    HotKeyRegistry registry,
+    DecisionSink dispatcher,
+    @Nullable ShadowTracker shadowTracker,
+    long retentionMs,
+    boolean enabled
+  ) {
     this.rules = rules;
     this.enabled = enabled;
     this.detector = detector;
     this.registry = registry;
     this.dispatcher = dispatcher;
     this.retentionMs = retentionMs;
+    this.shadowTracker = shadowTracker;
   }
 
   /**
@@ -146,7 +173,7 @@ public class DetectionPipeline {
     }
 
     boolean promoteAllowed = state == WorkerState.ACTIVE;
-    if (!view.hasShareRules() && !view.hasSurgeRules()) {
+    if (view.isStaticActiveOnly()) {
       if (registry.isHot(key)) {
         // The count still feeds the cool-down window; the sum is re-read under the key lock when
         // the cooling check runs, so computing it here would only be discarded.
@@ -172,32 +199,91 @@ public class DetectionPipeline {
       return;
     }
 
-    RuleBinding binding = view.resolveBinding(key);
-    if (binding.hasShare()) {
+    boolean activeHot = registry.isHot(key);
+    ShadowTracker tracker = this.shadowTracker;
+    boolean hasShadow = tracker != null && view.hasShadowRules();
+    boolean shadowHot = hasShadow && tracker != null && tracker.isHot(key);
+    RuleBinding activeBinding = view.hasShareRules() || view.hasSurgeRules() ? view.resolveBinding(key) : null;
+    if (activeBinding != null && activeBinding.hasShare()) {
       // Count every report (including already-hot and single-hit keys) in the rule's traffic total.
-      binding.recordTraffic(nowSlice, count);
+      activeBinding.recordTraffic(nowSlice, count);
     }
-    double baseline = binding.hasSurge() ? binding.recordSurge(key, nowSlice, count) : 0.0d;
-    if (registry.isHot(key)) {
-      detector.recordCountAtSlice(key, count, nowSlice);
+    double activeBaseline =
+      activeBinding != null && activeBinding.hasSurge() ? activeBinding.recordSurge(key, nowSlice, count) : 0.0d;
+
+    RuleBinding shadowBinding = hasShadow ? view.resolveShadow(key) : null;
+    if (shadowBinding != null && shadowBinding.hasShare()) {
+      shadowBinding.recordTraffic(nowSlice, count);
+    }
+    double shadowBaseline =
+      shadowBinding != null && shadowBinding.hasSurge() ? shadowBinding.recordSurge(key, nowSlice, count) : 0.0d;
+
+    if (activeHot) {
+      if (!hasShadow || shadowBinding == null || shadowHot || !promoteAllowed) {
+        detector.recordCountAtSlice(key, count, nowSlice);
+        return;
+      }
+      // Active-hot key already bypasses cap and gate; read the sum from the single write for shadow.
+      long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, true, true), count);
+      evaluateShadow(view, key, shadowBinding, sum, nowSlice, shadowBaseline, true);
       return;
     }
 
-    boolean bypassGate = binding.rule().type() == MatchType.EXACT;
+    RuleBinding activeExact = activeBinding == null ? view.exactRule(key) : null;
+    boolean activeExactMatch =
+      activeBinding != null ? activeBinding.rule().type() == MatchType.EXACT : activeExact != null;
+    boolean shadowExactMatch = shadowBinding != null && shadowBinding.rule().type() == MatchType.EXACT;
+    boolean bypassGate = activeExactMatch || shadowExactMatch || shadowHot;
     if (!promoteAllowed) {
-      detector.recordWarmingCountAtSlice(key, count, nowSlice, bypassGate);
+      detector.recordWarmingCountAtSlice(key, count, nowSlice, activeExactMatch || shadowExactMatch);
       return;
     }
-    long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, bypassGate), count);
-    if (sum < binding.rule().hotCount()) {
+    long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, bypassGate, shadowHot), count);
+
+    if (activeBinding != null) {
+      if (sum >= activeBinding.rule().hotCount()) {
+        long ruleTotal = activeBinding.hasShare() ? Math.max(activeBinding.trafficSum(nowSlice), sum) : 0L;
+        if (activeBinding.rule().eligible(sum, ruleTotal, activeBaseline)) {
+          activeBinding.recordMatch();
+          promote(key, activeBinding);
+        }
+      }
+    } else {
+      RuleBinding resolved = view.resolveIfEligible(key, sum, activeExact);
+      if (resolved != null) {
+        promote(key, resolved);
+      }
+    }
+
+    if (shadowBinding != null && !shadowHot) {
+      evaluateShadow(view, key, shadowBinding, sum, nowSlice, shadowBaseline, promoteAllowed);
+    }
+  }
+
+  private void evaluateShadow(
+    RuleResolver.View view,
+    String key,
+    RuleBinding shadowBinding,
+    long sum,
+    long nowSlice,
+    double baseline,
+    boolean promoteAllowed
+  ) {
+    if (!promoteAllowed || sum < shadowBinding.rule().hotCount()) {
       return;
     }
-    long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
-    if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
+    long ruleTotal = shadowBinding.hasShare() ? Math.max(shadowBinding.trafficSum(nowSlice), sum) : 0L;
+    if (!shadowBinding.rule().eligible(sum, ruleTotal, baseline)) {
       return;
     }
-    binding.recordMatch();
-    promote(key, binding);
+    shadowBinding.recordMatch();
+    promoteShadow(view, key, shadowBinding);
+  }
+
+  private void promoteShadow(RuleResolver.View view, String key, RuleBinding shadowBinding) {
+    if (shadowTracker != null) {
+      shadowTracker.promote(key, shadowBinding, view);
+    }
   }
 
   /**
@@ -205,7 +291,7 @@ public class DetectionPipeline {
    * immediately if {@code keepPromoting} turns {@code false}.
    *
    * @param keepPromoting guard checked before and during the walk
-   * @return the number of keys promoted during this sweep
+   * @return the number of active keys promoted during this sweep
    */
   public long promoteWarmKeys(BooleanSupplier keepPromoting) {
     if (!enabled || !keepPromoting.getAsBoolean()) {
@@ -213,31 +299,41 @@ public class DetectionPipeline {
     }
     long nowSlice = detector.sliceIndex(TimeSource.monotonicMillis());
     RuleResolver.View view = rules.current();
+    ShadowTracker tracker = this.shadowTracker;
+    boolean hasShadow = tracker != null && view.hasShadowRules();
     long[] promotedCount = new long[1];
-    detector.forEachWindowAbove(nowSlice, view.globalFloor(), (key, sum) -> {
-      if (!keepPromoting.getAsBoolean() || registry.isHot(key)) {
+    detector.forEachWindowAbove(nowSlice, view.warmWalkFloor(), (key, sum) -> {
+      if (!keepPromoting.getAsBoolean()) {
         return;
       }
-      RuleBinding binding;
-      if (!view.hasShareRules() && !view.hasSurgeRules()) {
-        binding = view.resolveIfEligible(key, sum);
-        if (binding == null) {
-          return;
+      if (!registry.isHot(key) && sum >= view.globalFloor()) {
+        RuleBinding binding;
+        if (!view.hasShareRules() && !view.hasSurgeRules()) {
+          binding = view.resolveIfEligible(key, sum);
+        } else {
+          binding = view.resolveBinding(key);
+          if (sum < binding.rule().hotCount()) {
+            binding = null;
+          } else {
+            long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
+            double baseline = binding.hasSurge() ? binding.currentSurgeBaseline(key, nowSlice) : 0.0d;
+            if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
+              binding = null;
+            } else {
+              binding.recordMatch();
+            }
+          }
         }
-      } else {
-        binding = view.resolveBinding(key);
-        if (sum < binding.rule().hotCount()) {
-          return;
+        if (binding != null && promote(key, binding)) {
+          promotedCount[0]++;
         }
-        long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
-        double baseline = binding.hasSurge() ? binding.currentSurgeBaseline(key, nowSlice) : 0.0d;
-        if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
-          return;
-        }
-        binding.recordMatch();
       }
-      if (promote(key, binding)) {
-        promotedCount[0]++;
+      if (hasShadow && tracker != null && !tracker.isHot(key) && keepPromoting.getAsBoolean()) {
+        RuleBinding shadowBinding = view.resolveShadow(key);
+        if (shadowBinding != null) {
+          double baseline = shadowBinding.hasSurge() ? shadowBinding.currentSurgeBaseline(key, nowSlice) : 0.0d;
+          evaluateShadow(view, key, shadowBinding, sum, nowSlice, baseline, true);
+        }
       }
     });
     return promotedCount[0];
@@ -273,6 +369,13 @@ public class DetectionPipeline {
       detector.evictStale(retentionMs);
     }
     return registry.repair();
+  }
+
+  /** Runs one cool-down sweep across {@link ShadowTracker}; no-op when shadow tracking is disabled or empty. */
+  public void sweepShadow() {
+    if (shadowTracker != null) {
+      shadowTracker.sweep(TimeSource.monotonicMillis(), detector::windowSumAt, rules.current());
+    }
   }
 
   /** @return whether evaluation is enabled */
