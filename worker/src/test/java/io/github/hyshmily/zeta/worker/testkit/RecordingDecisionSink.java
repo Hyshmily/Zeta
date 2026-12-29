@@ -68,7 +68,6 @@ public final class RecordingDecisionSink implements FrameSender {
   @Override
   public int send(WireFrame frame) {
     ByteReader reader = new ByteReader(frame.bytes(), 1);
-    reader.readNullableString();
     DecisionKind kind = WireCodec.decodeDecisionKind(reader.readByte());
     long version = reader.readLong();
     reader.readLong();

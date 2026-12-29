@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.CallOptions;
@@ -39,7 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
-/** Defense-in-depth tenant filtering on Worker SYNC frame relay wired by {@link WorkerAutoConfiguration}. */
+/** Prefix-routed SYNC relay and malformed-frame rejection wired by {@link WorkerAutoConfiguration}. */
 @ZetaIntegrationTest
 class WorkerSyncTenantDefenseTest {
 
@@ -49,13 +50,14 @@ class WorkerSyncTenantDefenseTest {
   Path tempDir;
 
   @Test
-  void dropsForeignAndNullTenantSyncFramesAndRelaysOnlyMatchingTenant() {
+  void routesSyncFramesByPrefixAndDropsMalformedFramesWithoutSelfEcho() {
     new ApplicationContextRunner()
       .withUserConfiguration(WorkerAutoConfiguration.class)
       .withPropertyValues(
         "zeta.worker.enabled=true",
         "zeta.app-name=" + TENANT,
         "zeta.transport.port=0",
+        "zeta.transport.batch-linger=0ms",
         "zeta.worker.node-id=worker-sync-defense",
         "zeta.worker.epoch-file=" + tempDir.resolve("epoch-sync"),
         "zeta.worker.defaults.hot-qps=10",
@@ -70,18 +72,18 @@ class WorkerSyncTenantDefenseTest {
         try {
           List<String> appARelayed = new CopyOnWriteArrayList<>();
           List<String> appBRelayed = new CopyOnWriteArrayList<>();
+          List<String> appCRelayed = new CopyOnWriteArrayList<>();
 
-          openDownlink(channel, "app-a", appARelayed);
-          openDownlink(channel, "app-b", appBRelayed);
-          Await.until(() -> server.sessions().size() == 2);
+          openDownlink(channel, "app-a", PrefixSubscription.WILDCARD, appARelayed);
+          openDownlink(channel, "app-b", PrefixSubscription.of("orders:"), appBRelayed);
+          openDownlink(channel, "app-c", PrefixSubscription.of("users:"), appCRelayed);
+          Await.until(() -> server.sessions().size() == 3);
 
           CountDownLatch acked = new CountDownLatch(1);
           StreamObserver<WireFrame> sender = ClientCalls.asyncClientStreamingCall(
-            MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(TENANT, "app-a")).interceptCall(
-              TransportMethods.UPLINK,
-              CallOptions.DEFAULT,
-              channel
-            ),
+            MetadataUtils.newAttachHeadersInterceptor(
+              TransportMethods.handshakeHeaders(TENANT, "default", "app-a")
+            ).interceptCall(TransportMethods.UPLINK, CallOptions.DEFAULT, channel),
             new StreamObserver<>() {
               @Override
               public void onNext(TransportMethods.Ack value) {}
@@ -98,14 +100,15 @@ class WorkerSyncTenantDefenseTest {
             }
           );
 
-          sender.onNext(WireCodec.encodeSync("foreign", "app-a", 1L, SyncType.INVALIDATE, 1L, 1L, "k-foreign"));
-          sender.onNext(WireCodec.encodeSync(null, "app-a", 1L, SyncType.INVALIDATE, 2L, 2L, "k-null"));
-          sender.onNext(WireCodec.encodeSync(TENANT, "app-a", 1L, SyncType.INVALIDATE, 3L, 3L, "k-order"));
+          sender.onNext(new WireFrame(new byte[] { WireFrame.TAG_SYNC, 0x7F }));
+          sender.onNext(WireCodec.encodeSync("app-a", 1L, SyncType.INVALIDATE, 1L, 1L, "users:1"));
+          sender.onNext(WireCodec.encodeSync("app-a", 1L, SyncType.INVALIDATE, 2L, 2L, "orders:2"));
           sender.onCompleted();
 
-          Await.until(() -> appBRelayed.contains("k-order"));
+          Await.until(() -> appBRelayed.contains("orders:2") && appCRelayed.contains("users:1"));
           assertThat(acked.await(5, TimeUnit.SECONDS)).isTrue();
-          assertThat(appBRelayed).containsExactly("k-order");
+          assertThat(appBRelayed).containsExactly("orders:2");
+          assertThat(appCRelayed).containsExactly("users:1");
           assertThat(appARelayed).isEmpty();
         } finally {
           channel.shutdownNow();
@@ -114,23 +117,24 @@ class WorkerSyncTenantDefenseTest {
       });
   }
 
-  private static void openDownlink(ManagedChannel channel, String instanceId, List<String> receivedKeys) {
+  private static void openDownlink(
+    ManagedChannel channel,
+    String instanceId,
+    PrefixSubscription subscription,
+    List<String> receivedKeys
+  ) {
     ClientCalls.asyncServerStreamingCall(
-      MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(TENANT, instanceId)).interceptCall(
-        TransportMethods.DOWNLINK,
-        CallOptions.DEFAULT,
-        channel
-      ),
-      TransportMethods.Empty.INSTANCE,
+      MetadataUtils.newAttachHeadersInterceptor(
+        TransportMethods.handshakeHeaders(TENANT, "default", instanceId)
+      ).interceptCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT, channel),
+      WireCodec.encodeSubscribe(subscription, false),
       new StreamObserver<>() {
         @Override
         public void onNext(WireFrame frame) {
           if (frame.tag() != WireFrame.TAG_SYNC) {
             return;
           }
-          // Bypass client-side filters so assertions prove the Worker itself dropped foreign frames
-          // and skipped the originating instance.
-          WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, app -> true, "never-matches");
+          WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "never-matches");
           if (decoded instanceof WireCodec.SingleSync single && single.event().key() != null) {
             receivedKeys.add(single.event().key());
           }

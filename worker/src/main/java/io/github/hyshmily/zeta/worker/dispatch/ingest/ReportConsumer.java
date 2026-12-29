@@ -31,10 +31,9 @@ import org.jspecify.annotations.Nullable;
 /**
  * Consumes batched per-key access counts reported by application instances.
  *
- * <p>Applies fixed-width header gates (tenant match, detection enablement, incarnation epoch fence,
- * non-empty batch) before decoding the key/count arrays, snapshots the Worker lifecycle state once
- * per batch, arms warm-up on the first valid report, and hands valid entries to
- * {@link DetectionPipeline}.
+ * <p>Applies fixed-width header gates (detection enablement, incarnation epoch fence, non-empty
+ * batch) before decoding the key/count arrays, snapshots the Worker lifecycle state once per batch,
+ * arms warm-up on the first valid report, and hands valid entries to {@link DetectionPipeline}.
  */
 @Slf4j
 public class ReportConsumer {
@@ -44,14 +43,13 @@ public class ReportConsumer {
   private final WorkerDetectionMetrics metrics;
   private final DetectionPipeline pipeline;
   private final long workerEpoch;
-  private final String appName;
 
   /** Cached gate callback avoiding per-frame lambda allocation. */
   private final WireCodec.ReportGate headerGate = this::acceptHeader;
 
   /** Constructs a report consumer without a tenant-level traffic window or lifecycle gate. */
-  public ReportConsumer(DetectionPipeline pipeline, long workerEpoch, WorkerDetectionMetrics metrics, String appName) {
-    this(pipeline, workerEpoch, metrics, appName, null, null);
+  public ReportConsumer(DetectionPipeline pipeline, long workerEpoch, WorkerDetectionMetrics metrics) {
+    this(pipeline, workerEpoch, metrics, null, null);
   }
 
   /** Constructs a report consumer with an optional tenant-level traffic window. */
@@ -59,10 +57,9 @@ public class ReportConsumer {
     DetectionPipeline pipeline,
     long workerEpoch,
     WorkerDetectionMetrics metrics,
-    String appName,
     @Nullable SliceTotalWindow trafficWindow
   ) {
-    this(pipeline, workerEpoch, metrics, appName, trafficWindow, null);
+    this(pipeline, workerEpoch, metrics, trafficWindow, null);
   }
 
   /**
@@ -71,7 +68,6 @@ public class ReportConsumer {
    * @param pipeline      detection entry point
    * @param workerEpoch   this Worker incarnation's epoch
    * @param metrics       detection-plane meters
-   * @param appName       tenant this Worker serves; never blank
    * @param trafficWindow optional tenant-level sliding window total
    * @param lifecycle     optional lifecycle controller; {@code null} treats the Worker as always {@code ACTIVE}
    */
@@ -79,14 +75,12 @@ public class ReportConsumer {
     DetectionPipeline pipeline,
     long workerEpoch,
     WorkerDetectionMetrics metrics,
-    String appName,
     @Nullable SliceTotalWindow trafficWindow,
     @Nullable WorkerLifecycle lifecycle
   ) {
     this.metrics = metrics;
     this.pipeline = pipeline;
     this.workerEpoch = workerEpoch;
-    this.appName = appName;
     this.trafficWindow = trafficWindow;
     this.lifecycle = lifecycle;
   }
@@ -103,11 +97,7 @@ public class ReportConsumer {
     }
   }
 
-  private boolean acceptHeader(@Nullable String senderApp, long timestamp, long targetEpoch, int size) {
-    if (!appName.equals(senderApp)) {
-      log.debug("Dropped report for foreign application: expected={}, actual={}", appName, senderApp);
-      return false;
-    }
+  private boolean acceptHeader(long timestamp, long targetEpoch, int size) {
     if (!pipeline.enabled()) {
       metrics.countDisabledReport(size);
       return false;
@@ -115,8 +105,7 @@ public class ReportConsumer {
     if (targetEpoch != workerEpoch) {
       metrics.countEpochDroppedReport();
       log.debug(
-        "Dropped report for a previous Worker incarnation: appName={}, targetEpoch={}, currentEpoch={}",
-        senderApp,
+        "Dropped report for a previous Worker incarnation: targetEpoch={}, currentEpoch={}",
         targetEpoch,
         workerEpoch
       );
@@ -156,7 +145,7 @@ public class ReportConsumer {
       }
     }
     if (malformed > 0 && log.isDebugEnabled()) {
-      log.debug("Skipped {} malformed report entr(ies): appName={}, batchSize={}", malformed, message.appName(), size);
+      log.debug("Skipped {} malformed report entr(ies): batchSize={}", malformed, size);
     }
     if (malformed < size) {
       metrics.recordReportEval(evalStartNanos);

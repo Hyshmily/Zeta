@@ -38,59 +38,56 @@ import org.junit.jupiter.params.provider.ValueSource;
 @ZetaUnitTest
 class TransportMethodsTest {
 
-  private final MethodDescriptor.Marshaller<TransportMethods.Empty> emptyMarshaller =
-    TransportMethods.DOWNLINK.getRequestMarshaller();
   private final MethodDescriptor.Marshaller<TransportMethods.Ack> ackMarshaller =
     TransportMethods.UPLINK.getResponseMarshaller();
+  private final MethodDescriptor.Marshaller<WireFrame> downlinkRequestMarshaller =
+    TransportMethods.DOWNLINK.getRequestMarshaller();
   private final MethodDescriptor.Marshaller<WireFrame> frameMarshaller = TransportMethods.UPLINK.getRequestMarshaller();
 
   @Test
   void methodDescriptorsMatchProtocolContract() {
-    assertThat(TransportMethods.SERVICE).isEqualTo("io.github.hyshmily.zeta.transport.v8.Transport");
+    assertThat(TransportMethods.SERVICE).isEqualTo("io.github.hyshmily.zeta.transport.v9.Transport");
     assertThat(TransportMethods.UPLINK.getType()).isEqualTo(MethodDescriptor.MethodType.CLIENT_STREAMING);
     assertThat(TransportMethods.UPLINK.getFullMethodName()).isEqualTo(TransportMethods.SERVICE + "/Uplink");
     assertThat(TransportMethods.DOWNLINK.getType()).isEqualTo(MethodDescriptor.MethodType.SERVER_STREAMING);
     assertThat(TransportMethods.DOWNLINK.getFullMethodName()).isEqualTo(TransportMethods.SERVICE + "/Downlink");
+    assertThat(downlinkRequestMarshaller).isSameAs(frameMarshaller);
   }
 
   @Test
   void handshakeHeadersPreserveUtf8AndReturnFreshInstances() {
     String tenant = "订单服务 / order-app:v1";
+    String group = "pool-核心";
     String instance = "节点-01 host";
 
-    Metadata first = TransportMethods.handshakeHeaders(tenant, instance);
-    Metadata second = TransportMethods.handshakeHeaders("other", "inst-2");
+    Metadata first = TransportMethods.handshakeHeaders(tenant, group, instance);
+    Metadata second = TransportMethods.handshakeHeaders("other", "default", "inst-2");
 
     assertThat(first.get(TransportMethods.APP_NAME)).isEqualTo(tenant);
+    assertThat(first.get(TransportMethods.GROUP)).isEqualTo(group);
     assertThat(first.get(TransportMethods.INSTANCE_ID)).isEqualTo(instance);
     assertThat(second.get(TransportMethods.APP_NAME)).isEqualTo("other");
+    assertThat(second.get(TransportMethods.GROUP)).isEqualTo("default");
     assertThat(second.get(TransportMethods.INSTANCE_ID)).isEqualTo("inst-2");
     assertThat(first).isNotSameAs(second);
   }
 
   @Test
-  void peerInstanceIdContextKeyDefaultsToNullAndBindsInsideContext() {
+  void peerContextKeysDefaultToNullAndBindInsideContext() {
+    assertThat(TransportMethods.PEER_GROUP.get()).isNull();
     assertThat(TransportMethods.PEER_INSTANCE_ID.get()).isNull();
-    Context bound = Context.current().withValue(TransportMethods.PEER_INSTANCE_ID, "app-9");
+    Context bound = Context.current()
+      .withValue(TransportMethods.PEER_GROUP, "payments")
+      .withValue(TransportMethods.PEER_INSTANCE_ID, "app-9");
     Context previous = bound.attach();
     try {
+      assertThat(TransportMethods.PEER_GROUP.get()).isEqualTo("payments");
       assertThat(TransportMethods.PEER_INSTANCE_ID.get()).isEqualTo("app-9");
     } finally {
       bound.detach(previous);
     }
+    assertThat(TransportMethods.PEER_GROUP.get()).isNull();
     assertThat(TransportMethods.PEER_INSTANCE_ID.get()).isNull();
-  }
-
-  @Test
-  void emptyMarshallerRoundTripsZeroBytesAndRejectsPayload() throws IOException {
-    InputStream stream = emptyMarshaller.stream(TransportMethods.Empty.INSTANCE);
-    assertThat(stream).isInstanceOf(KnownLength.class).isInstanceOf(Drainable.class);
-    assertThat(stream.available()).isZero();
-    assertThat(emptyMarshaller.parse(stream)).isEqualTo(TransportMethods.Empty.INSTANCE);
-
-    assertThatThrownBy(() -> emptyMarshaller.parse(new ByteArrayInputStream(new byte[] { 1 }))).isInstanceOf(
-      IllegalArgumentException.class
-    );
   }
 
   @ParameterizedTest

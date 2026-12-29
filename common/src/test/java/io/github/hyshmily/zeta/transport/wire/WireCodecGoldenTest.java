@@ -34,31 +34,28 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 
 /**
  * Pins the wire byte layout for every {@link WireFrame.Tag} and malformed negative frame against
  * human-readable {@code .hex} vectors under {@code wire-golden/}.
  *
- * <p>Run locally with {@code -Dzeta.golden.update=true} to regenerate positive vectors; CI rejects
- * that flag.
+ * <p>Run locally with {@code -Dzeta.golden.update=true} to regenerate vectors; CI rejects that flag.
  */
 @ZetaUnitTest
 class WireCodecGoldenTest {
 
   private static final boolean UPDATE = Boolean.getBoolean("zeta.golden.update");
-  private static final Predicate<String> ACCEPT_ALL = app -> true;
-  private static final WireCodec.ReportGate ACCEPT_ALL_REPORT = (app, ts, epoch, size) -> true;
+  private static final WireCodec.ReportGate ACCEPT_ALL_REPORT = (ts, epoch, size) -> true;
 
   @Test
   void reportVectorMatchesEncoderAndDecodes() throws IOException {
     ReportMessage expected = new ReportMessage(
       1L,
-      "order",
       1_700_000_000_000L,
       17L,
       new String[] { "user:42", "user:43" },
@@ -71,7 +68,6 @@ class WireCodecGoldenTest {
 
     assertThat(decoded).isNotNull();
     assertThat(decoded.id()).isEqualTo(expected.id());
-    assertThat(decoded.appName()).isEqualTo(expected.appName());
     assertThat(decoded.timestamp()).isEqualTo(expected.timestamp());
     assertThat(decoded.targetEpoch()).isEqualTo(expected.targetEpoch());
     assertThat(decoded.size()).isEqualTo(expected.size());
@@ -90,15 +86,15 @@ class WireCodecGoldenTest {
   @Test
   void syncBatchVectorMatchesEncoderAndDecodes() throws IOException {
     WireFrame encoded = WireCodec.encodeSyncBatch(
-      "order",
       "inst-1",
       7L,
+      SyncType.INVALIDATE,
       15L,
       List.of(new SyncEntry("a", 7L), new SyncEntry("b", 9L))
     );
     WireFrame frame = verifyOrUpdate("sync-invalidate-batch.hex", WireFrame.Tag.SYNC, encoded);
 
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "inst-2");
 
     assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
     WireCodec.BatchSync batch = (WireCodec.BatchSync) decoded;
@@ -114,7 +110,6 @@ class WireCodecGoldenTest {
   @Test
   void syncRefreshBatchVectorMatchesEncoderAndDecodes() throws IOException {
     WireFrame encoded = WireCodec.encodeSyncBatch(
-      "order",
       "inst-1",
       7L,
       SyncType.REFRESH,
@@ -123,7 +118,7 @@ class WireCodecGoldenTest {
     );
     WireFrame frame = verifyOrUpdate("sync-refresh-batch.hex", WireFrame.Tag.SYNC, encoded);
 
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "inst-2");
 
     assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
     WireCodec.BatchSync batch = (WireCodec.BatchSync) decoded;
@@ -138,15 +133,44 @@ class WireCodecGoldenTest {
 
   @Test
   void frameBatchVectorMatchesEncoderAndDecodes() throws IOException {
-    WireFrame heartbeat = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order"));
-    WireFrame decision = WireCodec.encodeDecision("user:42", DecisionKind.HOT, 9L, 17L, 3L, "worker-1", "order");
+    WireFrame heartbeat = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(3L, "worker-1", 17L));
+    WireFrame decision = WireCodec.encodeDecision("user:42", DecisionKind.HOT, 9L, 17L, 3L, "worker-1");
     WireFrame encoded = WireCodec.encodeFrameBatch(new WireFrame[] { heartbeat, decision }, 2);
     WireFrame frame = verifyOrUpdate("frame-batch.hex", WireFrame.Tag.BATCH, encoded);
 
-    List<WireFrame> unpacked = new java.util.ArrayList<>();
+    List<WireFrame> unpacked = new ArrayList<>();
     WireCodec.decodeFrameBatch(frame, unpacked::add);
 
     assertThat(unpacked).containsExactly(heartbeat, decision);
+  }
+
+  @Test
+  void subscribeVectorsMatchEncoderAndDecode() throws IOException {
+    WireFrame wildcard = verifyOrUpdate(
+      "subscribe-wildcard.hex",
+      WireFrame.Tag.SUBSCRIBE,
+      WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false)
+    );
+    assertThat(WireCodec.decodeSubscribe(wildcard)).isEqualTo(
+      new WireCodec.SubscribeMessage(PrefixSubscription.WILDCARD, false)
+    );
+
+    PrefixSubscription scopedSub = PrefixSubscription.of("orders:", "users:");
+    WireFrame scoped = verifyOrUpdate(
+      "subscribe-prefixes.hex",
+      WireFrame.Tag.SUBSCRIBE,
+      WireCodec.encodeSubscribe(scopedSub, false)
+    );
+    assertThat(WireCodec.decodeSubscribe(scoped)).isEqualTo(new WireCodec.SubscribeMessage(scopedSub, false));
+
+    WireFrame additive = verifyOrUpdate(
+      "subscribe-additive.hex",
+      WireFrame.Tag.SUBSCRIBE,
+      WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, true)
+    );
+    assertThat(WireCodec.decodeSubscribe(additive)).isEqualTo(
+      new WireCodec.SubscribeMessage(PrefixSubscription.WILDCARD, true)
+    );
   }
 
   @Test
@@ -157,12 +181,11 @@ class WireCodecGoldenTest {
 
   @Test
   void heartbeatVectorMatchesEncoderAndDecodes() throws IOException {
-    WorkerHeartbeatMessage expected = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order");
+    WorkerHeartbeatMessage expected = new WorkerHeartbeatMessage(3L, "worker-1", 17L);
     WireFrame frame = verifyOrUpdate("heartbeat.hex", WireFrame.Tag.HEARTBEAT, WireCodec.encodeHeartbeat(expected));
-
     assertThat(WireCodec.decodeHeartbeat(frame)).isEqualTo(expected);
 
-    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.DRAINING);
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, WorkerState.DRAINING);
     WireFrame drainingFrame = verifyOrUpdate(
       "heartbeat-draining.hex",
       WireFrame.Tag.HEARTBEAT,
@@ -170,7 +193,7 @@ class WireCodecGoldenTest {
     );
     assertThat(WireCodec.decodeHeartbeat(drainingFrame)).isEqualTo(draining);
 
-    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.WARMING);
+    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(3L, "worker-1", 17L, WorkerState.WARMING);
     WireFrame warmingFrame = verifyOrUpdate(
       "heartbeat-warming.hex",
       WireFrame.Tag.HEARTBEAT,
@@ -188,8 +211,7 @@ class WireCodecGoldenTest {
       42L,
       2,
       true,
-      List.of(new HotSnapshot.Entry("user:42", 41L), new HotSnapshot.Entry("user:43", 42L)),
-      "order"
+      List.of(new HotSnapshot.Entry("user:42", 41L), new HotSnapshot.Entry("user:43", 42L))
     );
     WireFrame frame = verifyOrUpdate(
       "hot-snapshot.hex",
@@ -197,46 +219,48 @@ class WireCodecGoldenTest {
       WireCodec.encodeHotSnapshot(expected)
     );
 
-    assertThat(WireCodec.decodeHotSnapshot(frame, ACCEPT_ALL)).isEqualTo(expected);
+    assertThat(WireCodec.decodeHotSnapshot(frame)).isEqualTo(expected);
   }
 
   @Test
   void negativeMalformedVectorsAreHandledDeterministically() throws IOException {
     WireFrame truncated = loadFrame("bad-truncated-header.hex");
-    assertThatThrownBy(() -> WireCodec.decodeDecision(truncated, ACCEPT_ALL)).isInstanceOf(
-      IndexOutOfBoundsException.class
-    );
+    assertThatThrownBy(() -> WireCodec.decodeDecision(truncated)).isInstanceOf(IllegalArgumentException.class);
 
     WireFrame unknownTag = loadFrame("bad-unknown-tag.hex");
     assertThat(Arrays.stream(WireFrame.Tag.values()).map(WireFrame.Tag::code)).doesNotContain(unknownTag.tag());
 
     WireFrame badVersion = loadFrame("bad-invalid-decision-version.hex");
-    assertThat(WireCodec.decodeDecision(badVersion, ACCEPT_ALL)).isNull();
+    assertThatThrownBy(() -> WireCodec.decodeDecision(badVersion)).isInstanceOf(IllegalArgumentException.class);
 
     AtomicBoolean gateCalled = new AtomicBoolean();
     WireFrame oversized = loadFrame("bad-oversized-length.hex");
     assertThatThrownBy(() ->
-      WireCodec.decodeReport(oversized, (app, ts, epoch, size) -> {
+      WireCodec.decodeReport(oversized, (ts, epoch, size) -> {
         gateCalled.set(true);
         return true;
       })
     ).isInstanceOf(IllegalArgumentException.class);
     assertThat(gateCalled).isFalse();
 
-    // ByteReader decodes strings with StandardCharsets.UTF_8, replacing invalid byte sequences.
     WireFrame badUtf8 = loadFrame("bad-malformed-utf8.hex");
     WorkerHeartbeatMessage decodedUtf8 = WireCodec.decodeHeartbeat(badUtf8);
-    assertThat(decodedUtf8).isNotNull();
     assertThat(decodedUtf8.workerId()).isEqualTo("\uFFFD\uFFFD");
 
     WireFrame badDecisionEpoch = loadFrame("bad-negative-epoch.hex");
-    assertThat(WireCodec.decodeDecision(badDecisionEpoch, ACCEPT_ALL)).isNull();
+    assertThatThrownBy(() -> WireCodec.decodeDecision(badDecisionEpoch)).isInstanceOf(IllegalArgumentException.class);
 
     WireFrame badHeartbeatEpoch = loadFrame("bad-heartbeat-negative-epoch.hex");
-    assertThat(WireCodec.decodeHeartbeat(badHeartbeatEpoch)).isNull();
+    assertThatThrownBy(() -> WireCodec.decodeHeartbeat(badHeartbeatEpoch)).isInstanceOf(IllegalArgumentException.class);
 
     WireFrame badHeartbeatFlags = loadFrame("bad-heartbeat-unknown-flags.hex");
-    assertThat(WireCodec.decodeHeartbeat(badHeartbeatFlags)).isNull();
+    assertThatThrownBy(() -> WireCodec.decodeHeartbeat(badHeartbeatFlags)).isInstanceOf(IllegalArgumentException.class);
+
+    WireFrame badSubWildcard = loadFrame("bad-subscribe-wildcard-with-prefixes.hex");
+    assertThatThrownBy(() -> WireCodec.decodeSubscribe(badSubWildcard)).isInstanceOf(IllegalArgumentException.class);
+
+    WireFrame badSubFlags = loadFrame("bad-subscribe-unknown-flags.hex");
+    assertThatThrownBy(() -> WireCodec.decodeSubscribe(badSubFlags)).isInstanceOf(IllegalArgumentException.class);
   }
 
   private static void assertSingleSync(
@@ -246,10 +270,10 @@ class WireCodecGoldenTest {
     long version,
     String key
   ) throws IOException {
-    WireFrame encoded = WireCodec.encodeSync("order", "inst-1", 7L, type, id, version, key);
+    WireFrame encoded = WireCodec.encodeSync("inst-1", 7L, type, id, version, key);
     WireFrame frame = verifyOrUpdate(file, WireFrame.Tag.SYNC, encoded);
 
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "inst-2");
 
     assertThat(decoded).isEqualTo(new WireCodec.SingleSync("inst-1", 7L, new SyncEvent(key, type, version, id)));
   }
@@ -261,10 +285,10 @@ class WireCodecGoldenTest {
     long epoch,
     long id
   ) throws IOException {
-    WireFrame encoded = WireCodec.encodeDecision("user:42", kind, version, epoch, id, "worker-1", "order");
+    WireFrame encoded = WireCodec.encodeDecision("user:42", kind, version, epoch, id, "worker-1");
     WireFrame frame = verifyOrUpdate(file, WireFrame.Tag.DECISION, encoded);
 
-    WorkerDecision decoded = WireCodec.decodeDecision(frame, ACCEPT_ALL);
+    WorkerDecision decoded = WireCodec.decodeDecision(frame);
 
     assertThat(decoded).isEqualTo(
       new WorkerDecision("user:42", new DecisionStamp(version, "worker-1", epoch, kind), id)

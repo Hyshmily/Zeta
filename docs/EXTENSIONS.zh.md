@@ -87,6 +87,7 @@ public class ZetaObserverConfiguration {
 - **Worker 最多一次广播**：丢失的 `COOL` 不会重放，涉及安全关键的业务状态请自带独立超时兜底。
 - **对端 `REFRESH` 线程归属**：对端 `REFRESH` 的 `afterRefresh`、`afterRefreshDegraded` 与加载后 `onSkipped` 运行在 `zetaPeerRefreshExecutor`（触发拒收降级时不回调）；其余非加载钩子运行在有序分发线程。
 - **`ZetaErrorListener`**：必须快速、线程安全、非阻塞且不抛异常。
+- **与 `SubscriptionMode.AUTO` 的交互**：当 `zeta.cluster.subscriptions` 与 `KeyPolicyRegistry.subscribe(...)` 均为空时，只要注册了任意 `HeatListener`、`SyncListener`、非默认 `HeatPolicy`（非 `HeatPolicy.DEFAULT` / `HeatPolicy.defaults()`）或非默认 `SyncPolicy`（非 `SyncPolicy.defaults()`），App 都会以 `WILDCARD`（`"*"`）模式启动订阅，避免回调静默漏收事件。显式声明订阅前缀即可将自定义监听器与策略纳入窄范围定向推送。
 
 见[设计决策：热度平面](design/heat-and-counting.md#heat-plane)、[对端 REFRESH 隔离与错误处理](design/sync-and-versioning.md#peer-refresh-isolation-and-error-handling)与[故障行为](design/api-and-runtime.md#failure-behaviour)。
 
@@ -94,7 +95,7 @@ public class ZetaObserverConfiguration {
 
 ## 3. 自定义热度策略（HeatPolicy）
 
-注册单个 `@Bean HeatPolicy` 即可替换默认热度动作（`@ConditionalOnMissingBean`）。框架依然负责租约排序、Epoch/版本守卫与监听器派发；策略收到密封的 `HotContext` / `CoolContext`，共享只读 `HeatContext` 查询（`key()`、`decision()`、`fromSnapshot()`、`inPrefix()`、`stripPrefix()`、`entry()`、`hasLiveEntry()`、`isLocalHot()`、`isClusterHot()`、`isHot()`、`isKeepWarmArmed()`、`policy()`）。
+注册单个 `@Bean HeatPolicy` 即可替换默认热度动作（`@ConditionalOnMissingBean`；`HeatPolicy.DEFAULT` / `HeatPolicy.defaults()` 是 `SubscriptionMode.AUTO` 识别的默认单例哨兵）。框架依然负责租约排序、Epoch/版本守卫与监听器派发；策略收到密封的 `HotContext` / `CoolContext`，共享只读 `HeatContext` 查询（`key()`、`decision()`、`fromSnapshot()`、`inPrefix()`、`stripPrefix()`、`entry()`、`hasLiveEntry()`、`isLocalHot()`、`isClusterHot()`、`isHot()`、`isKeepWarmArmed()`、`policy()`）。
 
 ```java
 @Bean
@@ -280,6 +281,7 @@ WorkerDiscovery customWorkerDiscovery(RegistryClient client) {
 
 - `resolve()` 必须轻量且非阻塞；查询异常时返回 `List.of()` 而非抛出（空列表不会断开已有连接）。
 - `WorkerEndpoint(host, port)` 会对 `host` 执行 trim 并校验非空与端口范围 `[1, 65535]`。
+- **Worker 池分组过滤（`zeta.group`）**：保持 `WorkerEndpoint(host, port)` 精简（每个 `Zeta` 实例只对接一个 Worker 池）。`DiscoveryClientWorkerDiscovery` 通过 `?group=<name>&group-meta=zeta.group` 过滤实例（期望组为 `"default"` 时匹配缺失/空白 `group-meta` 或 `"default"`；非默认组要求精确匹配）。自定义 `WorkerDiscovery` 应仅返回归属本 App `zeta.group` 的 Worker；Worker 端也会在 `startCall` 对 `x-zeta-group-bin` 执行快速失败校验（不匹配返回 `PERMISSION_DENIED`）。
 - App 必须直连**每一台**在线 Worker（`N×M` 全网格）——严禁把 Worker 放在单一 L4/L7 VIP 代理之后，否则同 Key 计数会被拆散到不同滑动窗口。
 
 Nacos / Consul / Eureka 完整配置、Spring Cloud `discovery://` 与自定义 Worker 打包见[部署指南 §4](DEPLOY.zh.md#4-注册中心接入nacos--consul--eureka与自定义-worker-打包)及[设计决策：服务发现、重连与帧边界](design/transport-and-reporting.md#discovery-reconnects-and-wire-bounds)。
@@ -319,6 +321,7 @@ assertThat(zeta.getIfPresent("items:1")).isNull();
 try (
   ZetaWorkerContainer worker = new ZetaWorkerContainer()
     .withAppName("order-service")
+    .withGroup("orders")
     .withAuthToken("test-token")
     .withRulesFile(Path.of("src/test/resources/worker-rules.yml"))
 ) {

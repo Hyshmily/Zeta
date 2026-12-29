@@ -83,6 +83,7 @@ public class WorkerDetectionMetrics {
     ALREADY_HOT("already_hot"),
     UNOWNED("unowned"),
     FILTERED("filtered"),
+    UNSUBSCRIBED("unsubscribed"),
     CAPACITY("capacity"),
     STALE("stale");
 
@@ -135,7 +136,7 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_REPLAY_PROMOTED = "zeta.worker.replay.promoted";
   /** FunctionCounter: replay-held keys that graduated to normal organic tracking. */
   public static final String METRIC_REPLAY_GRADUATED = "zeta.worker.replay.graduated";
-  /** FunctionCounter tagged {@code reason=already_hot|unowned|filtered|capacity|stale}: skipped replay keys. */
+  /** FunctionCounter tagged {@code reason=already_hot|unowned|filtered|unsubscribed|capacity|stale}: skipped replay keys. */
   public static final String METRIC_REPLAY_SKIPPED = "zeta.worker.replay.skipped";
   /** Gauge: keys queued in the active paced replay ({@code 0} when idle). */
   public static final String METRIC_REPLAY_QUEUED = "zeta.worker.replay.queued";
@@ -195,6 +196,7 @@ public class WorkerDetectionMetrics {
   private final LongAdder replaySkippedAlreadyHot = new LongAdder();
   private final LongAdder replaySkippedUnowned = new LongAdder();
   private final LongAdder replaySkippedFiltered = new LongAdder();
+  private final LongAdder replaySkippedUnsubscribed = new LongAdder();
   private final LongAdder replaySkippedCapacity = new LongAdder();
   private final LongAdder replaySkippedStale = new LongAdder();
   private final LongAdder rechecks = new LongAdder();
@@ -429,6 +431,16 @@ public class WorkerDetectionMetrics {
       ReplaySkipReason.FILTERED.tag(),
       "keys",
       "Replayed keys skipped by the replay pattern filter"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_SKIPPED,
+      replaySkippedUnsubscribed,
+      "reason",
+      ReplaySkipReason.UNSUBSCRIBED.tag(),
+      "keys",
+      "Replayed keys skipped because no connected App session subscribes to them"
     );
     registerCounter(
       reg,
@@ -680,6 +692,7 @@ public class WorkerDetectionMetrics {
       case ALREADY_HOT -> replaySkippedAlreadyHot.add(count);
       case UNOWNED -> replaySkippedUnowned.add(count);
       case FILTERED -> replaySkippedFiltered.add(count);
+      case UNSUBSCRIBED -> replaySkippedUnsubscribed.add(count);
       case CAPACITY -> replaySkippedCapacity.add(count);
       case STALE -> replaySkippedStale.add(count);
     }

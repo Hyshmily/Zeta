@@ -1,0 +1,4 @@
+# WireCodec golden vector: subscribe-additive (positive, v9)
+# tag: 7 (TAG_SUBSCRIBE), flags: 0x03 (WILDCARD | ADDITIVE), count: 0
+
+07 03 00

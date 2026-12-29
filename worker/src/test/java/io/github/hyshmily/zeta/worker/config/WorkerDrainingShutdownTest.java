@@ -45,7 +45,7 @@ class WorkerDrainingShutdownTest {
   void marksHeartbeatDrainingAfterRefusingTrafficAndBeforePause() {
     List<String> events = new ArrayList<>();
     RecordingMembershipSink sink = new RecordingMembershipSink();
-    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(sink, new WorkerIdentity("worker-d", 9L), "orders");
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(sink, new WorkerIdentity("worker-d", 9L));
     WorkerLifecycle lifecycle = new WorkerLifecycle(
       "orders",
       0L,
@@ -82,7 +82,6 @@ class WorkerDrainingShutdownTest {
     assertThat(drainingMsg.state()).isEqualTo(WorkerState.DRAINING);
     assertThat(drainingMsg.workerId()).isEqualTo("worker-d");
     assertThat(drainingMsg.epoch()).isEqualTo(9L);
-    assertThat(drainingMsg.appName()).isEqualTo("orders");
     assertThat(WireCodec.decodeHeartbeat(producer.heartbeatFrame(lifecycle.state())).state()).isEqualTo(
       WorkerState.DRAINING
     );

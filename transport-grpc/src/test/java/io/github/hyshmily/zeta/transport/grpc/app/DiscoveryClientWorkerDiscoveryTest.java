@@ -163,6 +163,74 @@ class DiscoveryClientWorkerDiscoveryTest implements WorkerDiscoveryContract {
     assertThatThrownBy(() ->
       new DiscoveryClientWorkerDiscovery("zeta-worker", "zeta.grpc.port", 0, client)
     ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      DiscoveryClientWorkerDiscovery.fromUri("discovery://zeta-worker?group=bad!group", client)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      DiscoveryClientWorkerDiscovery.fromUri("discovery://zeta-worker?group=", client)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      DiscoveryClientWorkerDiscovery.fromUri("discovery://zeta-worker?group=a&group=b", client)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      DiscoveryClientWorkerDiscovery.fromUri("discovery://zeta-worker?group-meta=", client)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      DiscoveryClientWorkerDiscovery.fromUri("discovery://zeta-worker?group-meta=a&group-meta=b", client)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      DiscoveryClientWorkerDiscovery.fromUri("discovery://zeta-worker?group=pay", client, 9090, "orders")
+    )
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("conflicts with zeta.group");
+  }
+
+  @Test
+  void filtersInstancesByDefaultAndExplicitGroupWithTrimmedMetadata() {
+    DiscoveryClient client = mock(DiscoveryClient.class);
+    when(client.getInstances("zeta-worker")).thenReturn(
+      List.of(
+        instance("10.0.0.1", Map.of()),
+        instance("10.0.0.2", Map.of("zeta.group", "  ")),
+        instance("10.0.0.3", Map.of("zeta.group", " default ")),
+        instance("10.0.0.4", Map.of("zeta.group", " payments ")),
+        instance("10.0.0.5", Map.of("zeta.group", "other", "pool", "payments"))
+      )
+    );
+
+    DiscoveryClientWorkerDiscovery defaultDiscovery = DiscoveryClientWorkerDiscovery.fromUri(
+      "discovery://zeta-worker",
+      client,
+      9090,
+      "default"
+    );
+    assertThat(defaultDiscovery.resolve()).containsExactly(
+      new WorkerEndpoint("10.0.0.1", 9090),
+      new WorkerEndpoint("10.0.0.2", 9090),
+      new WorkerEndpoint("10.0.0.3", 9090)
+    );
+
+    DiscoveryClientWorkerDiscovery paymentsDiscovery = DiscoveryClientWorkerDiscovery.fromUri(
+      "discovery://zeta-worker",
+      client,
+      9090,
+      "payments"
+    );
+    assertThat(paymentsDiscovery.resolve()).containsExactly(new WorkerEndpoint("10.0.0.4", 9090));
+
+    DiscoveryClientWorkerDiscovery uriGroupDiscovery = DiscoveryClientWorkerDiscovery.fromUri(
+      "discovery://zeta-worker?group=payments",
+      client
+    );
+    assertThat(uriGroupDiscovery.resolve()).containsExactly(new WorkerEndpoint("10.0.0.4", 9090));
+
+    DiscoveryClientWorkerDiscovery customMetaDiscovery = DiscoveryClientWorkerDiscovery.fromUri(
+      "discovery://zeta-worker?group=payments&group-meta=pool",
+      client,
+      9090,
+      "payments"
+    );
+    assertThat(customMetaDiscovery.resolve()).containsExactly(new WorkerEndpoint("10.0.0.5", 9090));
   }
 
   @Test

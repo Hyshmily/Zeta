@@ -4,8 +4,10 @@ name: zeta-worker
 # 默认启动单个 Worker（宿主机 9090 端口）；附加 `--profile cluster` 可启动第二个副本 worker-2（宿主机 9091 端口）。
 # Local build overlay: docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build
 # 本地构建覆盖启动：docker compose -f worker/docker-compose.yml -f worker/docker-compose.build.yml up -d --build
-# Set ZETA_APP_NAME to match the App's zeta.app-name; override the image tag with ZETA_WORKER_TAG.
-# 将 ZETA_APP_NAME 设为与 App 的 zeta.app-name 一致；可通过 ZETA_WORKER_TAG 覆盖镜像标签。
+# Set ZETA_APP_NAME to match the App's zeta.app-name and ZETA_GROUP to split Worker pools (e.g. ZETA_GROUP=orders);
+# override the image tag with ZETA_WORKER_TAG.
+# 将 ZETA_APP_NAME 设为与 App 的 zeta.app-name 一致，并通过 ZETA_GROUP 拆分 Worker 池（如 ZETA_GROUP=orders）；
+# 可通过 ZETA_WORKER_TAG 覆盖镜像标签。
 
 # Shared hardened container defaults reused by all Worker replicas.
 # 所有 Worker 副本复用的容器安全加固与运行默认配置。
@@ -28,6 +30,9 @@ x-worker: &worker
     # Must match every App's zeta.app-name (leaving "default" logs a startup warning).
     # 须与所有 App 的 zeta.app-name 保持一致（保持 "default" 时启动会输出告警）。
     ZETA_APP_NAME: ${ZETA_APP_NAME:-default}
+    # Worker pool group matching every App's zeta.group; run separate stacks with distinct ZETA_GROUP values to split pools.
+    # Worker 池分组名，须与接入 App 的 zeta.group 一致；使用不同 ZETA_GROUP 启动独立栈即可拆分 Worker 池。
+    ZETA_GROUP: ${ZETA_GROUP:-default}
   # Bounded JSON log rotation (3 x 10MB) to prevent disk exhaustion.
   # 限制 JSON 日志轮转上限（3 个文件，每个 10MB），防止容器日志占满磁盘。
   logging:

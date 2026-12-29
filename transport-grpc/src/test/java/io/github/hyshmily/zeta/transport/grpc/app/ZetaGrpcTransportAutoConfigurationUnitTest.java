@@ -23,12 +23,16 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
+import io.github.hyshmily.zeta.endpoint.KeyRedactor;
+import io.github.hyshmily.zeta.policy.SubscriptionMode;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.transport.ReportSink;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.WorkerDiscovery;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import java.util.HashMap;
 import java.util.List;
@@ -91,9 +95,9 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
       provider(null),
       provider(null),
       provider(null),
-      provider(null),
-      staticApp
+      provider(null)
     );
+    ObjectProvider<SubscriptionTracker> noTracker = provider(null);
     try (
       GrpcAppLinks staticLinks = config.grpcAppLinks(
         transport,
@@ -101,6 +105,7 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
         identity,
         staticDiscovery,
         downlink,
+        noTracker,
         noBundles
       )
     ) {
@@ -111,7 +116,17 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
     WorkerDiscovery dnsDiscovery = config.zetaWorkerDiscovery(dnsApp, transport, noFactory);
     assertThat(dnsDiscovery).isInstanceOf(DnsWorkerDiscovery.class);
     assertThat(dnsDiscovery.isDynamic()).isTrue();
-    try (GrpcAppLinks dnsLinks = config.grpcAppLinks(transport, dnsApp, identity, dnsDiscovery, downlink, noBundles)) {
+    try (
+      GrpcAppLinks dnsLinks = config.grpcAppLinks(
+        transport,
+        dnsApp,
+        identity,
+        dnsDiscovery,
+        downlink,
+        noTracker,
+        noBundles
+      )
+    ) {
       assertThat(dnsLinks).isNotNull();
     }
 
@@ -123,6 +138,7 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
         identity,
         customDiscovery,
         downlink,
+        noTracker,
         noBundles
       )
     ) {
@@ -134,7 +150,7 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("DiscoveryClient");
 
-    ZetaGrpcTransportAutoConfiguration.DiscoveryClientFactory factory = (uri, port) -> customDiscovery;
+    ZetaGrpcTransportAutoConfiguration.DiscoveryClientFactory factory = (uri, port, group) -> customDiscovery;
     assertThat(config.zetaWorkerDiscovery(discoveryApp, transport, provider(factory))).isSameAs(customDiscovery);
 
     ZetaAppProperties emptyApp = app("order", List.of());
@@ -171,17 +187,24 @@ class ZetaGrpcTransportAutoConfigurationUnitTest {
       provider(null),
       provider(null),
       provider(null),
-      provider(null),
-      new ZetaAppProperties()
+      provider(null)
     );
+    SubscriptionTracker tracker = new SubscriptionTracker(
+      SubscriptionMode.AUTO,
+      List.of("orders:"),
+      KeyRedactor.of(false)
+    );
+    tracker.resolve(java.util.Set.of(), java.util.Set.of(), java.util.Set.of(), false, false, false, null);
 
-    SmartLifecycle bootstrap = config.grpcLinksBootstrap(links, downlink);
+    SmartLifecycle bootstrap = config.grpcLinksBootstrap(links, downlink, provider(tracker));
     assertThat(bootstrap.isRunning()).isFalse();
     assertThat(bootstrap.getPhase()).isEqualTo(SmartLifecycle.DEFAULT_PHASE - 2048);
     bootstrap.start();
     bootstrap.start();
     assertThat(bootstrap.isRunning()).isTrue();
     verify(links, times(1)).start();
+    tracker.observeKey("payments:1");
+    verify(links).updateSubscription(PrefixSubscription.WILDCARD);
     bootstrap.stop();
     assertThat(bootstrap.isRunning()).isFalse();
 

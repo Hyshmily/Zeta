@@ -78,11 +78,12 @@ public final class HotspotReplayer {
   private static final int MIN_SCANNED_PER_TICK = 1_024;
 
   private final AtomicReference<@Nullable ActiveReplay> active = new AtomicReference<>();
-  private final AtomicBoolean startupReplayTriggered = new AtomicBoolean();
+  private final AtomicBoolean startupLoaded = new AtomicBoolean();
   private final ScheduledExecutorService scheduler;
   private final AtomicLong sequence = new AtomicLong();
   private final WorkerDetectionMetrics metrics;
   private final IntSupplier activeSessionCount;
+  private final Predicate<String> hasSubscriber;
   private final BooleanSupplier activeSupplier;
   private final DecisionSink dispatcher;
   private final HotKeyRegistry registry;
@@ -93,7 +94,19 @@ public final class HotspotReplayer {
   private final String workerId;
   private final String appName;
 
+  @GuardedBy("this")
+  private @Nullable PendingStartup pendingStartup;
+
   private volatile @Nullable ReplaySummary lastSummary;
+
+  private record PendingStartup(
+    List<String> keys,
+    long deadlineWallMs,
+    int totalCandidates,
+    int filtered,
+    int unowned,
+    int capacitySkipped
+  ) {}
 
   /** Optional per-request replay overrides; {@code null} fields inherit tenant defaults. */
   @Internal
@@ -116,6 +129,7 @@ public final class HotspotReplayer {
     boolean started,
     int queued,
     int filtered,
+    int unsubscribed,
     int unowned,
     int capacitySkipped,
     int keysPerSecond,
@@ -134,6 +148,7 @@ public final class HotspotReplayer {
     int alreadyHot,
     int unowned,
     int filtered,
+    int unsubscribed,
     int capacity,
     int stale,
     long startedAtMs,
@@ -154,6 +169,38 @@ public final class HotspotReplayer {
     int maxHotKeys,
     SnapshotSettings snapshotSettings
   ) {
+    this(
+      workerId,
+      appName,
+      rules,
+      registry,
+      dispatcher,
+      metrics,
+      scheduler,
+      store,
+      activeSessionCount,
+      key -> true,
+      activeSupplier,
+      maxHotKeys,
+      snapshotSettings
+    );
+  }
+
+  public HotspotReplayer(
+    String workerId,
+    String appName,
+    RuleResolver rules,
+    HotKeyRegistry registry,
+    DecisionSink dispatcher,
+    WorkerDetectionMetrics metrics,
+    ScheduledExecutorService scheduler,
+    SnapshotStore store,
+    IntSupplier activeSessionCount,
+    Predicate<String> hasSubscriber,
+    BooleanSupplier activeSupplier,
+    int maxHotKeys,
+    SnapshotSettings snapshotSettings
+  ) {
     this.snap = snapshotSettings;
     this.rules = rules;
     this.store = store;
@@ -164,31 +211,165 @@ public final class HotspotReplayer {
     this.scheduler = scheduler;
     this.dispatcher = dispatcher;
     this.maxHotKeys = maxHotKeys;
+    this.hasSubscriber = hasSubscriber;
     this.activeSupplier = activeSupplier;
     this.activeSessionCount = activeSessionCount;
   }
 
   /**
-   * Starts startup replay at most once per Worker incarnation when {@code replayOnStartup} is
-   * enabled, the Worker is active, and at least one App session is connected.
+   * Loads the startup snapshot at most once when {@code replayOnStartup} is enabled, replays keys
+   * covered by active subscriptions, and retains unmatched keys (within {@code maxAge}) so
+   * staggered service startups replay as matching sessions connect or widen.
    */
   public boolean triggerStartupReplayIfReady() {
     if (!snap.replayOnStartup() || !activeSupplier.getAsBoolean() || activeSessionCount.getAsInt() <= 0) {
       return false;
     }
-    if (!startupReplayTriggered.compareAndSet(false, true)) {
-      return false;
+    if (startupLoaded.compareAndSet(false, true)) {
+      return loadAndStartStartupReplay();
     }
+    return triggerPendingStartupIfReady();
+  }
+
+  private boolean loadAndStartStartupReplay() {
     try {
       HotspotSnapshot snapshot = store.readFromFile(MAX_ENTRIES);
       if (snapshot == null || snapshot.entries().isEmpty()) {
         log.debug("No startup snapshot entries found for tenant '{}'", appName);
         return false;
       }
-      StartResult result = startReplay(snapshot, ReplayOptions.DEFAULTS);
-      return result.started();
+      int rate = resolveRate(null);
+      long holdMs = resolveHoldMs(null);
+      long maxAgeMs = resolveMaxAgeMs(null);
+      int maxEntries = Math.min(resolveMaxEntries(null), maxHotKeys);
+      long nowWall = TimeSource.currentTimeMillis();
+      long ageMs = Math.max(0L, nowWall - snapshot.exportedAtMs());
+      int totalCandidates = snapshot.entries().size();
+      if (ageMs > maxAgeMs) {
+        metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.STALE, totalCandidates);
+        lastSummary = new ReplaySummary(
+          "replay-" + sequence.incrementAndGet(),
+          "rejected",
+          "stale",
+          totalCandidates,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          totalCandidates,
+          nowWall,
+          nowWall
+        );
+        return false;
+      }
+      List<String> ready = new ArrayList<>();
+      List<String> waiting = new ArrayList<>();
+      int capacitySkipped = 0;
+      for (HotspotSnapshot.Entry entry : snapshot.entries()) {
+        if (ready.size() + waiting.size() >= maxEntries) {
+          capacitySkipped++;
+          continue;
+        }
+        String key = entry.key();
+        if (hasSubscriber.test(key)) {
+          ready.add(key);
+        } else {
+          waiting.add(key);
+        }
+      }
+      metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.CAPACITY, capacitySkipped);
+      long deadlineWallMs =
+        snapshot.exportedAtMs() > Long.MAX_VALUE - maxAgeMs ? Long.MAX_VALUE : snapshot.exportedAtMs() + maxAgeMs;
+      synchronized (this) {
+        pendingStartup = waiting.isEmpty()
+          ? null
+          : new PendingStartup(List.copyOf(waiting), deadlineWallMs, totalCandidates, 0, 0, capacitySkipped);
+      }
+      if (ready.isEmpty()) {
+        return false;
+      }
+      return launchReplay(
+        "replay-" + sequence.incrementAndGet(),
+        List.copyOf(ready),
+        rate,
+        holdMs,
+        maxAgeMs,
+        totalCandidates,
+        0,
+        0,
+        0,
+        capacitySkipped,
+        nowWall
+      ).started();
     } catch (RuntimeException e) {
       log.warn("Startup hotspot replay skipped for tenant '{}': {}", appName, e.getMessage());
+      return false;
+    }
+  }
+
+  private boolean triggerPendingStartupIfReady() {
+    if (!activeSupplier.getAsBoolean() || activeSessionCount.getAsInt() <= 0 || active.get() != null) {
+      return false;
+    }
+    List<String> ready = new ArrayList<>();
+    PendingStartup current;
+    long nowWall = TimeSource.currentTimeMillis();
+    synchronized (this) {
+      current = pendingStartup;
+      if (current == null) {
+        return false;
+      }
+      if (nowWall > current.deadlineWallMs()) {
+        int expired = current.keys().size();
+        pendingStartup = null;
+        metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.STALE, expired);
+        return false;
+      }
+      List<String> stillWaiting = new ArrayList<>();
+      for (String key : current.keys()) {
+        if (hasSubscriber.test(key)) {
+          ready.add(key);
+        } else {
+          stillWaiting.add(key);
+        }
+      }
+      if (ready.isEmpty()) {
+        return false;
+      }
+      pendingStartup = stillWaiting.isEmpty()
+        ? null
+        : new PendingStartup(
+            List.copyOf(stillWaiting),
+            current.deadlineWallMs(),
+            current.totalCandidates(),
+            current.filtered(),
+            current.unowned(),
+            current.capacitySkipped()
+          );
+    }
+    try {
+      return launchReplay(
+        "replay-" + sequence.incrementAndGet(),
+        List.copyOf(ready),
+        resolveRate(null),
+        resolveHoldMs(null),
+        resolveMaxAgeMs(null),
+        current.totalCandidates(),
+        current.unowned(),
+        current.filtered(),
+        0,
+        current.capacitySkipped(),
+        nowWall
+      ).started();
+    } catch (RuntimeException e) {
+      synchronized (this) {
+        if (pendingStartup == null) {
+          pendingStartup = current;
+        }
+      }
+      log.warn("Pending startup hotspot replay skipped for tenant '{}': {}", appName, e.getMessage());
       return false;
     }
   }
@@ -233,6 +414,7 @@ public final class HotspotReplayer {
         0,
         0,
         0,
+        0,
         totalCandidates,
         nowWall,
         nowWall
@@ -242,6 +424,7 @@ public final class HotspotReplayer {
 
     int filtered = 0;
     int unowned = 0;
+    int unsubscribed = 0;
     int capacitySkipped = 0;
     List<String> keys = new ArrayList<>(Math.min(totalCandidates, maxEntries));
     for (HotspotSnapshot.Entry entry : snapshot.entries()) {
@@ -254,6 +437,10 @@ public final class HotspotReplayer {
         unowned++;
         continue;
       }
+      if (!hasSubscriber.test(key)) {
+        unsubscribed++;
+        continue;
+      }
       if (keys.size() >= maxEntries) {
         capacitySkipped++;
         continue;
@@ -262,6 +449,7 @@ public final class HotspotReplayer {
     }
 
     metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.FILTERED, filtered);
+    metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.UNSUBSCRIBED, unsubscribed);
     metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.UNOWNED, unowned);
     metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.CAPACITY, capacitySkipped);
 
@@ -275,22 +463,52 @@ public final class HotspotReplayer {
         0,
         unowned,
         filtered,
+        unsubscribed,
         capacitySkipped,
         0,
         nowWall,
         nowWall
       );
-      return new StartResult(id, false, 0, filtered, unowned, capacitySkipped, rate, holdMs, maxAgeMs);
+      return new StartResult(id, false, 0, filtered, unsubscribed, unowned, capacitySkipped, rate, holdMs, maxAgeMs);
     }
 
-    ActiveReplay run = new ActiveReplay(
+    return launchReplay(
       id,
       List.copyOf(keys),
+      rate,
+      holdMs,
+      maxAgeMs,
+      totalCandidates,
+      unowned,
+      filtered,
+      unsubscribed,
+      capacitySkipped,
+      nowWall
+    );
+  }
+
+  private StartResult launchReplay(
+    String id,
+    List<String> keys,
+    int rate,
+    long holdMs,
+    long maxAgeMs,
+    int totalCandidates,
+    int unowned,
+    int filtered,
+    int unsubscribed,
+    int capacitySkipped,
+    long nowWall
+  ) {
+    ActiveReplay run = new ActiveReplay(
+      id,
+      keys,
       rate,
       holdMs,
       totalCandidates,
       unowned,
       filtered,
+      unsubscribed,
       capacitySkipped,
       nowWall
     );
@@ -305,7 +523,18 @@ public final class HotspotReplayer {
       lastSummary = run.finish("stopped", "scheduler_rejected");
       throw new IllegalStateException("Replay scheduler rejected task for tenant '" + appName + "'", e);
     }
-    return new StartResult(id, true, keys.size(), filtered, unowned, capacitySkipped, rate, holdMs, maxAgeMs);
+    return new StartResult(
+      id,
+      true,
+      keys.size(),
+      filtered,
+      unsubscribed,
+      unowned,
+      capacitySkipped,
+      rate,
+      holdMs,
+      maxAgeMs
+    );
   }
 
   /** Cancels the currently active replay, if any. */
@@ -424,6 +653,7 @@ public final class HotspotReplayer {
   private final class ActiveReplay {
 
     private final int initialCapacitySkipped;
+    private final int initialUnsubscribed;
     private final int totalCandidates;
     private final long startedAtMs;
     private final List<String> keys;
@@ -452,6 +682,9 @@ public final class HotspotReplayer {
     private int alreadyHot;
 
     @GuardedBy("this")
+    private int unsubscribed;
+
+    @GuardedBy("this")
     private int capacitySkipped;
 
     private ActiveReplay(
@@ -462,6 +695,7 @@ public final class HotspotReplayer {
       int totalCandidates,
       int unowned,
       int filtered,
+      int initialUnsubscribed,
       int initialCapacitySkipped,
       long startedAtMs
     ) {
@@ -472,6 +706,7 @@ public final class HotspotReplayer {
       this.totalCandidates = totalCandidates;
       this.unowned = unowned;
       this.filtered = filtered;
+      this.initialUnsubscribed = initialUnsubscribed;
       this.initialCapacitySkipped = initialCapacitySkipped;
       this.startedAtMs = startedAtMs;
     }
@@ -498,6 +733,7 @@ public final class HotspotReplayer {
         alreadyHot,
         unowned,
         filtered,
+        initialUnsubscribed + unsubscribed,
         initialCapacitySkipped + capacitySkipped,
         0,
         startedAtMs,
@@ -529,6 +765,11 @@ public final class HotspotReplayer {
         while (budget > 0 && scanned < scanCap && nextIndex < keys.size()) {
           String key = keys.get(nextIndex++);
           scanned++;
+          if (!hasSubscriber.test(key)) {
+            unsubscribed++;
+            metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.UNSUBSCRIBED, 1L);
+            continue;
+          }
           if (registry.isHot(key)) {
             alreadyHot++;
             metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.ALREADY_HOT, 1L);
@@ -537,6 +778,11 @@ public final class HotspotReplayer {
           RuleBinding binding = rules.resolveBinding(key);
           HE entry = registry.promoteReplay(key, binding, holdMs);
           if (entry == null) {
+            if (!hasSubscriber.test(key)) {
+              unsubscribed++;
+              metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.UNSUBSCRIBED, 1L);
+              continue;
+            }
             if (registry.isHot(key)) {
               alreadyHot++;
               metrics.countReplaySkipped(WorkerDetectionMetrics.ReplaySkipReason.ALREADY_HOT, 1L);
@@ -565,6 +811,9 @@ public final class HotspotReplayer {
     private void stop(String state, String reason) {
       if (active.compareAndSet(this, null)) {
         lastSummary = finish(state, reason);
+        if ("completed".equals(reason)) {
+          triggerPendingStartupIfReady();
+        }
       }
     }
 
@@ -584,6 +833,7 @@ public final class HotspotReplayer {
         alreadyHot,
         unowned,
         filtered,
+        initialUnsubscribed + unsubscribed,
         initialCapacitySkipped + capacitySkipped,
         0,
         startedAtMs,

@@ -143,6 +143,17 @@ public interface KeyPolicyRegistry {
   void fallbackBatchLoader(BatchCacheLoader<?> loader);
 
   /**
+   * Explicitly declares literal downlink key prefixes (or bare {@code "*"}) to subscribe to from
+   * the Worker cluster. May only be called before the policy store freezes.
+   *
+   * @param prefixes non-blank literal prefixes (e.g. {@code "orders:"}) or bare {@code "*"}
+   * @throws IllegalArgumentException when any entry is {@code null}, blank, or contains {@code '*'}
+   *                                  other than bare {@code "*"}
+   * @throws IllegalStateException    when the policy store is already frozen
+   */
+  void subscribe(String... prefixes);
+
+  /**
    * Scoped builder for one pattern's triggers, pattern TTL contract and optional background
    * loaders. Setters may be chained in any order inside {@link #pattern(String, Consumer)} and are
    * sealed once the callback returns; calling a setter after the scope is closed throws

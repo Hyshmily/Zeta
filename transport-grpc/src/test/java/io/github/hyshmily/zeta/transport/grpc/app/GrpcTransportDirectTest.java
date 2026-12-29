@@ -21,6 +21,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
@@ -28,6 +29,8 @@ import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServerTestAccess;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
@@ -43,7 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
-/** Direct unit and in-process tests for {@link GrpcTransport} ownership, framing, guards, and backoff. */
+/** Direct unit and in-process tests for {@link GrpcTransport} ownership, framing, guards, subscriptions, and backoff. */
 @ZetaIntegrationTest
 class GrpcTransportDirectTest {
 
@@ -53,7 +56,13 @@ class GrpcTransportDirectTest {
   void forChannelDoesNotShutDownCallerChannelOnClose() throws Exception {
     FakeManagedChannel fake = new FakeManagedChannel();
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
-    GrpcTransport fakeTransport = GrpcTransport.forChannel(fake, frame -> {}, scheduler, MAX_FRAME);
+    GrpcTransport fakeTransport = GrpcTransport.forChannel(
+      fake,
+      frame -> {},
+      PrefixSubscription.WILDCARD,
+      scheduler,
+      MAX_FRAME
+    );
     fakeTransport.close();
     fakeTransport.close();
 
@@ -70,10 +79,20 @@ class GrpcTransportDirectTest {
       ManagedChannel real = InProcessChannelBuilder.forName(serverName)
         .directExecutor()
         .maxInboundMessageSize(MAX_FRAME)
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+          )
+        )
         .build();
       try {
-        GrpcTransport transport = GrpcTransport.forChannel(real, frame -> {}, scheduler, MAX_FRAME);
+        GrpcTransport transport = GrpcTransport.forChannel(
+          real,
+          frame -> {},
+          PrefixSubscription.WILDCARD,
+          scheduler,
+          MAX_FRAME
+        );
         Await.until(transport::isConnected);
         transport.close();
         assertThat(real.isShutdown()).isFalse();
@@ -100,9 +119,19 @@ class GrpcTransportDirectTest {
       ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
         .directExecutor()
         .maxInboundMessageSize(MAX_FRAME)
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+          )
+        )
         .build();
-      GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME);
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      );
       try {
         Await.until(transport::isReady);
         WireFrame oversized = frame(WireFrame.TAG_REPORT, MAX_FRAME + 1);
@@ -129,7 +158,15 @@ class GrpcTransportDirectTest {
     FakeManagedChannel channel = new FakeManagedChannel();
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     AtomicInteger encoded = new AtomicInteger();
-    try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME)) {
+    try (
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      )
+    ) {
       channel.state(ConnectivityState.CONNECTING);
       assertThat(transport.send(() -> frame(WireFrame.TAG_REPORT, encoded.incrementAndGet()))).isFalse();
       assertThat(encoded.get()).isZero();
@@ -154,18 +191,25 @@ class GrpcTransportDirectTest {
     FakeManagedChannel channel = new FakeManagedChannel();
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     List<WireFrame> received = new ArrayList<>();
-    try (GrpcTransport transport = GrpcTransport.forChannel(channel, received::add, scheduler, MAX_FRAME)) {
-      FakeManagedChannel.FakeClientCall<TransportMethods.Empty, WireFrame> firstDownlink = channel.latestDownlink();
+    try (
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        received::add,
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      )
+    ) {
+      FakeManagedChannel.FakeClientCall<WireFrame, WireFrame> firstDownlink = channel.latestDownlink();
       FakeManagedChannel.FakeClientCall<WireFrame, TransportMethods.Ack> firstUplink = channel.latestUplink();
 
       firstUplink.closeFromServer(Status.UNAVAILABLE);
       assertThat(scheduler.pendingCount()).isEqualTo(1);
       scheduler.runNext();
 
-      FakeManagedChannel.FakeClientCall<TransportMethods.Empty, WireFrame> secondDownlink = channel.latestDownlink();
+      FakeManagedChannel.FakeClientCall<WireFrame, WireFrame> secondDownlink = channel.latestDownlink();
       assertThat(secondDownlink).isNotSameAs(firstDownlink);
 
-      // Stale callbacks from attempt 1 must neither deliver frames nor displace attempt 2.
       firstDownlink.deliver(frame(WireFrame.TAG_DECISION, 1));
       firstDownlink.closeFromServer(Status.UNAVAILABLE);
       assertThat(received).isEmpty();
@@ -176,7 +220,6 @@ class GrpcTransportDirectTest {
       secondDownlink.deliver(live);
       assertThat(received).containsExactly(live);
 
-      // Closing after close() suppresses late frames from the last generation.
       transport.close();
       secondDownlink.deliver(frame(WireFrame.TAG_DECISION, 3));
       assertThat(received).hasSize(1);
@@ -187,7 +230,15 @@ class GrpcTransportDirectTest {
   void backoffStaysWithinItsJitteredBoundsAndResetsAfterLiveFrameAndTransientFailure() {
     FakeManagedChannel channel = new FakeManagedChannel();
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
-    try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME)) {
+    try (
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      )
+    ) {
       for (int attempt = 0; attempt < 9; attempt++) {
         long base = Math.min(10_000L, 250L << Math.min(attempt, 8));
         long span = base / 2L;
@@ -203,13 +254,11 @@ class GrpcTransportDirectTest {
       assertThat(scheduler.recordedDelaysMillis()).allMatch(delay -> delay <= 10_000L);
       assertThat(channel.resetBackoffCalls()).isEqualTo(1);
 
-      // Live frame resets backoff shift back to 0.
       channel.latestDownlink().deliver(frame(WireFrame.TAG_HEARTBEAT, 4));
       channel.latestUplink().closeFromServer(Status.UNAVAILABLE);
       long resetDelay = scheduler.recordedDelaysMillis().get(scheduler.recordedDelaysMillis().size() - 1);
       assertThat(resetDelay).isBetween(250L, 375L);
 
-      // Closing cancels the pending reconnect future without running it.
       transport.close();
       assertThat(scheduler.pendingCount()).isZero();
     }
@@ -226,7 +275,13 @@ class GrpcTransportDirectTest {
     )) {
       FakeManagedChannel channel = new FakeManagedChannel();
       ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
-      GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME);
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      );
       ThreadWarnAppender appender = new ThreadWarnAppender(Thread.currentThread().getId());
       appender.start();
       logger.addAppender(appender);
@@ -253,7 +308,13 @@ class GrpcTransportDirectTest {
   void closeWhileNotReadyCancelsUplinkAndSendFailureTriggersSingleReconnect() {
     FakeManagedChannel notReady = new FakeManagedChannel();
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
-    GrpcTransport transport = GrpcTransport.forChannel(notReady, frame -> {}, scheduler, MAX_FRAME);
+    GrpcTransport transport = GrpcTransport.forChannel(
+      notReady,
+      frame -> {},
+      PrefixSubscription.WILDCARD,
+      scheduler,
+      MAX_FRAME
+    );
     notReady.state(ConnectivityState.CONNECTING);
     transport.close();
     assertThat(notReady.latestUplink().cancelled()).isTrue();
@@ -261,7 +322,15 @@ class GrpcTransportDirectTest {
 
     FakeManagedChannel failing = new FakeManagedChannel();
     ManualScheduledExecutor failingScheduler = new ManualScheduledExecutor();
-    try (GrpcTransport failingTransport = GrpcTransport.forChannel(failing, frame -> {}, failingScheduler, MAX_FRAME)) {
+    try (
+      GrpcTransport failingTransport = GrpcTransport.forChannel(
+        failing,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        failingScheduler,
+        MAX_FRAME
+      )
+    ) {
       failing.failSend(new IllegalStateException("broken pipe"));
       assertThat(failingTransport.send(frame(WireFrame.TAG_REPORT, 4))).isFalse();
       assertThat(failingTransport.isConnected()).isFalse();
@@ -274,12 +343,19 @@ class GrpcTransportDirectTest {
     FakeManagedChannel channel = new FakeManagedChannel();
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     scheduler.rejectAll(true);
-    try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME)) {
+    try (
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      )
+    ) {
       channel.latestDownlink().closeFromServer(Status.UNAVAILABLE);
       assertThat(transport.isConnected()).isFalse();
       assertThat(scheduler.pendingCount()).isZero();
 
-      // Flag was reset after rejection, so a subsequent live generation can schedule reconnect cleanly.
       scheduler.rejectAll(false);
       transport.open();
       channel.latestDownlink().closeFromServer(Status.UNAVAILABLE);
@@ -311,6 +387,7 @@ class GrpcTransportDirectTest {
             throw new IllegalStateException("listener boom");
           }
         },
+        PrefixSubscription.WILDCARD,
         scheduler,
         MAX_FRAME
       )
@@ -326,8 +403,52 @@ class GrpcTransportDirectTest {
     }
   }
 
+  @Test
+  void subscriptionUpdateWaitsForDownlinkConfirmAndUplinkReadinessThenRetriesAcrossReconnect() {
+    FakeManagedChannel channel = new FakeManagedChannel();
+    channel.uplinkReady(false);
+    ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
+    PrefixSubscription initial = PrefixSubscription.of("orders:");
+    try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, initial, scheduler, MAX_FRAME)) {
+      assertThat(channel.latestDownlink().sent())
+        .singleElement()
+        .satisfies(frame ->
+          assertThat(WireCodec.decodeSubscribe(frame)).isEqualTo(new WireCodec.SubscribeMessage(initial, false))
+        );
+
+      transport.updateSubscription(PrefixSubscription.WILDCARD);
+      assertThat(channel.latestUplink().sent()).isEmpty();
+
+      channel.latestDownlink().deliver(frame(WireFrame.TAG_HEARTBEAT, 4));
+      assertThat(channel.latestUplink().sent()).isEmpty();
+
+      channel.uplinkReady(true);
+      channel.latestUplink().fireOnReady();
+      assertThat(channel.latestUplink().sent())
+        .singleElement()
+        .satisfies(frame ->
+          assertThat(WireCodec.decodeSubscribe(frame)).isEqualTo(
+            new WireCodec.SubscribeMessage(PrefixSubscription.WILDCARD, true)
+          )
+        );
+
+      channel.latestUplink().fireOnReady();
+      assertThat(channel.latestUplink().sent()).hasSize(1);
+
+      channel.latestDownlink().closeFromServer(Status.UNAVAILABLE);
+      scheduler.runNext();
+      assertThat(channel.latestDownlink().sent())
+        .singleElement()
+        .satisfies(frame ->
+          assertThat(WireCodec.decodeSubscribe(frame)).isEqualTo(
+            new WireCodec.SubscribeMessage(PrefixSubscription.WILDCARD, false)
+          )
+        );
+    }
+  }
+
   private static TransportTuning tuning(int maxInbound) {
-    return new TransportTuning(maxInbound, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
+    return new TransportTuning(maxInbound, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L, 0L);
   }
 
   private static WireFrame frame(byte tag, int size) {

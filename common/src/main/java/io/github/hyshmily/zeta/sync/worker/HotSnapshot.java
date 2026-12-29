@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.sync.worker;
 import io.github.hyshmily.zeta.util.Internal;
 import java.util.List;
 import java.util.Objects;
-import org.jspecify.annotations.Nullable;
 
 /**
  * One chunk of the Worker's live HOT set, pushed to a single App session when its downlink opens.
@@ -46,7 +45,6 @@ import org.jspecify.annotations.Nullable;
  * @param chunkIndex   zero-based position of this chunk
  * @param lastChunk    whether this chunk completes the snapshot
  * @param entries      the chunk's keys with their decision versions; empty only for an empty set
- * @param appName      the sending Worker's tenant, or {@code null} when it declares none
  */
 @Internal
 public record HotSnapshot(
@@ -56,8 +54,7 @@ public record HotSnapshot(
   long fenceVersion,
   int chunkIndex,
   boolean lastChunk,
-  List<Entry> entries,
-  @Nullable String appName
+  List<Entry> entries
 ) {
   /** One hot key and the version of the HOT decision that granted its lease. */
   public record Entry(String key, long version) {
@@ -91,6 +88,5 @@ public record HotSnapshot(
       );
     }
     entries = List.copyOf(Objects.requireNonNull(entries, "entries must not be null"));
-    appName = appName == null || appName.isBlank() ? null : appName;
   }
 }

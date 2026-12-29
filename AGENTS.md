@@ -273,6 +273,10 @@ Verification: <commands run> PASS (<modules, tests, failures/errors, coverage>),
   machine-checkable and greppable. The javadoc keeps _why_ the field exists and any ordering or
   visibility argument; it does not repeat which lock. Use `this` for `synchronized` instance
   methods.
+- **Merge related code into existing files; do not split by default.** Prefer adding a method,
+  helper, inner type, or section to the class that owns the concept over creating a new source
+  file. Create a new file only for a distinct domain concept, a published SPI/wire type, or when an
+  existing file would otherwise mix unrelated responsibilities; never split purely for line count.
 - **Logging.** ERROR for genuine failures, WARN for operational risks, DEBUG for expected edges.
   Never WARN/INFO on a hot path; never log inside `forEach`; a load rejection or designed degradation
   logs at DEBUG and the counter/meter carries the volume.

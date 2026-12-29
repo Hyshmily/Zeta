@@ -22,7 +22,6 @@ import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.sync.DecisionPlaneSupport;
 import io.github.hyshmily.zeta.sync.DecisionProperties;
 import io.github.hyshmily.zeta.sync.dispatcher.KeyDispatcher;
-import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.CollectionSizing;
@@ -35,7 +34,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -77,13 +75,10 @@ public class WorkerListener {
 
   private final HeatPolicy policy;
   private final HeatDirectory heatDirectory;
-  private final AppIsolationFilter isolation;
   private final HeatContextFactory contexts;
   private final List<HeatListener> listeners;
   private final @Nullable WarmScheduler warmScheduler;
   private final KeyDispatcher<DispatchTask> dispatcher;
-  private final Predicate<@Nullable String> decisionTenant;
-  private final Predicate<@Nullable String> snapshotTenant;
 
   private final LongAdder coolDispatchRejections = new LongAdder();
   private volatile boolean closed;
@@ -121,7 +116,6 @@ public class WorkerListener {
    * @param listeners     best-effort lifecycle observers
    * @param contexts      factory creating guarded {@link HotContext}/{@link CoolContext} instances
    * @param warmScheduler the local renewal scheduler, or {@code null} when warming is unavailable
-   * @param appName       application name for tenant isolation, or {@code null}/blank to disable
    */
   public WorkerListener(
     DecisionProperties properties,
@@ -130,10 +124,9 @@ public class WorkerListener {
     HeatPolicy policy,
     List<HeatListener> listeners,
     HeatContextFactory contexts,
-    @Nullable WarmScheduler warmScheduler,
-    @Nullable String appName
+    @Nullable WarmScheduler warmScheduler
   ) {
-    this(properties, scheduler, heatDirectory, policy, listeners, contexts, warmScheduler, appName, null);
+    this(properties, scheduler, heatDirectory, policy, listeners, contexts, warmScheduler, null);
   }
 
   /**
@@ -147,7 +140,6 @@ public class WorkerListener {
    * @param listeners     best-effort lifecycle observers
    * @param contexts      factory creating guarded {@link HotContext}/{@link CoolContext} instances
    * @param warmScheduler the local renewal scheduler, or {@code null} when warming is unavailable
-   * @param appName       application name for tenant isolation, or {@code null}/blank to disable
    * @param errorListener optional listener receiving dispatcher task failures, or {@code null} to log
    */
   public WorkerListener(
@@ -158,7 +150,6 @@ public class WorkerListener {
     List<HeatListener> listeners,
     HeatContextFactory contexts,
     @Nullable WarmScheduler warmScheduler,
-    @Nullable String appName,
     @Nullable ZetaErrorListener errorListener
   ) {
     this.heatDirectory = heatDirectory;
@@ -166,9 +157,6 @@ public class WorkerListener {
     this.listeners = List.copyOf(listeners);
     this.contexts = contexts;
     this.warmScheduler = warmScheduler;
-    this.isolation = new AppIsolationFilter(appName);
-    this.decisionTenant = isolation.acceptor(log, "worker decision");
-    this.snapshotTenant = isolation.acceptor(log, "hot snapshot");
     this.dispatcher = new KeyDispatcher<>(
       scheduler,
       "worker-listener",
@@ -201,7 +189,7 @@ public class WorkerListener {
   }
 
   /**
-   * Entry point for one inbound Worker heat decision: decodes through the tenant gate and submits it
+   * Entry point for one inbound Worker heat decision: decodes the frame and submits it
    * to {@link #dispatcher}, falling back to {@link #onDispatchRejected} if refused.
    *
    * <p>The transport owns acknowledgement; this method must not throw for a malformed frame, so a
@@ -215,12 +203,9 @@ public class WorkerListener {
     }
     WorkerDecision decision;
     try {
-      decision = WireCodec.decodeDecision(frame, decisionTenant);
-    } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+      decision = WireCodec.decodeDecision(frame);
+    } catch (IllegalArgumentException e) {
       log.debug("Dropping malformed decision frame: {}", e.toString());
-      return;
-    }
-    if (decision == null) {
       return;
     }
     DecisionStamp stamp = decision.stamp();
@@ -234,11 +219,6 @@ public class WorkerListener {
     if (!accepted) {
       onDispatchRejected(decision);
     }
-  }
-
-  /** Returns the cumulative count of foreign-application Worker decisions dropped since startup. */
-  public long foreignAppDrops() {
-    return isolation.drops();
   }
 
   /**
@@ -277,12 +257,9 @@ public class WorkerListener {
     }
     HotSnapshot chunk;
     try {
-      chunk = WireCodec.decodeHotSnapshot(frame, snapshotTenant);
-    } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+      chunk = WireCodec.decodeHotSnapshot(frame);
+    } catch (IllegalArgumentException e) {
       log.debug("Dropping malformed hot snapshot frame: {}", e.toString());
-      return;
-    }
-    if (chunk == null) {
       return;
     }
 
@@ -319,11 +296,6 @@ public class WorkerListener {
     } else if (assembly.broken()) {
       snapshots.remove(sequence, assembly);
     }
-  }
-
-  /** Returns the most recently dropped foreign sender app name, or {@code null} if none. */
-  public @Nullable String lastForeignApp() {
-    return isolation.lastForeignApp();
   }
 
   /** Returns the cumulative count of COOL decisions refused by the dispatcher and revoked inline. */

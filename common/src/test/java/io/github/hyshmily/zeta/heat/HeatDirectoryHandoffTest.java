@@ -33,8 +33,8 @@ class HeatDirectoryHandoffTest {
   void handoffProtectsNewOwnerAfterStateFlipEvenWithoutRingMembershipChange() {
     ClusterHealth health = new ClusterHealth(30_000L);
     ConsistentHashRing ring = new ConsistentHashRing(100);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w3", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w3", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
     String key = findMigratingKey(snap);
 
@@ -42,7 +42,7 @@ class HeatDirectoryHandoffTest {
     assertThat(heat.grant(hot(key, 1L, "w1", 1L)).newlyHot()).isTrue();
 
     // w3 flips to ACTIVE while ring still holds [w1, w3] with w3 marked WARMING.
-    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, null, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, WorkerState.ACTIVE));
     HeatDirectory.LeaseOutcome transfer = heat.grant(hot(key, 1L, "w3", 1L));
     assertThat(transfer.applied()).isTrue();
     assertThat(transfer.newlyHot()).isFalse();
@@ -58,9 +58,9 @@ class HeatDirectoryHandoffTest {
   void handoffProtectsNewOwnerWhenActiveHeartbeatIsDelayedAndDuringMultiWarming() {
     ClusterHealth health = new ClusterHealth(30_000L);
     ConsistentHashRing ring = new ConsistentHashRing(50);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, null, WorkerState.WARMING));
-    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
     String key = findAnyWarmingKey(snap);
 
@@ -78,8 +78,8 @@ class HeatDirectoryHandoffTest {
   void oldOwnerCoolBeforeNewOwnerHotDoesNotBlockTakeoverOrLeaveZombieLease() {
     ClusterHealth health = new ClusterHealth(30_000L);
     ConsistentHashRing ring = new ConsistentHashRing(100);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w3", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w3", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
     String key = findMigratingKey(snap);
 
@@ -93,7 +93,7 @@ class HeatDirectoryHandoffTest {
     assertThat(heat.isClusterHot(key)).isFalse();
 
     // New owner's HOT immediately overwrites w1's COOL tombstone.
-    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, null, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, WorkerState.ACTIVE));
     HeatDirectory.LeaseOutcome takeover = heat.grant(hot(key, 1L, "w3", 1L));
     assertThat(takeover.applied()).isTrue();
     assertThat(takeover.newlyHot()).isTrue();
@@ -104,8 +104,8 @@ class HeatDirectoryHandoffTest {
   void newOwnerCoolRevokesStaleOldOwnerLeaseAfterActivation() {
     ClusterHealth health = new ClusterHealth(30_000L);
     ConsistentHashRing ring = new ConsistentHashRing(100);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w3", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w3", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
     String key = findMigratingKey(snap);
 
@@ -113,7 +113,7 @@ class HeatDirectoryHandoffTest {
     heat.grant(hot(key, 1L, "w1", 1L));
 
     // w3 flips ACTIVE and sends COOL before this App ever saw HOT(w3).
-    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, null, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, WorkerState.ACTIVE));
     HeatDirectory.LeaseOutcome revoked = heat.revoke(cool(key, 2L, "w3", 1L));
     assertThat(revoked.applied()).isTrue();
     assertThat(revoked.endReason()).isEqualTo(HeatLease.EndReason.COOL);

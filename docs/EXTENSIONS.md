@@ -87,6 +87,7 @@ public class ZetaObserverConfiguration {
 - **At-most-once Worker broadcasts**: Lost `COOL` messages are not replayed; attach independent timeouts to safety-critical business state.
 - **Peer `REFRESH` threads**: For peer `REFRESH`, `afterRefresh`, `afterRefreshDegraded`, and post-load `onSkipped` run on `zetaPeerRefreshExecutor` (rejection fallback fires none); non-load hooks run on the ordered dispatcher.
 - **`ZetaErrorListener`**: Must be fast, thread-safe, non-blocking, and must not throw.
+- **`SubscriptionMode.AUTO` interaction**: When `zeta.cluster.subscriptions` and `KeyPolicyRegistry.subscribe(...)` are both empty, registering any `HeatListener`, `SyncListener`, non-default `HeatPolicy` (anything other than `HeatPolicy.DEFAULT` / `HeatPolicy.defaults()`), or non-default `SyncPolicy` (`SyncPolicy.defaults()`) starts the App in `WILDCARD` (`"*"`) subscription mode so callbacks never miss keys silently. Declaring explicit subscriptions opts custom listeners and policies into narrow prefix-targeted push.
 
 See [design: heat plane](design/heat-and-counting.md#heat-plane), [peer refresh isolation and error handling](design/sync-and-versioning.md#peer-refresh-isolation-and-error-handling), and [failure behaviour](design/api-and-runtime.md#failure-behaviour).
 
@@ -94,7 +95,7 @@ See [design: heat plane](design/heat-and-counting.md#heat-plane), [peer refresh 
 
 ## 3. Custom Heat Actions (`HeatPolicy`)
 
-Expose one `@Bean HeatPolicy` to replace the default heat action (`@ConditionalOnMissingBean`). The framework still enforces lease ordering, epoch/version guards, and listener fan-out; your policy receives sealed `HotContext` / `CoolContext` handles sharing read-only `HeatContext` queries (`key()`, `decision()`, `fromSnapshot()`, `inPrefix()`, `stripPrefix()`, `entry()`, `hasLiveEntry()`, `isLocalHot()`, `isClusterHot()`, `isHot()`, `isKeepWarmArmed()`, `policy()`).
+Expose one `@Bean HeatPolicy` to replace the default heat action (`@ConditionalOnMissingBean`; `HeatPolicy.DEFAULT` / `HeatPolicy.defaults()` is the default singleton sentinel recognized by `SubscriptionMode.AUTO`). The framework still enforces lease ordering, epoch/version guards, and listener fan-out; your policy receives sealed `HotContext` / `CoolContext` handles sharing read-only `HeatContext` queries (`key()`, `decision()`, `fromSnapshot()`, `inPrefix()`, `stripPrefix()`, `entry()`, `hasLiveEntry()`, `isLocalHot()`, `isClusterHot()`, `isHot()`, `isKeepWarmArmed()`, `policy()`).
 
 ```java
 @Bean
@@ -280,6 +281,7 @@ WorkerDiscovery customWorkerDiscovery(RegistryClient client) {
 
 - `resolve()` must be cheap and non-blocking; return `List.of()` on lookup failure instead of throwing (an empty list never closes active streams).
 - `WorkerEndpoint(host, port)` trims `host` and validates non-blank host plus port in `[1, 65535]`.
+- **Pool group filtering (`zeta.group`)**: Keep `WorkerEndpoint(host, port)` clean (one App talks to one Worker pool per `Zeta` instance). `DiscoveryClientWorkerDiscovery` filters instances via `?group=<name>&group-meta=zeta.group` (when expected group is `"default"`, missing/blank `group-meta` and `"default"` match; non-default groups require exact match). Custom `WorkerDiscovery` implementations should return only Workers belonging to the App's `zeta.group`; Workers also enforce `x-zeta-group-bin` fail-closed at `startCall` (`PERMISSION_DENIED` on mismatch).
 - Apps must connect directly to **every** live Worker instance (`N×M` mesh) — never place Workers behind a single L4/L7 VIP, which splits a key's counts across separate sliding windows.
 
 For full Nacos / Consul / Eureka setup, Spring Cloud `discovery://`, and custom Worker packaging, see [DEPLOY §4](DEPLOY.md#4-service-registry-integration-nacos--consul--eureka-and-custom-worker-packaging) and [design: discovery, reconnects and wire bounds](design/transport-and-reporting.md#discovery-reconnects-and-wire-bounds).
@@ -319,6 +321,7 @@ assertThat(zeta.getIfPresent("items:1")).isNull();
 try (
   ZetaWorkerContainer worker = new ZetaWorkerContainer()
     .withAppName("order-service")
+    .withGroup("orders")
     .withAuthToken("test-token")
     .withRulesFile(Path.of("src/test/resources/worker-rules.yml"))
 ) {

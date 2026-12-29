@@ -17,14 +17,17 @@ package io.github.hyshmily.zeta.it.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.it.testkit.ZetaE2ECluster;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.app.GrpcTransport;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -69,15 +72,21 @@ class DualActiveAuthTokenRotationE2ETest {
     AtomicReference<String> app1Token = new AtomicReference<>("t1");
 
     GrpcWorkerServer server = new GrpcWorkerServer(
-      0,
-      ZetaE2ECluster.DEFAULT_TUNING,
-      APP_NAME,
-      List.of("t1"),
-      null,
+      GrpcWorkerServer.Config.singleTenant(
+        0,
+        ZetaAppProperties.DEFAULT_GROUP,
+        ZetaE2ECluster.DEFAULT_TUNING,
+        APP_NAME,
+        List.of("t1"),
+        null,
+        null
+      )
+    );
+    server.on(WireFrame.Tag.REPORT, (tenant, frame) -> reportsReceived.incrementAndGet());
+    server.onSessionOpened(
+      tenant -> WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(0L, "w1", 1L, WorkerState.ACTIVE)),
       null
     );
-    server.on(WireFrame.Tag.REPORT, frame -> reportsReceived.incrementAndGet());
-    server.onSessionOpened(() -> WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(0L, "w1", 1L, APP_NAME)), null);
 
     GrpcTransport app1 = null;
     GrpcTransport appT2 = null;
@@ -87,8 +96,8 @@ class DualActiveAuthTokenRotationE2ETest {
       server.start();
       int port = server.port();
 
-      assertThat(server.verifyAuthToken("t1")).isTrue();
-      assertThat(server.verifyAuthToken("t2")).isFalse();
+      assertThat(server.verifyAuthToken(APP_NAME, "t1")).isTrue();
+      assertThat(server.verifyAuthToken(APP_NAME, "t2")).isFalse();
 
       app1 = connect(port, "app-1", app1Token::get, app1Greetings, reconnector, callExecutor);
       Await.until(() -> server.sessions().size() == 1 && app1Greetings.get() == 1, AWAIT_TIMEOUT);
@@ -96,7 +105,7 @@ class DualActiveAuthTokenRotationE2ETest {
       assertThat(app1.send(reportFrame("k:before"))).isTrue();
       Await.until(() -> reportsReceived.get() == 1, AWAIT_TIMEOUT);
 
-      server.updateAuthTokens(List.of("t2", "t1"));
+      server.updateAuthTokens(APP_NAME, List.of("t2", "t1"));
       assertThat(app1.isConnected()).isTrue();
       assertThat(server.sessions().opened()).isEqualTo(openedAfterApp1);
 
@@ -109,11 +118,11 @@ class DualActiveAuthTokenRotationE2ETest {
       assertThat(probeDownlinkStatus(port, "app-bad", "wrong")).isEqualTo(Status.Code.UNAUTHENTICATED);
 
       app1Token.set("t2");
-      server.updateAuthTokens(List.of("t2"));
+      server.updateAuthTokens(APP_NAME, List.of("t2"));
       assertThat(app1.isConnected()).isTrue();
-      assertThat(server.verifyAuthToken("t1")).isFalse();
-      assertThat(server.verifyAuthToken("t2")).isTrue();
-      assertThat(server.verifyAuthToken(null)).isFalse();
+      assertThat(server.verifyAuthToken(APP_NAME, "t1")).isFalse();
+      assertThat(server.verifyAuthToken(APP_NAME, "t2")).isTrue();
+      assertThat(server.verifyAuthToken(APP_NAME, null)).isFalse();
       assertThat(app1.send(reportFrame("k:after"))).isTrue();
       Await.until(() -> reportsReceived.get() == 2, AWAIT_TIMEOUT);
 
@@ -149,7 +158,9 @@ class DualActiveAuthTokenRotationE2ETest {
       "127.0.0.1",
       port,
       APP_NAME,
+      ZetaAppProperties.DEFAULT_GROUP,
       instanceId,
+      PrefixSubscription.WILDCARD,
       frame -> {
         if (frame.tag() == WireFrame.TAG_HEARTBEAT) {
           greetings.incrementAndGet();
@@ -167,11 +178,8 @@ class DualActiveAuthTokenRotationE2ETest {
     ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build();
     try {
       CompletableFuture<Status.Code> outcome = new CompletableFuture<>();
-      ClientCall<TransportMethods.Empty, WireFrame> call = channel.newCall(
-        TransportMethods.DOWNLINK,
-        CallOptions.DEFAULT
-      );
-      Metadata headers = TransportMethods.handshakeHeaders(APP_NAME, instanceId);
+      ClientCall<WireFrame, WireFrame> call = channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT);
+      Metadata headers = TransportMethods.handshakeHeaders(APP_NAME, ZetaAppProperties.DEFAULT_GROUP, instanceId);
       headers.put(TransportMethods.AUTH_TOKEN, token);
       call.start(
         new ClientCall.Listener<>() {
@@ -188,7 +196,7 @@ class DualActiveAuthTokenRotationE2ETest {
         },
         headers
       );
-      call.sendMessage(TransportMethods.Empty.INSTANCE);
+      call.sendMessage(WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false));
       call.halfClose();
       call.request(1);
       return outcome.join();
@@ -204,7 +212,7 @@ class DualActiveAuthTokenRotationE2ETest {
 
   private static WireFrame reportFrame(String key) {
     return WireCodec.encodeReport(
-      new ReportMessage(1L, APP_NAME, TimeSource.currentTimeMillis(), 1L, new String[] { key }, new long[] { 5L }, 1)
+      new ReportMessage(1L, TimeSource.currentTimeMillis(), 1L, new String[] { key }, new long[] { 5L }, 1)
     );
   }
 

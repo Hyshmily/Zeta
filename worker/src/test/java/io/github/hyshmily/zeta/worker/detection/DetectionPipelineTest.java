@@ -124,6 +124,29 @@ class DetectionPipelineTest {
     verify(dispatcher, never()).submit(any(HE.class));
   }
 
+  @Test
+  void unsubscribedKeyStillUpdatesWindowWithoutPromotingOrDispatching() {
+    when(detector.addCountAtSlice("unsub:1", 5L, 7L, false)).thenReturn(9L);
+    RuleBinding binding = mock(RuleBinding.class);
+    when(view.resolveIfEligible("unsub:1", 9L, null)).thenReturn(binding);
+    DetectionPipeline gated = new DetectionPipeline(
+      detector,
+      rules,
+      registry,
+      dispatcher,
+      null,
+      key -> key.startsWith("orders:"),
+      120_000L,
+      true
+    );
+
+    gated.onReport("unsub:1", 5L, 7L);
+
+    verify(detector).addCountAtSlice("unsub:1", 5L, 7L, false);
+    verify(registry, never()).promote(anyString(), any());
+    verify(dispatcher, never()).submit(any(HE.class));
+  }
+
   private HE stubPromotion(ZetaDecision decision) {
     when(detector.addCountAtSlice("k", 2L, 7L, false)).thenReturn(9L);
     RuleBinding binding = mock(RuleBinding.class);

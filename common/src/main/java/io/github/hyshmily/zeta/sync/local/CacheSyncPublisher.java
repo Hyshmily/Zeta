@@ -22,16 +22,21 @@ import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.transport.wire.ByteWriter;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.TimeSource;
-import io.github.hyshmily.zeta.util.clock.StampClock;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -39,9 +44,9 @@ import org.jspecify.annotations.Nullable;
  * operations), broadcast to every instance of the same application through a {@link SyncSink}.
  *
  * <p>Handles application-level data mutations only; Worker-driven HOT/COOL lifecycle broadcasts
- * are delivered separately to {@link WorkerListener}. Single-key INVALIDATE and REFRESH sends share
- * one per-key deduplication cache over the monotonic {@code dataVersion} space, where strictly
- * newer versions win and an equal-version INVALIDATE outranks a REFRESH.
+ * are delivered separately to {@link WorkerListener}. Multi-key batches are partitioned by active
+ * subscription prefix (or first delimiter segment when wildcard/empty), capped at
+ * {@link #MAX_PARTITION_GROUPS}, so each wire chunk carries a tight {@code routePrefix} LCP.
  *
  * @see SyncReceiver
  * @see SyncEvent
@@ -49,166 +54,115 @@ import org.jspecify.annotations.Nullable;
 @Internal
 public class CacheSyncPublisher {
 
+  /** Maximum distinct non-null partition groups per batch; overflow spills into the remainder. */
+  static final int MAX_PARTITION_GROUPS = 16;
+
   private final SyncSink syncSink;
   private final NodeIdentity identity;
-
-  /** Normalized application name stamped for tenant isolation, or {@code null} if omitted. */
-  private final @Nullable String appName;
   private final long batchPayloadBudget;
-
-  /** Per-key deduplication window tracking the highest claimed {@link BroadcastClaim}. */
   private final Cache<String, BroadcastClaim> recentBroadcasts;
-
   private final LongAdder sendFailureCounter = new LongAdder();
+  private final @Nullable Supplier<PrefixSubscription> subscriptionSupplier;
 
-  /**
-   * Creates a fully initialized {@link CacheSyncPublisher}.
-   *
-   * @param syncSink        the channel broadcasting to every peer instance
-   * @param properties      sync configuration supplying dedup bounds
-   * @param appName         this application's name for tenant isolation, or {@code null}/blank
-   * @param identity        this instance's identity for origin instance and node-id headers
-   */
+  /** Creates a publisher using delimiter-based batch partitioning. */
+  public CacheSyncPublisher(SyncSink syncSink, CacheSyncProperties properties, NodeIdentity identity) {
+    this(syncSink, properties, identity, null);
+  }
+
+  /** Creates a publisher with optional live subscription lookup for batch prefix partitioning. */
   public CacheSyncPublisher(
     SyncSink syncSink,
     CacheSyncProperties properties,
-    @Nullable String appName,
-    NodeIdentity identity
+    NodeIdentity identity,
+    @Nullable Supplier<PrefixSubscription> subscriptionSupplier
   ) {
     this.syncSink = syncSink;
     this.identity = identity;
-    // A blank name declares no tenant, which disables this side's stamping (and makes a receiver
-    // that does declare one treat these frames as foreign).
-    this.appName = appName != null && !appName.isBlank() ? appName : null;
-    // Upper bound on writeSyncHead + varint count: tag(1) + app(5+bytes) + instance(5+bytes) + node(10) + type(1) + id(8) + count(5).
-    long headerBytes =
-      35L +
-      (this.appName == null ? 0L : ByteWriter.utf8Length(this.appName)) +
-      ByteWriter.utf8Length(identity.instanceId());
+    this.subscriptionSupplier = subscriptionSupplier;
+    // Upper bound excluding routePrefix: tag(1) + origin(5+bytes) + node(10) + type(1) + id(8) + count(5).
+    long headerBytes = 30L + ByteWriter.utf8Length(identity.instanceId());
     this.batchPayloadBudget = Math.max(0L, SyncEntry.MAX_BATCH_BYTES - headerBytes);
     this.recentBroadcasts = Caffeine.newBuilder()
-      .expireAfterWrite(CacheSyncProperties.DEDUP_WINDOW_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+      .expireAfterWrite(CacheSyncProperties.DEDUP_WINDOW_MS, TimeUnit.MILLISECONDS)
       .maximumSize(CacheSyncProperties.DEDUP_MAX_SIZE)
       .build();
   }
 
-  /**
-   * Broadcasts a versioned REFRESH sync message triggering peers to reload {@code cacheKey},
-   * skipping sends outranked within the deduplication window.
-   *
-   * @param cacheKey the affected business key
-   * @param version  the positive {@code dataVersion} from {@link StampClock#nextStamp()}
-   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
-   */
+  /** Broadcasts a versioned REFRESH hint, skipping sends outranked inside the dedup window. */
   public boolean broadcastRefresh(String cacheKey, long version) {
     return publishDeduped(cacheKey, SyncType.REFRESH, version);
   }
 
-  /**
-   * Broadcasts a versioned INVALIDATE sync message requesting peers to remove {@code cacheKey}.
-   * An equal-version INVALIDATE replaces any prior REFRESH deduplication claim.
-   *
-   * @param cacheKey the affected business key
-   * @param version  the positive {@code dataVersion} of the invalidation
-   * @return {@code true} if published or intentionally skipped, {@code false} on transport failure
-   */
+  /** Broadcasts a versioned INVALIDATE; equal versions outrank REFRESH in the dedup window. */
   public boolean broadcastInvalidate(String cacheKey, long version) {
     return publishDeduped(cacheKey, SyncType.INVALIDATE, version);
   }
 
-  /**
-   * Broadcasts multi-key invalidations without deduplication, splitting chunks at both
-   * {@link SyncEntry#MAX_BATCH_ENTRIES} and {@link SyncEntry#MAX_BATCH_BYTES}. Callers validate
-   * entries at the public boundary.
-   *
-   * @param entries validated key/version pairs to invalidate; empty is a no-op
-   * @return {@code true} if every chunk published, {@code false} if any send failed
-   */
+  /** Broadcasts multi-key invalidations partitioned by prefix/delimiter and split to wire bounds. */
   public boolean broadcastInvalidateBatch(List<SyncEntry> entries) {
     if (entries.isEmpty()) {
       return true;
     }
-    long chunkBytes = 0L;
-    boolean published = true;
-    List<SyncEntry> chunk = new ArrayList<>(Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES));
-    for (SyncEntry entry : entries) {
-      long cost = entryCost(entry);
-      if (chunkFull(chunk, chunkBytes, cost)) {
-        published &= publishBatchChunk(SyncType.INVALIDATE, chunk);
-        // Safe to reuse: publishBatchChunk encodes and sends synchronously without retaining chunk.
-        chunk.clear();
-        chunkBytes = 0L;
-      }
-      chunk.add(entry);
-      chunkBytes += cost;
+    if (entries.size() == 1) {
+      return publishInvalidateChunk(entries);
     }
-    published &= publishBatchChunk(SyncType.INVALIDATE, chunk);
+    PrefixSubscription sub = subscriptionSupplier == null ? null : subscriptionSupplier.get();
+    boolean useSub = sub != null && !sub.isWildcard() && !sub.isEmpty();
+    if (allShareGroup(entries, sub, useSub)) {
+      return publishInvalidateGroup(entries);
+    }
+
+    boolean published = true;
+    List<SyncEntry> remainder = new ArrayList<>();
+    Map<String, List<SyncEntry>> groups = new LinkedHashMap<>();
+    for (SyncEntry entry : entries) {
+      groupBucket(groups, remainder, partitionKey(entry.key(), sub, useSub)).add(entry);
+    }
+    for (List<SyncEntry> groupEntries : groups.values()) {
+      published &= publishInvalidateGroup(groupEntries);
+    }
+    if (!remainder.isEmpty()) {
+      published &= publishInvalidateGroup(remainder);
+    }
     return published;
   }
 
-  /**
-   * Broadcasts multi-key REFRESH hints, deduplicating each entry through the shared per-key claim
-   * window and splitting chunks at both {@link SyncEntry#MAX_BATCH_ENTRIES} and
-   * {@link SyncEntry#MAX_BATCH_BYTES}.
-   *
-   * <p>A chunk of one entry uses the single-key REFRESH encoding; larger chunks use the batched
-   * REFRESH encoding. When a chunk fails to publish or throws, only claims installed by this call
-   * for that chunk are released.
-   *
-   * @param entries validated key/version pairs to refresh; empty is a no-op
-   * @return number of undelivered entries ({@code 0} when every entry published or was suppressed)
-   */
+  /** Broadcasts deduplicated multi-key REFRESH hints partitioned by prefix/delimiter. */
   public int broadcastRefreshBatch(List<SyncEntry> entries) {
     if (entries.isEmpty()) {
       return 0;
     }
+    PrefixSubscription sub = subscriptionSupplier == null ? null : subscriptionSupplier.get();
+    boolean useSub = sub != null && !sub.isWildcard() && !sub.isEmpty();
+    if (entries.size() == 1 || allShareGroup(entries, sub, useSub)) {
+      return publishUnpartitionedRefresh(entries);
+    }
+
     int failed = 0;
-    long chunkBytes = 0L;
-    int initial = Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES);
-    List<SyncEntry> chunk = new ArrayList<>(initial);
-    List<BroadcastClaim> claims = new ArrayList<>(initial);
+    RefreshGroup remainder = new RefreshGroup();
+    Map<String, RefreshGroup> groups = new LinkedHashMap<>();
     for (SyncEntry entry : entries) {
       BroadcastClaim claim = claim(entry.key(), entry.version(), SyncType.REFRESH);
       if (claim == null) {
         continue;
       }
-      long cost = entryCost(entry);
-      if (chunkFull(chunk, chunkBytes, cost)) {
-        failed += publishRefreshChunk(chunk, claims);
-        chunk.clear();
-        claims.clear();
-        chunkBytes = 0L;
-      }
-      chunk.add(entry);
-      claims.add(claim);
-      chunkBytes += cost;
+      refreshBucket(groups, remainder, partitionKey(entry.key(), sub, useSub)).add(entry, claim);
     }
-    if (!chunk.isEmpty()) {
-      failed += publishRefreshChunk(chunk, claims);
+    for (RefreshGroup group : groups.values()) {
+      failed += publishClaimedRefreshGroup(group.entries, group.claims);
+    }
+    if (!remainder.entries.isEmpty()) {
+      failed += publishClaimedRefreshGroup(remainder.entries, remainder.claims);
     }
     return failed;
   }
 
-  /**
-   * Broadcasts a prefix-scoped clear removing peer entries under {@code prefix} at or below
-   * {@code clearStamp} and recording a scoped watermark. Not deduplicated. Callers validate
-   * {@code prefix} and {@code clearStamp} at the public boundary.
-   *
-   * @param prefix     the validated business key prefix
-   * @param clearStamp the positive data stamp allocated for the clear
-   * @return {@code true} if published, {@code false} on transport failure
-   */
+  /** Broadcasts a prefix-scoped clear removing peer entries under {@code prefix} at or below {@code clearStamp}. */
   public boolean broadcastInvalidatePrefix(String prefix, long clearStamp) {
     return publishSync(SyncType.INVALIDATE_PREFIX, prefix, clearStamp);
   }
 
-  /**
-   * Broadcasts a table-wide clear removing peer entries at or below {@code clearStamp}. Not
-   * deduplicated.
-   *
-   * @param clearStamp the positive data stamp allocated for the clear
-   * @return {@code true} if published, {@code false} on transport failure
-   */
+  /** Broadcasts a table-wide clear removing peer entries at or below {@code clearStamp}. */
   public boolean broadcastInvalidateAll(long clearStamp) {
     return publishSync(SyncType.INVALIDATE_ALL, null, clearStamp);
   }
@@ -218,12 +172,170 @@ public class CacheSyncPublisher {
     return sendFailureCounter.sum();
   }
 
+  private boolean publishInvalidateGroup(List<SyncEntry> entries) {
+    boolean published = true;
+    String chunkLcp = null;
+    long chunkBytes = 0L;
+    List<SyncEntry> chunk = new ArrayList<>(Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES));
+    for (SyncEntry entry : entries) {
+      long cost = entryCost(entry);
+      String nextLcp = chunk.isEmpty() ? entry.key() : WireCodec.commonPrefix(chunkLcp, entry.key());
+      if (chunkFull(chunk, chunkBytes, cost, nextLcp)) {
+        published &= publishInvalidateChunk(chunk);
+        chunk.clear();
+        chunkBytes = 0L;
+        chunkLcp = entry.key();
+      } else {
+        chunkLcp = nextLcp;
+      }
+      chunk.add(entry);
+      chunkBytes += cost;
+    }
+    published &= publishInvalidateChunk(chunk);
+    return published;
+  }
+
+  private boolean publishInvalidateChunk(List<SyncEntry> chunk) {
+    if (chunk.size() == 1) {
+      SyncEntry only = chunk.get(0);
+      return publishSync(SyncType.INVALIDATE, only.key(), only.version());
+    }
+    return publishBatchChunk(SyncType.INVALIDATE, chunk);
+  }
+
+  private int publishUnpartitionedRefresh(List<SyncEntry> entries) {
+    int initial = Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES);
+    List<SyncEntry> claimed = new ArrayList<>(initial);
+    List<BroadcastClaim> claims = new ArrayList<>(initial);
+    for (SyncEntry entry : entries) {
+      BroadcastClaim claim = claim(entry.key(), entry.version(), SyncType.REFRESH);
+      if (claim != null) {
+        claimed.add(entry);
+        claims.add(claim);
+      }
+    }
+    return claimed.isEmpty() ? 0 : publishClaimedRefreshGroup(claimed, claims);
+  }
+
+  private int publishClaimedRefreshGroup(List<SyncEntry> entries, List<BroadcastClaim> allClaims) {
+    int failed = 0;
+    String chunkLcp = null;
+    long chunkBytes = 0L;
+    int initial = Math.min(entries.size(), SyncEntry.MAX_BATCH_ENTRIES);
+    List<SyncEntry> chunk = new ArrayList<>(initial);
+    List<BroadcastClaim> claims = new ArrayList<>(initial);
+    for (int i = 0, n = entries.size(); i < n; i++) {
+      SyncEntry entry = entries.get(i);
+      long cost = entryCost(entry);
+      String nextLcp = chunk.isEmpty() ? entry.key() : WireCodec.commonPrefix(chunkLcp, entry.key());
+      if (chunkFull(chunk, chunkBytes, cost, nextLcp)) {
+        failed += publishRefreshChunk(chunk, claims);
+        chunk.clear();
+        claims.clear();
+        chunkBytes = 0L;
+        chunkLcp = entry.key();
+      } else {
+        chunkLcp = nextLcp;
+      }
+      chunk.add(entry);
+      claims.add(allClaims.get(i));
+      chunkBytes += cost;
+    }
+    if (!chunk.isEmpty()) {
+      failed += publishRefreshChunk(chunk, claims);
+    }
+    return failed;
+  }
+
+  private static List<SyncEntry> groupBucket(
+    Map<String, List<SyncEntry>> groups,
+    List<SyncEntry> remainder,
+    @Nullable String key
+  ) {
+    if (key == null) {
+      return remainder;
+    }
+    List<SyncEntry> existing = groups.get(key);
+    if (existing != null) {
+      return existing;
+    }
+    if (groups.size() >= MAX_PARTITION_GROUPS) {
+      return remainder;
+    }
+    List<SyncEntry> created = new ArrayList<>();
+    groups.put(key, created);
+    return created;
+  }
+
+  private static RefreshGroup refreshBucket(
+    Map<String, RefreshGroup> groups,
+    RefreshGroup remainder,
+    @Nullable String key
+  ) {
+    if (key == null) {
+      return remainder;
+    }
+    RefreshGroup existing = groups.get(key);
+    if (existing != null) {
+      return existing;
+    }
+    if (groups.size() >= MAX_PARTITION_GROUPS) {
+      return remainder;
+    }
+    RefreshGroup created = new RefreshGroup();
+    groups.put(key, created);
+    return created;
+  }
+
+  private static boolean allShareGroup(List<SyncEntry> entries, @Nullable PrefixSubscription sub, boolean useSub) {
+    if (useSub) {
+      PrefixSubscription nonNull = Objects.requireNonNull(sub);
+      String first = nonNull.matchedPrefix(entries.get(0).key());
+      for (int i = 1, n = entries.size(); i < n; i++) {
+        if (!Objects.equals(first, nonNull.matchedPrefix(entries.get(i).key()))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    String firstKey = entries.get(0).key();
+    int firstSep = delimiterIndex(firstKey);
+    for (int i = 1, n = entries.size(); i < n; i++) {
+      String key = entries.get(i).key();
+      int sep = delimiterIndex(key);
+      if (sep != firstSep || (sep > 0 && !firstKey.regionMatches(0, key, 0, sep + 1))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static @Nullable String partitionKey(String key, @Nullable PrefixSubscription sub, boolean useSub) {
+    return useSub ? Objects.requireNonNull(sub).matchedPrefix(key) : delimiterPrefix(key);
+  }
+
+  private static int delimiterIndex(String key) {
+    int colon = key.indexOf(':');
+    int slash = key.indexOf('/');
+    int sep = colon < 0 ? slash : slash < 0 ? colon : Math.min(colon, slash);
+    return sep <= 0 ? -1 : sep;
+  }
+
+  private static @Nullable String delimiterPrefix(String key) {
+    int sep = delimiterIndex(key);
+    return sep < 0 ? null : key.substring(0, sep + 1);
+  }
+
   private static long entryCost(SyncEntry entry) {
     return ByteWriter.utf8Length(entry.key()) + 13L;
   }
 
-  private boolean chunkFull(List<SyncEntry> chunk, long chunkBytes, long cost) {
-    return !chunk.isEmpty() && (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES || chunkBytes + cost > batchPayloadBudget);
+  private boolean chunkFull(List<SyncEntry> chunk, long chunkBytes, long cost, @Nullable String nextLcp) {
+    return (
+      !chunk.isEmpty() &&
+      (chunk.size() == SyncEntry.MAX_BATCH_ENTRIES ||
+        chunkBytes + cost + ByteWriter.encodedNullableStringSize(nextLcp) > batchPayloadBudget)
+    );
   }
 
   private int publishRefreshChunk(List<SyncEntry> chunk, List<BroadcastClaim> claims) {
@@ -245,20 +357,9 @@ public class CacheSyncPublisher {
     }
   }
 
-  /**
-   * Encodes and publishes one bounded batch chunk.
-   *
-   * <p>The binary encoder always produces a well-formed frame for a non-null chunk; an allocation
-   * failure here is an OOM, never a frame that should be silently re-sent as individual messages.
-   *
-   * @param batchType either {@link SyncType#INVALIDATE} or {@link SyncType#REFRESH}
-   * @param chunk     non-empty chunk of at most {@link SyncEntry#MAX_BATCH_ENTRIES} valid entries
-   * @return {@code true} when the frame reached a Worker
-   */
   private boolean publishBatchChunk(SyncType batchType, List<SyncEntry> chunk) {
     return publishFrame(
       WireCodec.encodeSyncBatch(
-        appName,
         identity.instanceId(),
         identity.nodeId(),
         batchType,
@@ -268,17 +369,6 @@ public class CacheSyncPublisher {
     );
   }
 
-  /**
-   * Claims the per-key deduplication slot before publishing and releases the claim whenever the send
-   * did not succeed — a refusal <em>or</em> a throwing sink — so a retry inside the window is not
-   * suppressed. Callers validate {@code cacheKey} and {@code version} at the public boundary. The
-   * claim is taken before the key is encoded, so a suppressed send allocates nothing.
-   *
-   * @param cacheKey the validated business key
-   * @param type     the sync operation type
-   * @param version  the positive data stamp
-   * @return {@code true} if published or suppressed by an equal/newer claim, {@code false} on failure
-   */
   private boolean publishDeduped(String cacheKey, SyncType type, long version) {
     BroadcastClaim claim = claim(cacheKey, version, type);
     if (claim == null) {
@@ -290,21 +380,11 @@ public class CacheSyncPublisher {
       return sent;
     } finally {
       if (!sent) {
-        // Release only our exact claim so a newer concurrent broadcast's claim stays intact.
         recentBroadcasts.asMap().remove(cacheKey, claim);
       }
     }
   }
 
-  /**
-   * Installs a new {@link BroadcastClaim} unless an existing claim outranks it. The fast read
-   * rejects a duplicate without touching the map; the CAS loop installs the winner without the
-   * expire-after-write re-arm that {@code Map.compute} performs even when it returns the resident
-   * instance. Only the winning caller may publish, and only it may release the claim on a transport
-   * failure. A losing candidate leaves the stronger claim in place.
-   *
-   * @return the newly installed claim, or {@code null} when an equal-or-newer claim suppressed it
-   */
   private @Nullable BroadcastClaim claim(String cacheKey, long version, SyncType type) {
     BroadcastClaim current = recentBroadcasts.getIfPresent(cacheKey);
     if (current != null && current.outranks(version, type)) {
@@ -320,44 +400,18 @@ public class CacheSyncPublisher {
       if (existing.outranks(version, type)) {
         return null;
       }
-      // An older or lower-priority claim loses to this send; replace it without re-arming the
-      // entry's expire-after-write window on a losing probe.
       if (claims.replace(cacheKey, existing, candidate)) {
         return candidate;
       }
     }
   }
 
-  /**
-   * Encodes one single-key or clear operation and publishes it.
-   *
-   * @param type    the sync operation
-   * @param key     the business key or prefix, or {@code null} for a table-wide clear
-   * @param version the positive data version
-   * @return {@code true} on success, {@code false} on failure
-   */
   private boolean publishSync(SyncType type, @Nullable String key, long version) {
     return publishFrame(
-      WireCodec.encodeSync(
-        appName,
-        identity.instanceId(),
-        identity.nodeId(),
-        type,
-        TimeSource.currentTimeMillis(),
-        version,
-        key
-      )
+      WireCodec.encodeSync(identity.instanceId(), identity.nodeId(), type, TimeSource.currentTimeMillis(), version, key)
     );
   }
 
-  /**
-   * Hands one finished frame to the sink, counting refused sends without logging (callers aggregate
-   * batch-level behavior). A sink that throws is a failed send too: the counter must not depend on
-   * the transport choosing to report a refusal instead of raising one.
-   *
-   * @param frame the encoded frame
-   * @return {@code true} when at least one Worker accepted the frame, {@code false} otherwise
-   */
   private boolean publishFrame(WireFrame frame) {
     boolean sent = false;
     try {
@@ -370,14 +424,18 @@ public class CacheSyncPublisher {
     }
   }
 
-  /**
-   * One key's deduplication claim.
-   *
-   * <p>A plain class, not a record: {@code publishDeduped} releases its own claim with
-   * {@code Map.remove(key, claim)}, which compares by {@code equals}. A value-equal record would let
-   * a failing publisher remove a claim another thread installed for the same {@code (version, type)}
-   * and reopen the duplicate window. Identity is the claim's identity.
-   */
+  private static final class RefreshGroup {
+
+    private final List<SyncEntry> entries = new ArrayList<>();
+    private final List<BroadcastClaim> claims = new ArrayList<>();
+
+    private void add(SyncEntry entry, BroadcastClaim claim) {
+      entries.add(entry);
+      claims.add(claim);
+    }
+  }
+
+  /** Identity-compared deduplication claim so failures only release their own slot. */
   private static final class BroadcastClaim {
 
     private final long version;
@@ -388,11 +446,6 @@ public class CacheSyncPublisher {
       this.type = type;
     }
 
-    /**
-     * Whether this claim suppresses an incoming {@code (version, type)} send. A strictly newer
-     * version wins outright; on an equal version the higher-priority type wins, so a control
-     * message is not dropped by a value carrying the same stamp.
-     */
     private boolean outranks(long incomingVersion, SyncType incomingType) {
       return version != incomingVersion ? version > incomingVersion : type.priority() >= incomingType.priority();
     }

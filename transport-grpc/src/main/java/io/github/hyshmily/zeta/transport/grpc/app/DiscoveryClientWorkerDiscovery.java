@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.app;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.WorkerDiscovery;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
@@ -35,12 +36,13 @@ import org.springframework.cloud.client.discovery.DiscoveryClient;
 
 /**
  * Worker discovery backed by Spring Cloud {@link DiscoveryClient}: parses
- * {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>]}, maps each instance's host
- * and metadata gRPC port (falling back to {@code defaultPort}) to a sorted, deduplicated
+ * {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>&group=<name>&group-meta=<key>]},
+ * filters instances by Worker pool group, maps each match to a sorted deduplicated
  * {@link WorkerEndpoint} list, and relays push change notifications to subscribers.
  *
- * <p>A lookup failure returns an empty list rather than throwing so callers keep live streams
- * untouched during transient registry outages.
+ * <p>When {@code group} is {@value ZetaAppProperties#DEFAULT_GROUP}, instances with missing, blank,
+ * or {@code "default"} metadata match. Any non-default group requires an exact trimmed metadata
+ * match. Lookup failures return an empty list so callers keep live streams during outages.
  */
 @Internal
 @Slf4j
@@ -48,6 +50,9 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
 
   /** Default instance metadata key carrying a Worker's gRPC stream port. */
   public static final String DEFAULT_PORT_META = "zeta.grpc.port";
+
+  /** Default instance metadata key carrying a Worker's pool group. */
+  public static final String DEFAULT_GROUP_META = "zeta.group";
 
   /** Default gRPC stream port when metadata omits {@link #DEFAULT_PORT_META}. */
   public static final int DEFAULT_PORT = TransportProperties.DEFAULT_PORT;
@@ -63,82 +68,95 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
   private final AtomicBoolean badPortWarned = new AtomicBoolean();
   private final AtomicBoolean failureLogged = new AtomicBoolean();
   private final DiscoveryClient client;
+  private final String groupMetaKey;
   private final String portMetaKey;
   private final String serviceId;
   private final int defaultPort;
+  private final String group;
 
-  /**
-   * Parses {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>]} and binds it to
-   * {@code client}, using {@link #DEFAULT_PORT} when {@code ?default-port=} is omitted.
-   *
-   * @param rawUri the discovery URI
-   * @param client the Spring Cloud discovery client
-   * @return the configured discovery bridge
-   * @throws IllegalArgumentException when the URI is malformed or carries unsupported parameters
-   */
+  /** Parses {@code discovery://...} using {@link #DEFAULT_PORT} and no external group constraint. */
   public static DiscoveryClientWorkerDiscovery fromUri(String rawUri, DiscoveryClient client) {
-    return fromUri(rawUri, client, DEFAULT_PORT);
+    return fromUri(rawUri, client, DEFAULT_PORT, null);
   }
 
-  /**
-   * Parses {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>]} and binds it to
-   * {@code client}, falling back to {@code fallbackPort} when {@code ?default-port=} is omitted.
-   */
+  /** Parses {@code discovery://...} using {@code fallbackPort} and no external group constraint. */
   public static DiscoveryClientWorkerDiscovery fromUri(String rawUri, DiscoveryClient client, int fallbackPort) {
-    Objects.requireNonNull(client, "client must not be null");
-    String trimmed = rawUri == null ? "" : rawUri.trim();
-    URI parsed;
-    try {
-      parsed = URI.create(trimmed);
-    } catch (IllegalArgumentException e) {
-      throw new IllegalArgumentException("Invalid discovery:// Worker URI: " + rawUri, e);
-    }
-    if (
-      !"discovery".equalsIgnoreCase(parsed.getScheme()) ||
-      !trimmed.regionMatches(true, 0, URI_SCHEME, 0, URI_SCHEME.length())
-    ) {
-      throw new IllegalArgumentException("Worker discovery URI must start with discovery://, got: " + rawUri);
-    }
-    if (parsed.getUserInfo() != null) {
-      throw new IllegalArgumentException("Worker discovery URI must not contain user info, got: " + rawUri);
-    }
-    if (parsed.getFragment() != null) {
-      throw new IllegalArgumentException("Worker discovery URI must not contain a fragment, got: " + rawUri);
-    }
-    String host = parsed.getHost();
-    if (host == null || host.isBlank()) {
-      throw new IllegalArgumentException("Worker discovery URI must specify a serviceId, got: " + rawUri);
-    }
-    if (parsed.getPort() != -1) {
-      throw new IllegalArgumentException("Worker discovery URI must not specify a numeric port, got: " + rawUri);
-    }
-    String path = parsed.getRawPath();
-    if (path != null && !path.isEmpty() && !"/".equals(path)) {
-      throw new IllegalArgumentException("Worker discovery URI must not contain a path, got: " + rawUri);
-    }
-    QueryOptions options = parseQuery(parsed.getRawQuery(), rawUri, fallbackPort);
-    return new DiscoveryClientWorkerDiscovery(host, options.portMetaKey(), options.defaultPort(), client);
+    return fromUri(rawUri, client, fallbackPort, null);
   }
 
   /**
-   * Creates a discovery bridge querying {@code serviceId} through {@code client}.
-   *
-   * @param serviceId   registry service id
-   * @param portMetaKey metadata key holding the Worker gRPC port
-   * @param defaultPort fallback port when {@code portMetaKey} is absent or blank, in {@code [1, 65535]}
-   * @param client      Spring Cloud discovery client
+   * Parses {@code discovery://...} with {@code fallbackPort} and optional {@code configuredGroup}.
+   * Fails fast if both {@code configuredGroup} and {@code ?group=} are present with different values.
+   */
+  public static DiscoveryClientWorkerDiscovery fromUri(
+    String rawUri,
+    DiscoveryClient client,
+    int fallbackPort,
+    @Nullable String configuredGroup
+  ) {
+    Objects.requireNonNull(client, "client must not be null");
+    String normalizedConfigured =
+      configuredGroup == null ? null : WorkerUri.requireGroup(configuredGroup, "zeta.group");
+    URI parsed = WorkerUri.parseServiceUri(rawUri, "discovery", URI_SCHEME, "discovery");
+    QueryOptions options = parseQuery(parsed.getRawQuery(), rawUri, fallbackPort);
+    String effectiveGroup;
+    if (normalizedConfigured == null) {
+      effectiveGroup = options.group() != null ? options.group() : ZetaAppProperties.DEFAULT_GROUP;
+    } else if (options.group() != null && !options.group().equals(normalizedConfigured)) {
+      throw new IllegalArgumentException(
+        "Worker discovery URI group '" +
+          options.group() +
+          "' conflicts with zeta.group '" +
+          normalizedConfigured +
+          "': " +
+          rawUri
+      );
+    } else {
+      effectiveGroup = normalizedConfigured;
+    }
+    return new DiscoveryClientWorkerDiscovery(
+      parsed.getHost(),
+      options.portMetaKey(),
+      options.defaultPort(),
+      effectiveGroup,
+      options.groupMetaKey(),
+      client
+    );
+  }
+
+  /**
+   * Creates a discovery bridge filtering instances against {@link ZetaAppProperties#DEFAULT_GROUP}
+   * and {@link #DEFAULT_GROUP_META}.
    */
   public DiscoveryClientWorkerDiscovery(String serviceId, String portMetaKey, int defaultPort, DiscoveryClient client) {
+    this(serviceId, portMetaKey, defaultPort, ZetaAppProperties.DEFAULT_GROUP, DEFAULT_GROUP_META, client);
+  }
+
+  /**
+   * Creates a discovery bridge querying {@code serviceId} through {@code client} and filtering
+   * instances by {@code group} and {@code groupMetaKey}.
+   */
+  public DiscoveryClientWorkerDiscovery(
+    String serviceId,
+    String portMetaKey,
+    int defaultPort,
+    String group,
+    String groupMetaKey,
+    DiscoveryClient client
+  ) {
     if (serviceId == null || serviceId.isBlank()) {
       throw new IllegalArgumentException("serviceId must not be blank");
     }
     if (portMetaKey == null || portMetaKey.isBlank()) {
       throw new IllegalArgumentException("portMetaKey must not be blank");
     }
-    if (defaultPort < 1 || defaultPort > 65_535) {
-      throw new IllegalArgumentException("defaultPort must be in [1, 65535], got: " + defaultPort);
+    if (groupMetaKey == null || groupMetaKey.isBlank()) {
+      throw new IllegalArgumentException("groupMetaKey must not be blank");
     }
+    WorkerUri.requirePort(defaultPort, "defaultPort");
+    this.group = WorkerUri.requireGroup(group, "group");
     this.client = Objects.requireNonNull(client, "client must not be null");
+    this.groupMetaKey = groupMetaKey.trim();
     this.portMetaKey = portMetaKey.trim();
     this.serviceId = serviceId.trim();
     this.defaultPort = defaultPort;
@@ -152,7 +170,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
       List<ServiceInstance> instances = client.getInstances(serviceId);
       if (instances != null) {
         for (ServiceInstance instance : instances) {
-          if (instance == null) {
+          if (instance == null || !matchesGroup(instance)) {
             continue;
           }
           String host = instance.getHost();
@@ -201,6 +219,16 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     }
   }
 
+  private boolean matchesGroup(ServiceInstance instance) {
+    Map<String, String> metadata = instance.getMetadata();
+    String rawGroup = metadata == null ? null : metadata.get(groupMetaKey);
+    String instanceGroup = rawGroup == null ? "" : rawGroup.trim();
+    if (ZetaAppProperties.DEFAULT_GROUP.equals(group)) {
+      return instanceGroup.isEmpty() || ZetaAppProperties.DEFAULT_GROUP.equals(instanceGroup);
+    }
+    return group.equals(instanceGroup);
+  }
+
   private int resolvePort(ServiceInstance instance) {
     Map<String, String> metadata = instance.getMetadata();
     String rawPort = metadata == null ? null : metadata.get(portMetaKey);
@@ -209,7 +237,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     }
     try {
       int port = Integer.parseInt(rawPort.trim());
-      if (port >= 1 && port <= 65_535) {
+      if (port >= WorkerUri.MIN_PORT && port <= WorkerUri.MAX_PORT) {
         return port;
       }
     } catch (NumberFormatException ignored) {
@@ -241,10 +269,12 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
 
   private static QueryOptions parseQuery(@Nullable String rawQuery, String uri, int fallbackPort) {
     if (rawQuery == null || rawQuery.isEmpty()) {
-      return new QueryOptions(DEFAULT_PORT_META, fallbackPort);
+      return new QueryOptions(DEFAULT_PORT_META, fallbackPort, null, DEFAULT_GROUP_META);
     }
+    String groupMetaKey = null;
     String portMetaKey = null;
     int defaultPort = -1;
+    String group = null;
     for (String param : rawQuery.split("&")) {
       if (param.isEmpty()) {
         continue;
@@ -256,43 +286,42 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
       String key = param.substring(0, eq);
       String value = param.substring(eq + 1);
       switch (key) {
-        case "port-meta" -> {
-          if (portMetaKey != null) {
-            throw new IllegalArgumentException("Duplicate port-meta parameter in Worker discovery URI: " + uri);
-          }
-          if (value.isBlank()) {
-            throw new IllegalArgumentException("port-meta must not be blank in Worker discovery URI: " + uri);
-          }
-          portMetaKey = value.trim();
-        }
+        case "port-meta" -> portMetaKey = WorkerUri.requireUniqueQueryValue(
+          portMetaKey,
+          "port-meta",
+          value,
+          "discovery",
+          uri
+        );
         case "default-port" -> {
           if (defaultPort != -1) {
             throw new IllegalArgumentException("Duplicate default-port parameter in Worker discovery URI: " + uri);
           }
-          defaultPort = parsePortValue(value.trim(), uri);
+          defaultPort = WorkerUri.parsePort(value.trim(), "default-port", uri);
         }
+        case "group" -> {
+          String unique = WorkerUri.requireUniqueQueryValue(group, "group", value, "discovery", uri);
+          group = WorkerUri.requireGroup(unique, "group");
+        }
+        case "group-meta" -> groupMetaKey = WorkerUri.requireUniqueQueryValue(
+          groupMetaKey,
+          "group-meta",
+          value,
+          "discovery",
+          uri
+        );
         default -> throw new IllegalArgumentException(
-          "Worker discovery URI only supports port-meta and default-port, got: " + uri
+          "Worker discovery URI only supports port-meta, default-port, group, and group-meta, got: " + uri
         );
       }
     }
     return new QueryOptions(
       portMetaKey == null ? DEFAULT_PORT_META : portMetaKey,
-      defaultPort == -1 ? fallbackPort : defaultPort
+      defaultPort == -1 ? fallbackPort : defaultPort,
+      group,
+      groupMetaKey == null ? DEFAULT_GROUP_META : groupMetaKey
     );
   }
 
-  private static int parsePortValue(String value, String uri) {
-    try {
-      int port = Integer.parseInt(value);
-      if (port >= 1 && port <= 65_535) {
-        return port;
-      }
-    } catch (NumberFormatException ignored) {
-      // Handled by the shared range error below.
-    }
-    throw new IllegalArgumentException("default-port must be in [1, 65535] in Worker discovery URI: " + uri);
-  }
-
-  private record QueryOptions(String portMetaKey, int defaultPort) {}
+  private record QueryOptions(String portMetaKey, int defaultPort, @Nullable String group, String groupMetaKey) {}
 }

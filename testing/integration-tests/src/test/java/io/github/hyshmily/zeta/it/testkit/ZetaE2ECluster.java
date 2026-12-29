@@ -47,7 +47,8 @@ public final class ZetaE2ECluster implements AutoCloseable {
     30_000L,
     10_000L,
     true,
-    22_500L
+    22_500L,
+    0L
   );
 
   private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);

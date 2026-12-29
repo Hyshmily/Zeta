@@ -27,7 +27,6 @@ import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -61,13 +60,11 @@ public class WireCodecBenchmark {
   private static final long ORIGIN_NODE_ID = 42L;
   private static final long VERSION = 12_345L;
   private static final long EPOCH = 7L;
-  private static final String APP_NAME = "bench-app";
   private static final String WORKER_ID = "worker-01";
   private static final String CACHE_KEY = "bench:user:42";
   private static final String SELF_INSTANCE = "app-self";
   private static final String ORIGIN_INSTANCE = "app-origin";
-  private static final Predicate<String> ACCEPT_APP = app -> true;
-  private static final WireCodec.ReportGate ACCEPT_REPORT = (app, ts, epoch, size) -> true;
+  private static final WireCodec.ReportGate ACCEPT_REPORT = (ts, epoch, size) -> true;
 
   private WorkerHeartbeatMessage heartbeat;
   private List<SyncEntry> syncEntries;
@@ -90,15 +87,14 @@ public class WireCodecBenchmark {
       entries.add(new SyncEntry(keys[i], VERSION + i));
     }
 
-    report = new ReportMessage(MSG_ID, APP_NAME, MSG_ID, EPOCH, keys, counts, BATCH_SIZE);
+    report = new ReportMessage(MSG_ID, MSG_ID, EPOCH, keys, counts, BATCH_SIZE);
     syncEvent = new SyncEvent(CACHE_KEY, SyncType.INVALIDATE, VERSION, MSG_ID);
     syncEntries = List.copyOf(entries);
-    heartbeat = new WorkerHeartbeatMessage(MSG_ID, WORKER_ID, EPOCH, APP_NAME);
+    heartbeat = new WorkerHeartbeatMessage(MSG_ID, WORKER_ID, EPOCH);
 
     reportFrame = WireCodec.encodeReport(report);
-    decisionFrame = WireCodec.encodeDecision(CACHE_KEY, DecisionKind.HOT, VERSION, EPOCH, MSG_ID, WORKER_ID, APP_NAME);
+    decisionFrame = WireCodec.encodeDecision(CACHE_KEY, DecisionKind.HOT, VERSION, EPOCH, MSG_ID, WORKER_ID);
     syncFrame = WireCodec.encodeSync(
-      APP_NAME,
       ORIGIN_INSTANCE,
       ORIGIN_NODE_ID,
       syncEvent.type(),
@@ -106,7 +102,13 @@ public class WireCodecBenchmark {
       syncEvent.version(),
       syncEvent.key()
     );
-    syncBatchFrame = WireCodec.encodeSyncBatch(APP_NAME, ORIGIN_INSTANCE, ORIGIN_NODE_ID, MSG_ID, syncEntries);
+    syncBatchFrame = WireCodec.encodeSyncBatch(
+      ORIGIN_INSTANCE,
+      ORIGIN_NODE_ID,
+      SyncType.INVALIDATE,
+      MSG_ID,
+      syncEntries
+    );
     heartbeatFrame = WireCodec.encodeHeartbeat(heartbeat);
   }
 
@@ -122,18 +124,17 @@ public class WireCodecBenchmark {
 
   @Benchmark
   public WireFrame encodeDecision() {
-    return WireCodec.encodeDecision(CACHE_KEY, DecisionKind.HOT, VERSION, EPOCH, MSG_ID, WORKER_ID, APP_NAME);
+    return WireCodec.encodeDecision(CACHE_KEY, DecisionKind.HOT, VERSION, EPOCH, MSG_ID, WORKER_ID);
   }
 
   @Benchmark
   public WorkerDecision decodeDecision() {
-    return WireCodec.decodeDecision(decisionFrame, ACCEPT_APP);
+    return WireCodec.decodeDecision(decisionFrame);
   }
 
   @Benchmark
   public WireFrame encodeSync() {
     return WireCodec.encodeSync(
-      APP_NAME,
       ORIGIN_INSTANCE,
       ORIGIN_NODE_ID,
       syncEvent.type(),
@@ -145,17 +146,17 @@ public class WireCodecBenchmark {
 
   @Benchmark
   public WireCodec.DecodedSync decodeSync() {
-    return WireCodec.decodeSync(syncFrame, ACCEPT_APP, SELF_INSTANCE);
+    return WireCodec.decodeSync(syncFrame, SELF_INSTANCE);
   }
 
   @Benchmark
   public WireFrame encodeSyncBatch() {
-    return WireCodec.encodeSyncBatch(APP_NAME, ORIGIN_INSTANCE, ORIGIN_NODE_ID, MSG_ID, syncEntries);
+    return WireCodec.encodeSyncBatch(ORIGIN_INSTANCE, ORIGIN_NODE_ID, SyncType.INVALIDATE, MSG_ID, syncEntries);
   }
 
   @Benchmark
   public WireCodec.DecodedSync decodeSyncBatch() {
-    return WireCodec.decodeSync(syncBatchFrame, ACCEPT_APP, SELF_INSTANCE);
+    return WireCodec.decodeSync(syncBatchFrame, SELF_INSTANCE);
   }
 
   @Benchmark

@@ -200,7 +200,7 @@ public final class ZetaFixture implements AutoCloseable {
       entryLifecycle,
       loadProperties.effectiveRefreshConcurrency(loadMaxPool)
     );
-    CacheSyncPublisher syncPublisher = new CacheSyncPublisher(syncSink, syncProperties, builder.appName, identity);
+    CacheSyncPublisher syncPublisher = new CacheSyncPublisher(syncSink, syncProperties, identity);
     this.broadcastBuffer = new BroadcastBuffer(scheduler, syncPublisher, syncProperties.flushDelayMillis(), executor);
     this.accessCounter = new AccessCounter(
       detector,
@@ -240,7 +240,6 @@ public final class ZetaFixture implements AutoCloseable {
       scheduler,
       new SyncPolicy() {},
       syncContext,
-      builder.appName,
       stampClock,
       identity
     );
@@ -258,8 +257,7 @@ public final class ZetaFixture implements AutoCloseable {
       new HeatPolicy() {},
       List.of(),
       contextFactory,
-      null,
-      builder.appName
+      null
     );
   }
 

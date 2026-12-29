@@ -98,7 +98,7 @@ class KeyReporterTest {
   }
 
   private static void registerWorker(HealthView hv, String workerId) {
-    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, null));
+    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L));
   }
 
   private static void record(AccessCounter counter, String key) {

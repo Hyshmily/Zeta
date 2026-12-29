@@ -42,7 +42,7 @@ class WorkerBroadcasterDeliveryOutcomesTest {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
       WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(registry);
-      WorkerBroadcaster broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", metrics, 30_000L, 65_536L);
+      WorkerBroadcaster broadcaster = new WorkerBroadcaster(sink, IDENTITY, metrics, 30_000L, 65_536L);
 
       assertThat(broadcaster.send("sent-hot", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.SENT
@@ -106,7 +106,6 @@ class WorkerBroadcasterDeliveryOutcomesTest {
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       sink,
       IDENTITY,
-      "order",
       new WorkerDetectionMetrics(null),
       30_000L,
       65_536L
@@ -133,7 +132,6 @@ class WorkerBroadcasterDeliveryOutcomesTest {
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       sink,
       IDENTITY,
-      "order",
       new WorkerDetectionMetrics(null),
       30_000L,
       65_536L
@@ -152,7 +150,6 @@ class WorkerBroadcasterDeliveryOutcomesTest {
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       sink,
       IDENTITY,
-      "order",
       new WorkerDetectionMetrics(null),
       90L,
       65_536L

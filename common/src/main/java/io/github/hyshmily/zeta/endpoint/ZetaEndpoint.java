@@ -34,8 +34,9 @@ import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -65,6 +66,9 @@ public class ZetaEndpoint {
   @Builder.Default
   private final String appName = "default";
 
+  @Builder.Default
+  private final String group = "default";
+
   private final NodeIdentity identity;
   private final @Nullable KeepWarm keepWarm;
   private final @Nullable TtlPolicy ttlPolicy;
@@ -72,12 +76,12 @@ public class ZetaEndpoint {
   private final @Nullable HealthView healthView;
   private final @Nullable ConsistentHashRing ring;
   private final @Nullable HotKeyCache hotKeyCache;
-  private final @Nullable SyncReceiver syncReceiver;
   private final @Nullable AccessCounter accessCounter;
   private final @Nullable KeyPolicyStore policyStore;
   private final @Nullable KeyReporter hotKeyReporter;
   private final @Nullable HeatDirectory heatDirectory;
   private final @Nullable WorkerListener workerListener;
+  private final @Nullable SubscriptionTracker subscriptionTracker;
   private final @Nullable Cache<String, CacheEntry> caffeineCache;
   private final @Nullable CircuitBreakerRegistry circuitBreakers;
 
@@ -106,6 +110,7 @@ public class ZetaEndpoint {
   private Map<String, Object> summary() {
     Map<String, Object> info = new LinkedHashMap<>();
     info.put("appName", appName);
+    info.put("group", group);
     info.put("instanceId", identity.instanceId());
     info.put("nodeId", identity.nodeId());
     info.put("local", buildLocal());
@@ -194,16 +199,33 @@ public class ZetaEndpoint {
     if (heatDirectory != null) {
       cluster.put("leases", heatDirectory.leaseCount());
     }
-    long foreignDrops = 0L;
-    if (syncReceiver != null) {
-      foreignDrops += syncReceiver.foreignAppDrops();
-    }
     if (workerListener != null) {
-      foreignDrops += workerListener.foreignAppDrops();
       cluster.put("coolDispatchRejections", workerListener.coolDispatchRejections());
     }
-    cluster.put("foreignAppDrops", foreignDrops);
+    if (subscriptionTracker != null) {
+      cluster.put("subscription", buildSubscription(subscriptionTracker));
+    }
     return cluster;
+  }
+
+  private Map<String, Object> buildSubscription(SubscriptionTracker tracker) {
+    PrefixSubscription current = tracker.current();
+    List<String> prefixes = current.prefixes();
+    List<String> rendered;
+    if (prefixes.isEmpty()) {
+      rendered = List.of();
+    } else {
+      rendered = new ArrayList<>(prefixes.size());
+      for (String prefix : prefixes) {
+        rendered.add(keyRedactor.redact(prefix));
+      }
+    }
+    Map<String, Object> info = new LinkedHashMap<>();
+    info.put("mode", tracker.mode().name());
+    info.put("wildcard", current.isWildcard());
+    info.put("prefixes", rendered);
+    info.put("escalated", tracker.isEscalated());
+    return info;
   }
 
   private Map<String, Object> keyInfo(String key) {

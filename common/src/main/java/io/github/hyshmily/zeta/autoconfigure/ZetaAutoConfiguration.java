@@ -25,6 +25,7 @@ import io.github.hyshmily.zeta.Zeta;
 import io.github.hyshmily.zeta.ZetaCacheBuilder;
 import io.github.hyshmily.zeta.ZetaCacheCustomizer;
 import io.github.hyshmily.zeta.ZetaErrorListener;
+import io.github.hyshmily.zeta.annotation.PlanResolver;
 import io.github.hyshmily.zeta.cache.AccessCounter;
 import io.github.hyshmily.zeta.cache.BroadcastBuffer;
 import io.github.hyshmily.zeta.cache.HotKeyCache;
@@ -36,6 +37,8 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlig
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.constants.ZetaConstants;
 import io.github.hyshmily.zeta.heat.HeatDirectory;
+import io.github.hyshmily.zeta.heat.HeatListener;
+import io.github.hyshmily.zeta.heat.HeatPolicy;
 import io.github.hyshmily.zeta.heat.HeatView;
 import io.github.hyshmily.zeta.hotkeydetector.HotKeyDetector;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.HeavyKeeper;
@@ -50,8 +53,11 @@ import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.DefaultBackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.sharding.HealthView;
+import io.github.hyshmily.zeta.sync.SyncListener;
+import io.github.hyshmily.zeta.sync.SyncPolicy;
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.clock.StampClock;
 import io.github.hyshmily.zeta.util.executor.BoundedVirtualExecutor;
@@ -61,7 +67,9 @@ import io.github.hyshmily.zeta.util.executor.VirtualThreads;
 import io.github.hyshmily.zeta.util.executor.ZetaExecutor;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import jakarta.annotation.PostConstruct;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -439,7 +447,7 @@ public class ZetaAutoConfiguration {
     );
   }
 
-  /** Runs configurers, warm-loader binders, policy freeze, and warm-signal attachment in order. */
+  /** Runs configurers, warm-loader binders, policy freeze, subscription resolution, and warm hooks. */
   @Bean
   public SmartInitializingSingleton zetaPolicyFinalizer(
     KeyPolicyStore store,
@@ -449,12 +457,52 @@ public class ZetaAutoConfiguration {
     HotKeyCache hotKeyCache,
     AccessCounter accessCounter,
     HotKeyDetector hotKeyDetector,
-    ObjectProvider<KeepWarm> keepWarm
+    ObjectProvider<KeepWarm> keepWarm,
+    ObjectProvider<SubscriptionTracker> subscriptionTrackerProvider,
+    ObjectProvider<PlanResolver> planResolverProvider,
+    ObjectProvider<HeatListener> heatListenersProvider,
+    ObjectProvider<SyncListener> syncListenersProvider,
+    ObjectProvider<HeatPolicy> heatPolicyProvider,
+    ObjectProvider<SyncPolicy> syncPolicyProvider
   ) {
     return () -> {
       configurers.orderedStream().forEach(configurer -> configurer.configure(registry));
       binders.orderedStream().forEach(WarmLoaderBinder::bindAll);
       store.validateAndFreeze();
+
+      SubscriptionTracker tracker = subscriptionTrackerProvider.getIfAvailable();
+      if (tracker != null) {
+        PlanResolver resolver = planResolverProvider.getIfAvailable();
+        Set<String> annotationPrefixes = resolver != null ? resolver.staticPrefixes() : Set.of();
+        boolean unboundedDynamicKey = resolver != null && resolver.hasUnboundedDynamicKey();
+        String callbackReason = customCallbackReason(
+          heatListenersProvider,
+          syncListenersProvider,
+          heatPolicyProvider,
+          syncPolicyProvider
+        );
+        tracker.resolve(
+          store.explicitSubscriptions(),
+          store.declaredPrefixes(),
+          annotationPrefixes,
+          unboundedDynamicKey,
+          store.hasFallbackLoader(),
+          callbackReason != null,
+          callbackReason
+        );
+        hotKeyCache.setKeyObserver(tracker::observeKey);
+        hotKeyCache.setPrefixObserver(tracker::observePrefix);
+        accessCounter.setKeyObservers(tracker::observeKey, tracker::observeKeys);
+        if (resolver != null) {
+          resolver.setSubscriptionObserver(prefix -> {
+            if (prefix == null) {
+              tracker.observeUnbounded();
+            } else {
+              tracker.observePrefix(prefix);
+            }
+          });
+        }
+      }
 
       KeepWarm scheduler = keepWarm.getIfAvailable();
       if (scheduler != null) {
@@ -463,6 +511,30 @@ public class ZetaAutoConfiguration {
         hotKeyDetector.setAdmittedSink(scheduler::onLocalAdmitted);
       }
     };
+  }
+
+  private static @Nullable String customCallbackReason(
+    ObjectProvider<HeatListener> heatListenersProvider,
+    ObjectProvider<SyncListener> syncListenersProvider,
+    ObjectProvider<HeatPolicy> heatPolicyProvider,
+    ObjectProvider<SyncPolicy> syncPolicyProvider
+  ) {
+    List<String> reasons = new ArrayList<>(4);
+    if (heatListenersProvider.orderedStream().findAny().isPresent()) {
+      reasons.add("HeatListener");
+    }
+    if (syncListenersProvider.orderedStream().findAny().isPresent()) {
+      reasons.add("SyncListener");
+    }
+    HeatPolicy heatPolicy = heatPolicyProvider.getIfAvailable();
+    if (heatPolicy != null && heatPolicy != HeatPolicy.DEFAULT) {
+      reasons.add("custom HeatPolicy");
+    }
+    SyncPolicy syncPolicy = syncPolicyProvider.getIfAvailable();
+    if (syncPolicy != null && syncPolicy != SyncPolicy.DEFAULT) {
+      reasons.add("custom SyncPolicy");
+    }
+    return reasons.isEmpty() ? null : String.join(", ", reasons);
   }
 
   /** L1 Caffeine cache SPI bean customized through ordered {@link ZetaCacheCustomizer} hooks. */

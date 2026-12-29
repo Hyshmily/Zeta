@@ -26,7 +26,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>The frame is the unit a transport moves and shares. A Worker fan-out hands the same instance to
  * every session of a tenant, so the bytes are encoded once per message rather than once per
- * receiver, and the transport never inspects anything but the tag.
+ * receiver; the transport inspects the tag and, on {@link #TAG_SYNC} fan-out, peeks the routing
+ * header through {@link WireCodec#peekSyncRoute}.
  *
  * <p>The array is immutable by contract: it is created by a {@link WireCodec} encoder and never
  * written again, which is what makes it safe to share across threads.
@@ -57,8 +58,11 @@ public record WireFrame(byte[] bytes) {
    */
   public static final byte TAG_BATCH = 6;
 
+  /** Tag of an App-to-Worker prefix subscription frame. */
+  public static final byte TAG_SUBSCRIBE = 7;
+
   /** One past the highest tag; the size a tag-indexed handler table needs. */
-  public static final int TAG_COUNT = 7;
+  public static final int TAG_COUNT = 8;
 
   /**
    * Strongly typed plane tags carried as the first byte of every {@link WireFrame}.
@@ -69,7 +73,8 @@ public record WireFrame(byte[] bytes) {
     DECISION(TAG_DECISION),
     HEARTBEAT(TAG_HEARTBEAT),
     HOT_SNAPSHOT(TAG_HOT_SNAPSHOT),
-    BATCH(TAG_BATCH);
+    BATCH(TAG_BATCH),
+    SUBSCRIBE(TAG_SUBSCRIBE);
 
     private final byte code;
 

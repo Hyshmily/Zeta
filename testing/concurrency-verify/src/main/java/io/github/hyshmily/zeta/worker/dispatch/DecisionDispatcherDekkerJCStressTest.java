@@ -46,7 +46,7 @@ public class DecisionDispatcherDekkerJCStressTest {
   private static DecisionDispatcher newDispatcher() {
     WorkerIdentity identity = new WorkerIdentity("w1", 1L);
     WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(null);
-    WorkerBroadcaster broadcaster = new WorkerBroadcaster(frame -> 1, identity, "app", metrics, 30_000L, 64L);
+    WorkerBroadcaster broadcaster = new WorkerBroadcaster(frame -> 1, identity, metrics, 30_000L, 64L);
     return new DecisionDispatcher(
       4,
       4,

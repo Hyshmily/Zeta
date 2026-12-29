@@ -36,7 +36,7 @@ import org.jspecify.annotations.Nullable;
  */
 final class FakeManagedChannel extends ManagedChannel {
 
-  private final List<FakeClientCall<TransportMethods.Empty, WireFrame>> downlinks = new ArrayList<>();
+  private final List<FakeClientCall<WireFrame, WireFrame>> downlinks = new ArrayList<>();
   private final List<FakeClientCall<WireFrame, TransportMethods.Ack>> uplinks = new ArrayList<>();
   private final AtomicInteger resetBackoffCalls = new AtomicInteger();
   private final AtomicInteger shutdownNowCalls = new AtomicInteger();
@@ -79,7 +79,7 @@ final class FakeManagedChannel extends ManagedChannel {
     return List.copyOf(uplinks);
   }
 
-  List<FakeClientCall<TransportMethods.Empty, WireFrame>> downlinks() {
+  List<FakeClientCall<WireFrame, WireFrame>> downlinks() {
     return List.copyOf(downlinks);
   }
 
@@ -87,7 +87,7 @@ final class FakeManagedChannel extends ManagedChannel {
     return uplinks.get(uplinks.size() - 1);
   }
 
-  FakeClientCall<TransportMethods.Empty, WireFrame> latestDownlink() {
+  FakeClientCall<WireFrame, WireFrame> latestDownlink() {
     return downlinks.get(downlinks.size() - 1);
   }
 
@@ -99,7 +99,7 @@ final class FakeManagedChannel extends ManagedChannel {
       uplinks.add(call);
       return (ClientCall<ReqT, RespT>) call;
     }
-    FakeClientCall<TransportMethods.Empty, WireFrame> call = new FakeClientCall<>(true, () -> null);
+    FakeClientCall<WireFrame, WireFrame> call = new FakeClientCall<>(true, () -> null);
     downlinks.add(call);
     return (ClientCall<ReqT, RespT>) call;
   }
@@ -172,6 +172,13 @@ final class FakeManagedChannel extends ManagedChannel {
 
     void ready(boolean ready) {
       this.ready = ready;
+    }
+
+    void fireOnReady() {
+      Listener<RespT> target = listener;
+      if (target != null) {
+        target.onReady();
+      }
     }
 
     List<ReqT> sent() {

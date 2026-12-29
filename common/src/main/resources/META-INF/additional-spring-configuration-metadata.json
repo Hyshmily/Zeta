@@ -3,7 +3,13 @@
     {
       "name": "zeta.app-name",
       "type": "java.lang.String",
-      "description": "Application name used for report routing, session naming, and the appName isolation header.",
+      "description": "Application name (tenant) propagated in transport handshake metadata and used for report routing, session naming, and multi-tenant Worker selection.",
+      "defaultValue": "default"
+    },
+    {
+      "name": "zeta.group",
+      "type": "java.lang.String",
+      "description": "Worker pool group name matched against the Worker during the transport handshake and optional discovery metadata filter (default \"default\").",
       "defaultValue": "default"
     },
     {

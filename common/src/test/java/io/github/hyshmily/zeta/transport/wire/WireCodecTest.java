@@ -29,29 +29,21 @@ import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 
-/**
- * The wire contract of every frame kind: every message survives its frame unchanged, the tenant gate
- * sees the sender before a count can size an allocation, and a frame that contradicts its own
- * declared structure is rejected instead of partially imported.
- */
+/** Pins round-trip contracts, route peeking, subscribe frames, and unified error handling for {@link WireCodec}. */
 @ZetaUnitTest
 class WireCodecTest {
 
-  private static final Predicate<String> ACCEPT_ALL = app -> true;
-
-  /** The report gate sees the whole header, so its accept-all form ignores every field. */
-  private static final WireCodec.ReportGate ACCEPT_ALL_REPORT = (app, timestamp, epoch, size) -> true;
+  private static final WireCodec.ReportGate ACCEPT_ALL_REPORT = (timestamp, epoch, size) -> true;
 
   @Test
   void aReportBatchRoundTripsWithItsCountsAndEpoch() {
     ReportMessage original = new ReportMessage(
       1L,
-      "order",
       1_700_000_000_000L,
       17L,
       new String[] { "user:42", "user:43" },
@@ -62,7 +54,6 @@ class WireCodecTest {
     ReportMessage decoded = WireCodec.decodeReport(WireCodec.encodeReport(original), ACCEPT_ALL_REPORT);
 
     assertThat(decoded).isNotNull();
-    assertThat(decoded.appName()).isEqualTo("order");
     assertThat(decoded.id()).isEqualTo(1L);
     assertThat(decoded.timestamp()).isEqualTo(1_700_000_000_000L);
     assertThat(decoded.targetEpoch()).isEqualTo(17L);
@@ -72,17 +63,17 @@ class WireCodecTest {
   }
 
   @Test
-  void aForeignReportIsRejectedByTheGate() {
-    ReportMessage original = new ReportMessage(1L, "other", 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
+  void aRejectedReportReturnsNull() {
+    ReportMessage original = new ReportMessage(1L, 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
 
-    assertThat(WireCodec.decodeReport(WireCodec.encodeReport(original), (app, ts, epoch, size) -> false)).isNull();
+    assertThat(WireCodec.decodeReport(WireCodec.encodeReport(original), (ts, epoch, size) -> false)).isNull();
   }
 
   @Test
   void aReportWithTrailingBytesIsRejected() {
-    ReportMessage original = new ReportMessage(1L, "order", 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
+    ReportMessage original = new ReportMessage(1L, 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
     byte[] frame = WireCodec.encodeReport(original).bytes();
-    byte[] trailing = java.util.Arrays.copyOf(frame, frame.length + 1);
+    byte[] trailing = Arrays.copyOf(frame, frame.length + 1);
 
     assertThatThrownBy(() -> WireCodec.decodeReport(new WireFrame(trailing), ACCEPT_ALL_REPORT))
       .isInstanceOf(IllegalArgumentException.class)
@@ -94,7 +85,7 @@ class WireCodecTest {
     for (DecisionKind kind : DecisionKind.values()) {
       WorkerDecision original = new WorkerDecision("user:42", new DecisionStamp(9L, "worker-1", 17L, kind), 3L);
 
-      WorkerDecision decoded = WireCodec.decodeDecision(decisionFrame(original, "order"), ACCEPT_ALL);
+      WorkerDecision decoded = WireCodec.decodeDecision(decisionFrame(original));
 
       assertThat(decoded).isEqualTo(original);
       assertThat(decoded.kind()).isEqualTo(kind);
@@ -103,12 +94,8 @@ class WireCodecTest {
 
   @Test
   void decodeDecisionKind_roundTripsWireCodesAndRejectsUnknownBytes() {
-    byte hotWire = WireCodec.encodeDecision("k", DecisionKind.HOT, 1L, 1L, 1L, "w", "order").bytes()[
-      1 + ByteWriter.encodedNullableStringSize("order")
-    ];
-    byte coolWire = WireCodec.encodeDecision("k", DecisionKind.COOL, 1L, 1L, 1L, "w", "order").bytes()[
-      1 + ByteWriter.encodedNullableStringSize("order")
-    ];
+    byte hotWire = WireCodec.encodeDecision("k", DecisionKind.HOT, 1L, 1L, 1L, "w").bytes()[1];
+    byte coolWire = WireCodec.encodeDecision("k", DecisionKind.COOL, 1L, 1L, 1L, "w").bytes()[1];
 
     assertThat(WireCodec.decodeDecisionKind(hotWire)).isEqualTo(DecisionKind.HOT);
     assertThat(WireCodec.decodeDecisionKind(coolWire)).isEqualTo(DecisionKind.COOL);
@@ -118,25 +105,15 @@ class WireCodecTest {
   }
 
   @Test
-  void aDecisionFromAnotherTenantIsRejected() {
-    WorkerDecision decision = new WorkerDecision("k", new DecisionStamp(1L, "w", 1L, DecisionKind.HOT), 1L);
-
-    assertThat(WireCodec.decodeDecision(decisionFrame(decision, "order"), "other"::equals)).isNull();
-  }
-
-  @Test
-  void aNonPositiveDecisionVersionIsDroppedAtTheBoundary() {
+  void invalidDecisionVersionAndKindThrowIllegalArgumentException() {
     WorkerDecision unorderable = new WorkerDecision("k", new DecisionStamp(0L, "w", 1L, DecisionKind.HOT), 1L);
+    assertThatThrownBy(() -> WireCodec.decodeDecision(decisionFrame(unorderable))).isInstanceOf(
+      IllegalArgumentException.class
+    );
 
-    assertThat(WireCodec.decodeDecision(decisionFrame(unorderable, "order"), ACCEPT_ALL)).isNull();
-  }
-
-  @Test
-  void anUnknownDecisionKindIsDropped() {
     for (byte badCode : new byte[] { 0, 9, -1 }) {
       ByteWriter writer = new ByteWriter(32);
       writer.writeByte(WireFrame.TAG_DECISION);
-      writer.writeNullableString("order");
       writer.writeByte(badCode);
       writer.writeLong(1L);
       writer.writeLong(1L);
@@ -144,60 +121,46 @@ class WireCodecTest {
       writer.writeNullableString("worker-1");
       writer.writeString("k");
 
-      assertThat(WireCodec.decodeDecision(new WireFrame(writer.toByteArray()), ACCEPT_ALL))
+      assertThatThrownBy(() -> WireCodec.decodeDecision(new WireFrame(writer.toByteArray())))
         .as("unknown decision wire code %d", badCode)
-        .isNull();
+        .isInstanceOf(IllegalArgumentException.class);
     }
   }
 
   @Test
-  void aNullableSenderNameStaysDistinctFromAnEmptyOne() {
-    AtomicReference<String> seen = new AtomicReference<>("-");
-    WorkerDecision decision = new WorkerDecision("k", new DecisionStamp(1L, null, 0L, DecisionKind.HOT), 1L);
-    Predicate<String> observe = app -> {
-      seen.set(app);
-      return true;
-    };
-
-    WireCodec.decodeDecision(decisionFrame(decision, null), observe);
-    assertThat(seen.get()).isNull();
-
-    WireCodec.decodeDecision(decisionFrame(decision, ""), observe);
-    assertThat(seen.get()).isEmpty();
-  }
-
-  @Test
-  void aHeartbeatRoundTripsAndDropsAMissingWorkerIdentityOrUnknownFlags() {
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order");
+  void aHeartbeatRoundTripsAndRejectsMissingIdentityOrUnknownState() {
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(3L, "worker-1", 17L);
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
 
-    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.DRAINING);
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(3L, "worker-1", 17L, WorkerState.DRAINING);
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(draining))).isEqualTo(draining);
 
-    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(3L, "worker-1", 17L, "order", WorkerState.WARMING);
+    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(3L, "worker-1", 17L, WorkerState.WARMING);
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(warming))).isEqualTo(warming);
 
     ByteWriter writer = new ByteWriter(32);
     writer.writeByte(WireFrame.TAG_HEARTBEAT);
-    writer.writeNullableString("order");
     writer.writeLong(1L);
     writer.writeLong(1L);
     writer.writeString("   ");
     writer.writeByte(0);
-    assertThat(WireCodec.decodeHeartbeat(new WireFrame(writer.toByteArray()))).isNull();
+    assertThatThrownBy(() -> WireCodec.decodeHeartbeat(new WireFrame(writer.toByteArray()))).isInstanceOf(
+      IllegalArgumentException.class
+    );
 
     ByteWriter badFlags = new ByteWriter(32);
     badFlags.writeByte(WireFrame.TAG_HEARTBEAT);
-    badFlags.writeNullableString("order");
     badFlags.writeLong(1L);
     badFlags.writeLong(1L);
     badFlags.writeString("worker-1");
     badFlags.writeByte(0x03);
-    assertThat(WireCodec.decodeHeartbeat(new WireFrame(badFlags.toByteArray()))).isNull();
+    assertThatThrownBy(() -> WireCodec.decodeHeartbeat(new WireFrame(badFlags.toByteArray()))).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   @Test
-  void aHotSnapshotChunkRoundTripsAndKeepsItsHeader() {
+  void aHotSnapshotChunkRoundTripsAndRejectsInvalidLastFlag() {
     HotSnapshot original = new HotSnapshot(
       7L,
       "worker-1",
@@ -205,22 +168,27 @@ class WireCodecTest {
       42L,
       2,
       true,
-      List.of(new HotSnapshot.Entry("user:42", 41L), new HotSnapshot.Entry("user:43", 42L)),
-      "order"
+      List.of(new HotSnapshot.Entry("user:42", 41L), new HotSnapshot.Entry("user:43", 42L))
     );
 
-    HotSnapshot decoded = WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original), ACCEPT_ALL);
+    HotSnapshot decoded = WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original));
 
     assertThat(decoded).isEqualTo(original);
     assertThat(decoded.lastChunk()).isTrue();
     assertThat(decoded.entries()).extracting(HotSnapshot.Entry::key).containsExactly("user:42", "user:43");
-  }
 
-  @Test
-  void aForeignHotSnapshotIsRejectedByTheGate() {
-    HotSnapshot original = new HotSnapshot(7L, "worker-1", 3L, 42L, 0, true, List.of(), "other");
-
-    assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original), "order"::equals)).isNull();
+    ByteWriter badFlag = new ByteWriter(48);
+    badFlag.writeByte(WireFrame.TAG_HOT_SNAPSHOT);
+    badFlag.writeLong(1L);
+    badFlag.writeString("worker-1");
+    badFlag.writeLong(1L);
+    badFlag.writeLong(1L);
+    badFlag.writeVarInt(0);
+    badFlag.writeByte(2);
+    badFlag.writeVarInt(0);
+    assertThatThrownBy(() -> WireCodec.decodeHotSnapshot(new WireFrame(badFlag.takeBytes()))).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   @Test
@@ -232,9 +200,9 @@ class WireCodecTest {
       SyncType.INVALIDATE_PREFIX
     )) {
       String key = type == SyncType.INVALIDATE_ALL ? null : "users:u-1";
-      WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, type, 11L, 5L, key);
+      WireFrame frame = WireCodec.encodeSync("inst-1", 7L, type, 11L, 5L, key);
 
-      WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+      WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "inst-2");
 
       assertThat(decoded).as("%s", type).isInstanceOf(WireCodec.SingleSync.class);
       assertThat(decoded.originInstance()).isEqualTo("inst-1");
@@ -250,72 +218,106 @@ class WireCodecTest {
   @Test
   void aBatchDecodesIntoPerKeyInvalidationsAndItsHighestStamp() {
     WireFrame frame = WireCodec.encodeSyncBatch(
-      "order",
       "inst-1",
       7L,
+      SyncType.INVALIDATE,
       11L,
-      List.of(new SyncEntry("a", 7L), new SyncEntry("b", 9L))
+      List.of(new SyncEntry("orders:1", 7L), new SyncEntry("orders:2", 9L))
     );
 
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+    assertThat(WireCodec.peekSyncRoute(frame, "inst-1").originInstance()).isSameAs("inst-1");
+    assertThat(WireCodec.peekSyncRoute(frame, "inst-2")).isEqualTo(
+      new WireCodec.SyncRoute("inst-1", WireCodec.RouteKind.PREFIX, "orders:")
+    );
+
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "inst-2");
 
     assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
     WireCodec.BatchSync batch = (WireCodec.BatchSync) decoded;
     assertThat(batch.maxVersion()).isEqualTo(9L);
-    assertThat(batch.entries()).extracting(SyncEvent::key).containsExactly("a", "b");
+    assertThat(batch.entries()).extracting(SyncEvent::key).containsExactly("orders:1", "orders:2");
     assertThat(batch.entries()).allMatch(entry -> entry.type() == SyncType.INVALIDATE);
   }
 
   @Test
-  void aBatchWithTrailingBytesIsRejectedWholesale() {
-    byte[] frame = WireCodec.encodeSyncBatch("order", "inst-1", 7L, 11L, List.of(new SyncEntry("a", 7L))).bytes();
-    byte[] trailing = java.util.Arrays.copyOf(frame, frame.length + 1);
+  void computeLcpAndCommonPrefixAreSurrogateAndBlankSafe() {
+    assertThat(WireCodec.computeLcp(List.of())).isNull();
+    assertThat(WireCodec.computeLcp(List.of(new SyncEntry("orders:1", 1L), new SyncEntry("users:1", 2L)))).isNull();
+    assertThat(WireCodec.computeLcp(List.of(new SyncEntry("orders:1", 1L), new SyncEntry("orders:2", 2L)))).isEqualTo(
+      "orders:"
+    );
+    assertThat(WireCodec.computeLcp(List.of(new SyncEntry("😀a", 1L), new SyncEntry("😁b", 2L)))).isNull();
+    assertThat(
+      WireCodec.computeLcp(List.of(new SyncEntry("orders:😀a", 1L), new SyncEntry("orders:😁b", 2L)))
+    ).isEqualTo("orders:");
+    assertThat(WireCodec.computeLcp(List.of(new SyncEntry("   a", 1L), new SyncEntry("   b", 2L)))).isNull();
+    assertThat(WireCodec.commonPrefix("😀a", "😁b")).isNull();
+    assertThat(WireCodec.commonPrefix("  a", "  b")).isNull();
+    assertThat(WireCodec.commonPrefix("orders:😀a", "orders:😁b")).isEqualTo("orders:");
+  }
 
-    assertThat(WireCodec.decodeSync(new WireFrame(trailing), ACCEPT_ALL, "inst-2")).isNull();
+  @Test
+  void syncBatchWithTrailingBytesOrBlankRoutePrefixThrows() {
+    byte[] frame = WireCodec.encodeSyncBatch(
+      "inst-1",
+      7L,
+      SyncType.INVALIDATE,
+      11L,
+      List.of(new SyncEntry("a", 7L))
+    ).bytes();
+    byte[] trailing = Arrays.copyOf(frame, frame.length + 1);
+
+    assertThatThrownBy(() -> WireCodec.decodeSync(new WireFrame(trailing), "inst-2"))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("Trailing bytes");
+
+    ByteWriter blankRoute = new ByteWriter(48);
+    blankRoute.writeByte(WireFrame.TAG_SYNC);
+    blankRoute.writeNullableString("inst-1");
+    blankRoute.writeVarLong(7L);
+    blankRoute.writeByte(5);
+    blankRoute.writeLong(11L);
+    blankRoute.writeNullableString("   ");
+    blankRoute.writeVarInt(1);
+    blankRoute.writeString("a");
+    blankRoute.writeLong(7L);
+    WireFrame blankFrame = new WireFrame(blankRoute.takeBytes());
+
+    assertThatThrownBy(() -> WireCodec.decodeSync(blankFrame, "inst-2")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> WireCodec.peekSyncRoute(blankFrame, "inst-2")).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   @Test
   void aSelfOriginSyncIsDroppedBeforeTheOperationIsRead() {
-    WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 11L, 5L, "k");
+    WireFrame frame = WireCodec.encodeSync("inst-1", 7L, SyncType.INVALIDATE, 11L, 5L, "k");
 
-    assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-1")).isNull();
+    assertThat(WireCodec.decodeSync(frame, "inst-1")).isNull();
   }
 
   @Test
-  void aForeignSyncIsRejectedByTheGate() {
-    WireFrame frame = WireCodec.encodeSync("other", "inst-1", 7L, SyncType.INVALIDATE, 11L, 5L, "k");
+  void invalidSyncVersionAndUnknownSyncTypeThrow() {
+    WireFrame zeroVersion = WireCodec.encodeSync("inst-1", 7L, SyncType.INVALIDATE, 11L, 0L, "k");
+    assertThatThrownBy(() -> WireCodec.decodeSync(zeroVersion, "inst-2")).isInstanceOf(IllegalArgumentException.class);
 
-    assertThat(WireCodec.decodeSync(frame, "order"::equals, "inst-2")).isNull();
-  }
-
-  @Test
-  void aNonPositiveSyncVersionIsDropped() {
-    WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 11L, 0L, "k");
-
-    assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2")).isNull();
-  }
-
-  @Test
-  void anUnknownSyncTypeIsDropped() {
     for (byte badCode : new byte[] { 0, 9, -1 }) {
       ByteWriter writer = new ByteWriter(24);
       writer.writeByte(WireFrame.TAG_SYNC);
-      writer.writeNullableString("order");
       writer.writeNullableString("inst-1");
       writer.writeVarLong(7L);
       writer.writeByte(badCode);
       writer.writeLong(1L);
 
-      assertThat(WireCodec.decodeSync(new WireFrame(writer.toByteArray()), ACCEPT_ALL, "inst-2"))
+      assertThatThrownBy(() -> WireCodec.decodeSync(new WireFrame(writer.toByteArray()), "inst-2"))
         .as("unknown wire code %d", badCode)
-        .isNull();
+        .isInstanceOf(IllegalArgumentException.class);
     }
   }
 
   @Test
   void aRefreshBatchDecodesIntoPerKeyRefreshesAndRejectsOtherBatchTypes() {
     WireFrame frame = WireCodec.encodeSyncBatch(
-      "order",
       "inst-1",
       7L,
       SyncType.REFRESH,
@@ -323,7 +325,7 @@ class WireCodecTest {
       List.of(new SyncEntry("a", 7L), new SyncEntry("b", 9L))
     );
 
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "inst-2");
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "inst-2");
 
     assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
     WireCodec.BatchSync batch = (WireCodec.BatchSync) decoded;
@@ -333,90 +335,141 @@ class WireCodecTest {
       new SyncEvent("b", SyncType.REFRESH, 9L, 12L)
     );
     assertThatThrownBy(() ->
-      WireCodec.encodeSyncBatch("order", "inst-1", 7L, SyncType.INVALIDATE_ALL, 12L, List.of(new SyncEntry("a", 1L)))
+      WireCodec.encodeSyncBatch("inst-1", 7L, SyncType.INVALIDATE_ALL, 12L, List.of(new SyncEntry("a", 1L)))
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      WireCodec.encodeSyncBatch("order", "inst-1", 7L, SyncType.INVALIDATE_PREFIX, 12L, List.of(new SyncEntry("a", 1L)))
+      WireCodec.encodeSyncBatch("inst-1", 7L, SyncType.INVALIDATE_PREFIX, 12L, List.of(new SyncEntry("a", 1L)))
     ).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
-  void frameBatchRoundTripsAndZeroAllocSyncRoutingMatchesExpectedBytes() {
-    WireFrame f1 = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-1", 2L, "order"));
-    WireFrame f2 = WireCodec.encodeDecision("k", DecisionKind.HOT, 5L, 2L, 3L, "w-1", "order");
+  void subscribeFramesRoundTripAndValidateFlagsAndCount() {
+    WireFrame wildcard = WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false);
+    assertThat(WireCodec.decodeSubscribe(wildcard)).isEqualTo(
+      new WireCodec.SubscribeMessage(PrefixSubscription.WILDCARD, false)
+    );
+
+    PrefixSubscription sub = PrefixSubscription.of("users:", "orders:");
+    WireFrame scoped = WireCodec.encodeSubscribe(sub, false);
+    assertThat(WireCodec.decodeSubscribe(scoped)).isEqualTo(new WireCodec.SubscribeMessage(sub, false));
+
+    WireFrame additive = WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, true);
+    assertThat(WireCodec.decodeSubscribe(additive)).isEqualTo(
+      new WireCodec.SubscribeMessage(PrefixSubscription.WILDCARD, true)
+    );
+
+    WireFrame empty = WireCodec.encodeSubscribe(PrefixSubscription.NONE, false);
+    assertThat(WireCodec.decodeSubscribe(empty)).isEqualTo(
+      new WireCodec.SubscribeMessage(PrefixSubscription.NONE, false)
+    );
+
+    // Wildcard bit combined with literal prefix must fail.
+    ByteWriter wildcardWithPrefix = new ByteWriter(16);
+    wildcardWithPrefix.writeByte(WireFrame.TAG_SUBSCRIBE);
+    wildcardWithPrefix.writeByte(0x01);
+    wildcardWithPrefix.writeVarInt(1);
+    wildcardWithPrefix.writeString("orders:");
+    assertThatThrownBy(() -> WireCodec.decodeSubscribe(new WireFrame(wildcardWithPrefix.takeBytes()))).isInstanceOf(
+      IllegalArgumentException.class
+    );
+
+    // Unknown flag bits must fail.
+    ByteWriter badFlags = new ByteWriter(4);
+    badFlags.writeByte(WireFrame.TAG_SUBSCRIBE);
+    badFlags.writeByte(0x04);
+    badFlags.writeVarInt(0);
+    assertThatThrownBy(() -> WireCodec.decodeSubscribe(new WireFrame(badFlags.takeBytes()))).isInstanceOf(
+      IllegalArgumentException.class
+    );
+  }
+
+  @Test
+  void frameBatchRoundTripsAndRejectsSubscribeFrames() {
+    WireFrame f1 = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-1", 2L));
+    WireFrame f2 = WireCodec.encodeDecision("k", DecisionKind.HOT, 5L, 2L, 3L, "w-1");
     WireFrame batch = WireCodec.encodeFrameBatch(new WireFrame[] { f1, f2 }, 2);
 
-    List<WireFrame> unpacked = new java.util.ArrayList<>();
+    List<WireFrame> unpacked = new ArrayList<>();
     WireCodec.decodeFrameBatch(batch, unpacked::add);
     assertThat(unpacked).containsExactly(f1, f2);
 
-    byte[] tenantBytes = WireCodec.encodedNullableString("order");
-    WireFrame sync = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
-    WireFrame foreign = WireCodec.encodeSync("other", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
-    WireFrame otherOrigin = WireCodec.encodeSync("order", "inst-9", 7L, SyncType.INVALIDATE, 1L, 5L, "k");
-    ByteWriter nullOriginWriter = new ByteWriter(32);
-    nullOriginWriter.writeByte(WireFrame.TAG_SYNC);
-    nullOriginWriter.writeNullableString("order");
-    nullOriginWriter.writeNullableString(null);
-    WireFrame nullOrigin = new WireFrame(nullOriginWriter.takeBytes());
+    WireFrame subscribe = WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false);
+    assertThatThrownBy(() -> WireCodec.encodeFrameBatch(new WireFrame[] { subscribe }, 1)).isInstanceOf(
+      IllegalArgumentException.class
+    );
 
-    assertThat(WireCodec.matchesSyncTenant(sync, tenantBytes)).isTrue();
-    assertThat(WireCodec.matchesSyncTenant(foreign, tenantBytes)).isFalse();
-    assertThat(WireCodec.syncOriginInstance(sync, tenantBytes.length, "inst-1")).isSameAs("inst-1");
-    assertThat(WireCodec.syncOriginInstance(otherOrigin, tenantBytes.length, "inst-1")).isEqualTo("inst-9");
-    assertThat(WireCodec.syncOriginInstance(nullOrigin, tenantBytes.length, "inst-1")).isNull();
+    ByteWriter rawWithSub = new ByteWriter(16);
+    rawWithSub.writeByte(WireFrame.TAG_BATCH);
+    rawWithSub.writeVarInt(1);
+    rawWithSub.writeVarInt(subscribe.size());
+    rawWithSub.writeBytes(subscribe.bytes());
+    assertThatThrownBy(() -> WireCodec.decodeFrameBatch(new WireFrame(rawWithSub.takeBytes()), unpacked::add))
+      .isInstanceOf(IllegalArgumentException.class)
+      .hasMessageContaining("TAG_SUBSCRIBE");
   }
 
-  /** Wire operation bytes are explicit and independent of enum declaration order. */
   @Test
   void syncWireCodesAreExplicitAndStable() {
-    assertThat(syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k"))).isEqualTo(
-      (byte) 1
+    assertThat(syncWireCode(WireCodec.encodeSync("inst-1", 7L, SyncType.INVALIDATE, 1L, 5L, "k"))).isEqualTo((byte) 1);
+    assertThat(syncWireCode(WireCodec.encodeSync("inst-1", 7L, SyncType.REFRESH, 1L, 5L, "k"))).isEqualTo((byte) 2);
+    assertThat(syncWireCode(WireCodec.encodeSync("inst-1", 7L, SyncType.INVALIDATE_ALL, 1L, 5L, null))).isEqualTo(
+      (byte) 3
     );
-    assertThat(syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.REFRESH, 1L, 5L, "k"))).isEqualTo(
-      (byte) 2
+    assertThat(syncWireCode(WireCodec.encodeSync("inst-1", 7L, SyncType.INVALIDATE_PREFIX, 1L, 5L, "u:"))).isEqualTo(
+      (byte) 4
     );
     assertThat(
-      syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE_ALL, 1L, 5L, null))
-    ).isEqualTo((byte) 3);
-    assertThat(
-      syncWireCode(WireCodec.encodeSync("order", "inst-1", 7L, SyncType.INVALIDATE_PREFIX, 1L, 5L, "u:"))
-    ).isEqualTo((byte) 4);
-    assertThat(
-      syncWireCode(WireCodec.encodeSyncBatch("order", "inst-1", 7L, 1L, List.of(new SyncEntry("k", 5L))))
+      syncWireCode(WireCodec.encodeSyncBatch("inst-1", 7L, SyncType.INVALIDATE, 1L, List.of(new SyncEntry("k", 5L))))
     ).isEqualTo((byte) 5);
     assertThat(
-      syncWireCode(
-        WireCodec.encodeSyncBatch("order", "inst-1", 7L, SyncType.REFRESH, 1L, List.of(new SyncEntry("k", 5L)))
-      )
+      syncWireCode(WireCodec.encodeSyncBatch("inst-1", 7L, SyncType.REFRESH, 1L, List.of(new SyncEntry("k", 5L))))
     ).isEqualTo((byte) 6);
   }
 
   private static byte syncWireCode(WireFrame frame) {
     ByteReader reader = new ByteReader(frame.bytes(), 1);
     reader.readNullableString();
-    reader.readNullableString();
     reader.readVarLong();
     return reader.readByte();
   }
 
   @Test
-  void aTruncatedFrameIsRejectedByTheArrayBound() {
-    WireFrame truncated = new WireFrame(new byte[] { WireFrame.TAG_DECISION, 0, 1 });
+  void wrongTagAndTruncationThrowIllegalArgumentException() {
+    WireFrame truncated = new WireFrame(new byte[] { WireFrame.TAG_DECISION, 1, 1 });
+    assertThatThrownBy(() -> WireCodec.decodeDecision(truncated)).isInstanceOf(IllegalArgumentException.class);
 
-    assertThatThrownBy(() -> WireCodec.decodeDecision(truncated, ACCEPT_ALL)).isInstanceOf(
-      IndexOutOfBoundsException.class
-    );
+    WireFrame wrongTag = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-1", 1L));
+    assertThatThrownBy(() -> WireCodec.decodeDecision(wrongTag)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> WireCodec.decodeSubscribe(wrongTag)).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
-  void thePeekReadsOnlyTheRoutingFields() {
-    WireFrame frame = WireCodec.encodeSync("order", "inst-1", 7L, SyncType.REFRESH, 11L, 5L, "k");
+  void peekSyncRouteReturnsExactKindAndTargetWithoutDecodingBatchEntries() {
+    WireFrame keyFrame = WireCodec.encodeSync("inst-1", 7L, SyncType.REFRESH, 11L, 5L, "orders:42");
+    assertThat(WireCodec.peekSyncRoute(keyFrame, "inst-1")).isEqualTo(
+      new WireCodec.SyncRoute("inst-1", WireCodec.RouteKind.KEY, "orders:42")
+    );
 
-    WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
+    WireFrame prefixFrame = WireCodec.encodeSync("inst-1", 7L, SyncType.INVALIDATE_PREFIX, 11L, 5L, "orders:");
+    assertThat(WireCodec.peekSyncRoute(prefixFrame, "inst-2")).isEqualTo(
+      new WireCodec.SyncRoute("inst-1", WireCodec.RouteKind.PREFIX, "orders:")
+    );
 
-    assertThat(route.appName()).isEqualTo("order");
-    assertThat(route.originInstance()).isEqualTo("inst-1");
+    WireFrame allFrame = WireCodec.encodeSync("inst-1", 7L, SyncType.INVALIDATE_ALL, 11L, 5L, null);
+    assertThat(WireCodec.peekSyncRoute(allFrame, "inst-2")).isEqualTo(
+      new WireCodec.SyncRoute("inst-1", WireCodec.RouteKind.ALL, null)
+    );
+
+    WireFrame mixedBatch = WireCodec.encodeSyncBatch(
+      "inst-1",
+      7L,
+      SyncType.INVALIDATE,
+      11L,
+      List.of(new SyncEntry("orders:1", 5L), new SyncEntry("users:2", 6L))
+    );
+    assertThat(WireCodec.peekSyncRoute(mixedBatch, "inst-2")).isEqualTo(
+      new WireCodec.SyncRoute("inst-1", WireCodec.RouteKind.ALL, null)
+    );
   }
 
   @Test
@@ -424,8 +477,7 @@ class WireCodecTest {
     assertThatThrownBy(() -> new WireFrame(new byte[0])).isInstanceOf(IllegalArgumentException.class);
   }
 
-  /** Encodes a decision frame from the decoded shape the tests build. */
-  private static WireFrame decisionFrame(WorkerDecision decision, String appName) {
+  private static WireFrame decisionFrame(WorkerDecision decision) {
     DecisionStamp stamp = decision.stamp();
     return WireCodec.encodeDecision(
       decision.key(),
@@ -433,8 +485,7 @@ class WireCodecTest {
       stamp.version(),
       stamp.epoch(),
       decision.traceId(),
-      stamp.nodeId(),
-      appName
+      stamp.nodeId()
     );
   }
 }

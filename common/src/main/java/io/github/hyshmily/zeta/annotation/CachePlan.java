@@ -551,6 +551,15 @@ sealed interface CachePlan {
         return condition;
       }
 
+      /** Proven non-blank leading literal for this removal target, or {@code null} if unbounded. */
+      @Nullable
+      String leadingLiteral() {
+        return switch (kind) {
+          case PREFIX, SINGLE -> target().leadingLiteral();
+          case KEYS -> keyPrefix == null || keyPrefix.isBlank() ? null : keyPrefix;
+        };
+      }
+
       boolean referencesRoot() {
         return condition.referencesRoot() || kindReferencesRoot();
       }
@@ -915,6 +924,28 @@ sealed interface CachePlan {
     /** Whether resolving this key reads the invocation arguments. */
     boolean readsArguments() {
       return !isSpel() || expression.referencesInvocationContext();
+    }
+
+    /** Proven non-blank leading literal produced by this key, or {@code null} if unbounded. */
+    @Nullable
+    String leadingLiteral() {
+      if (constant != null) {
+        return constant;
+      }
+      if (template != null) {
+        String literal = template.leadingLiteral();
+        return literal.isBlank() ? null : literal;
+      }
+      if (concat != null) {
+        String first = concat.literals()[0];
+        return first.isBlank() ? null : first;
+      }
+      String exprPrefix = expression.leadingStringLiteral();
+      if (keyPrefix != null) {
+        String combined = exprPrefix == null ? keyPrefix : keyPrefix + exprPrefix;
+        return combined.isBlank() ? null : combined;
+      }
+      return exprPrefix;
     }
 
     /**

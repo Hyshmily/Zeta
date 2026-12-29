@@ -24,6 +24,7 @@ import io.github.hyshmily.zeta.cache.cachesupport.loader.BackgroundReloader;
 import io.github.hyshmily.zeta.cache.cachesupport.loader.singleflight.SingleFlight;
 import io.github.hyshmily.zeta.cache.cachesupport.raw.CacheEntry;
 import io.github.hyshmily.zeta.constants.ZetaConstants;
+import io.github.hyshmily.zeta.endpoint.KeyRedactor;
 import io.github.hyshmily.zeta.heat.HeatContextFactory;
 import io.github.hyshmily.zeta.heat.HeatDirectory;
 import io.github.hyshmily.zeta.heat.HeatListener;
@@ -45,6 +46,7 @@ import io.github.hyshmily.zeta.sync.local.SyncContext;
 import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.transport.ReportSink;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
@@ -81,10 +83,26 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
   ZetaWarmProperties.class,
   ZetaClusterProperties.class,
   ZetaAppProperties.class,
+  ZetaMonitorProperties.class,
   CacheSyncProperties.class,
   DecisionProperties.class,
 })
 public class ZetaClusterAutoConfiguration {
+
+  @Bean
+  @ConditionalOnMissingBean
+  @Conditional(ClusterAnyPlaneCondition.class)
+  @ConditionalOnProperty(prefix = "zeta.worker", name = "enabled", havingValue = "false", matchIfMissing = true)
+  public SubscriptionTracker zetaSubscriptionTracker(
+    ZetaClusterProperties clusterProperties,
+    ZetaMonitorProperties monitorProperties
+  ) {
+    return new SubscriptionTracker(
+      clusterProperties.getSubscriptionMode(),
+      clusterProperties.getSubscriptions(),
+      KeyRedactor.of(!monitorProperties.isRedactKeys())
+    );
+  }
 
   private static ScheduledExecutorService newJitterScheduler(int poolSize, String component) {
     ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(
@@ -138,10 +156,11 @@ public class ZetaClusterAutoConfiguration {
     public CacheSyncPublisher zetaSyncPublisher(
       SyncSink syncSink,
       CacheSyncProperties properties,
-      ZetaAppProperties appProperties,
-      NodeIdentity identity
+      NodeIdentity identity,
+      ObjectProvider<SubscriptionTracker> subscriptionTrackerProvider
     ) {
-      return new CacheSyncPublisher(syncSink, properties, appProperties.getAppName(), identity);
+      SubscriptionTracker tracker = subscriptionTrackerProvider.getIfAvailable();
+      return new CacheSyncPublisher(syncSink, properties, identity, tracker == null ? null : tracker::current);
     }
 
     @Bean(name = "zetaSyncScheduler", destroyMethod = "shutdown")
@@ -197,7 +216,6 @@ public class ZetaClusterAutoConfiguration {
       @Qualifier("zetaSyncScheduler") ScheduledExecutorService syncScheduler,
       SyncPolicy policy,
       SyncContext context,
-      ZetaAppProperties appProperties,
       ObjectProvider<StampClock> stampClockProvider,
       NodeIdentity identity,
       ObjectProvider<ZetaErrorListener> errorListeners
@@ -207,7 +225,6 @@ public class ZetaClusterAutoConfiguration {
         syncScheduler,
         policy,
         context,
-        appProperties.getAppName(),
         stampClockProvider.getIfAvailable(),
         identity,
         TaskErrors.compose(errorListeners.orderedStream().toList())
@@ -251,7 +268,7 @@ public class ZetaClusterAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(HeatPolicy.class)
     public HeatPolicy zetaHeatPolicy() {
-      return new HeatPolicy() {};
+      return HeatPolicy.defaults();
     }
 
     @Bean
@@ -268,7 +285,6 @@ public class ZetaClusterAutoConfiguration {
       KeyPolicyStore policies,
       ObjectProvider<KeepWarm> warmProvider,
       EntryLifecycle entryLifecycle,
-      ZetaAppProperties appProperties,
       ObjectProvider<ZetaErrorListener> errorListeners
     ) {
       KeepWarm keepWarm = warmProvider.getIfAvailable();
@@ -290,9 +306,21 @@ public class ZetaClusterAutoConfiguration {
         listenerProvider.orderedStream().toList(),
         contexts,
         keepWarm,
-        appProperties.getAppName(),
         TaskErrors.compose(errorListeners.orderedStream().toList())
       );
+    }
+  }
+
+  static final class ClusterAnyPlaneCondition implements ConfigurationCondition {
+
+    @Override
+    public ConfigurationPhase getConfigurationPhase() {
+      return ConfigurationPhase.REGISTER_BEAN;
+    }
+
+    @Override
+    public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+      return ZetaClusterProperties.isAnyClusterPlaneActive(context);
     }
   }
 

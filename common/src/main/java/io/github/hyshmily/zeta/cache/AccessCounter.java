@@ -34,6 +34,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
+import java.util.function.ObjIntConsumer;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 import org.springframework.beans.factory.DisposableBean;
@@ -109,6 +111,12 @@ public class AccessCounter implements InitializingBean, DisposableBean {
 
   /** Observer notified with the keys read on each tide; defaults to a no-op. */
   private volatile ReadObserver readObserver = ReadObserver.NONE;
+
+  /** Optional observer notified on direct report-only keys. */
+  private volatile @Nullable Consumer<String> keyObserver;
+
+  /** Optional batch observer notified once per tide flush. */
+  private volatile @Nullable ObjIntConsumer<String[]> keyBatchObserver;
 
   /**
    * Reads excluded from worker reporting, batched until the next tide drains them into the
@@ -268,6 +276,15 @@ public class AccessCounter implements InitializingBean, DisposableBean {
     this.readObserver = observer != null ? observer : ReadObserver.NONE;
   }
 
+  /** Installs or clears the observers notified on report-only keys and tide flushes. */
+  public void setKeyObservers(
+    @Nullable Consumer<String> keyObserver,
+    @Nullable ObjIntConsumer<String[]> keyBatchObserver
+  ) {
+    this.keyObserver = keyObserver;
+    this.keyBatchObserver = keyBatchObserver;
+  }
+
   /**
    * Returns the approximate number of distinct keys currently buffered in the counting reservoir.
    *
@@ -301,11 +318,25 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    */
   void onTide(TideSnapshot snapshot) {
     TideSnapshot localReads = drainLocalOnlyReads();
+    notifyKeyBatch(snapshot, localReads);
     mergeIntoSketches(snapshot, localReads);
     notifyReadObserver(snapshot, localReads);
     if (reporter != null) {
       // Deliver empty snapshots too so the reporter's feed loop observes idle windows.
       reporter.publishBatch(snapshot);
+    }
+  }
+
+  private void notifyKeyBatch(TideSnapshot reported, TideSnapshot localOnly) {
+    ObjIntConsumer<String[]> observer = keyBatchObserver;
+    if (observer == null) {
+      return;
+    }
+    if (!reported.isEmpty()) {
+      observer.accept(reported.keys(), reported.size());
+    }
+    if (!localOnly.isEmpty()) {
+      observer.accept(localOnly.keys(), localOnly.size());
     }
   }
 
@@ -342,6 +373,10 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * @param count    the positive access count
    */
   private void addReportOnly(String cacheKey, long count) {
+    Consumer<String> observer = keyObserver;
+    if (observer != null) {
+      observer.accept(cacheKey);
+    }
     if (reporter == null) {
       return;
     }
@@ -355,6 +390,12 @@ public class AccessCounter implements InitializingBean, DisposableBean {
    * @param keyCounts validated map of key counts
    */
   private void addReportOnlyBatch(Map<String, Long> keyCounts) {
+    Consumer<String> observer = keyObserver;
+    if (observer != null) {
+      for (String key : keyCounts.keySet()) {
+        observer.accept(key);
+      }
+    }
     if (reporter == null) {
       return;
     }

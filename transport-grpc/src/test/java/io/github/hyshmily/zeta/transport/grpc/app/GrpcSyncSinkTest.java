@@ -24,6 +24,7 @@ import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.transport.grpc.testkit.GrpcCluster;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,7 +38,13 @@ class GrpcSyncSinkTest implements SyncSinkContract {
   @Override
   public SyncSink createSink() {
     FakeManagedChannel channel = new FakeManagedChannel();
-    GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, new ManualScheduledExecutor(), 4096);
+    GrpcTransport transport = GrpcTransport.forChannel(
+      channel,
+      frame -> {},
+      PrefixSubscription.WILDCARD,
+      new ManualScheduledExecutor(),
+      4096
+    );
     return new GrpcSyncSink(() -> new GrpcTransport[] { transport }, 1);
   }
 
@@ -175,7 +182,7 @@ class GrpcSyncSinkTest implements SyncSinkContract {
   }
 
   private static WireFrame syncFrame(long version) {
-    return WireCodec.encodeSync("order", "instance-1", 1L, SyncType.INVALIDATE, 1L, version, "k");
+    return WireCodec.encodeSync("instance-1", 1L, SyncType.INVALIDATE, 1L, version, "k");
   }
 
   private static void record(
@@ -183,7 +190,7 @@ class GrpcSyncSinkTest implements SyncSinkContract {
     ConcurrentHashMap<Long, AtomicInteger> perWorker,
     ConcurrentHashMap<Long, AtomicInteger> totals
   ) {
-    long version = ((WireCodec.SingleSync) WireCodec.decodeSync(frame, app -> true, "peer")).event().version();
+    long version = ((WireCodec.SingleSync) WireCodec.decodeSync(frame, "peer")).event().version();
     perWorker.computeIfAbsent(version, ignored -> new AtomicInteger()).incrementAndGet();
     totals.computeIfAbsent(version, ignored -> new AtomicInteger()).incrementAndGet();
   }

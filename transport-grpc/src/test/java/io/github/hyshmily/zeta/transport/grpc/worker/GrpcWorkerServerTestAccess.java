@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.worker;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.grpc.ServerBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
@@ -52,11 +53,18 @@ public final class GrpcWorkerServerTestAccess {
       access.put(entry.getKey(), new GrpcWorkerServer.TenantAccess(entry.getValue(), List.of()));
     }
     return new GrpcWorkerServer(
-      tuning,
-      () -> InProcessServerBuilder.forName(serverName),
-      callExecutor,
-      drainExecutor,
-      access
+      new GrpcWorkerServer.Config(
+        0,
+        ZetaAppProperties.DEFAULT_GROUP,
+        tuning,
+        null,
+        null,
+        access,
+        () -> InProcessServerBuilder.forName(serverName),
+        callExecutor,
+        drainExecutor,
+        null
+      )
     );
   }
 
@@ -67,6 +75,39 @@ public final class GrpcWorkerServerTestAccess {
     @Nullable ExecutorService callExecutor,
     @Nullable ExecutorService drainExecutor
   ) {
-    return new GrpcWorkerServer(tuning, appName, serverBuilderFactory, callExecutor, drainExecutor);
+    return create(
+      tuning,
+      ZetaAppProperties.DEFAULT_GROUP,
+      appName,
+      List.of(),
+      serverBuilderFactory,
+      callExecutor,
+      drainExecutor
+    );
+  }
+
+  public static GrpcWorkerServer create(
+    TransportTuning tuning,
+    String group,
+    String appName,
+    List<String> authTokens,
+    Supplier<ServerBuilder<?>> serverBuilderFactory,
+    @Nullable ExecutorService callExecutor,
+    @Nullable ExecutorService drainExecutor
+  ) {
+    return new GrpcWorkerServer(
+      new GrpcWorkerServer.Config(
+        0,
+        group,
+        tuning,
+        null,
+        null,
+        Map.of(appName, new GrpcWorkerServer.TenantAccess(authTokens, List.of())),
+        serverBuilderFactory,
+        callExecutor,
+        drainExecutor,
+        null
+      )
+    );
   }
 }

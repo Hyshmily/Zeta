@@ -56,6 +56,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -122,6 +123,12 @@ public class HotKeyCache {
   /** Optional local renewal scheduler installed after construction; {@code null} disables warming. */
   private volatile @Nullable WarmScheduler warmScheduler;
 
+  /** Optional observer notified of keys mutated/loaded outside L1 read hits. */
+  private volatile @Nullable Consumer<String> keyObserver;
+
+  /** Optional observer notified of prefix clears. */
+  private volatile @Nullable Consumer<String> prefixObserver;
+
   /**
    * Resolves a key's pattern TTL contract for an implicit fill (read-through miss) or an inheriting
    * {@code put}/{@code putAll}; {@code null} when no policy registry is wired, leaving the global
@@ -170,6 +177,16 @@ public class HotKeyCache {
    */
   public void setWarmScheduler(@Nullable WarmScheduler warmScheduler) {
     this.warmScheduler = warmScheduler;
+  }
+
+  /** Installs or clears the observer notified on L1 fills, writes, refreshes, and key invalidations. */
+  public void setKeyObserver(@Nullable Consumer<String> keyObserver) {
+    this.keyObserver = keyObserver;
+  }
+
+  /** Installs or clears the observer notified on prefix sweeps. */
+  public void setPrefixObserver(@Nullable Consumer<String> prefixObserver) {
+    this.prefixObserver = prefixObserver;
   }
 
   /** Returns cumulative request-level cache hits. */
@@ -1166,6 +1183,7 @@ public class HotKeyCache {
   }
 
   private void executeInvalidate(String cacheKey, InvalidatePolicy policy) {
+    notifyKey(cacheKey);
     long stamp = nextStamp();
     if (policy.scope() != InvalidatePolicy.Scope.REMOTE) {
       dropLocal(cacheKey, stamp);
@@ -1933,7 +1951,7 @@ public class HotKeyCache {
   }
 
   private void applyAsyncSoftRefreshWrite(String key, Object value, long stamp) {
-    EntryMutations.applyChanged(caffeineCache, key, entry -> {
+    CacheEntry written = EntryMutations.applyChanged(caffeineCache, key, entry -> {
       long now = TimeSource.monotonicMillis();
       if (entry == null || ttlPolicy.isLogicallyExpired(entry, now) || writeRefused(key, entry, stamp, now)) {
         return entry;
@@ -1943,6 +1961,9 @@ public class HotKeyCache {
       long nextSoft = softTtl > 0L ? Math.min(hardExpireAt, ttlPolicy.softExpireAt(softTtl, now)) : Long.MAX_VALUE;
       return entry.withRefreshed(value, stamp, hardExpireAt, nextSoft);
     });
+    if (written != null) {
+      notifyKey(key);
+    }
   }
 
   private void closeSoftRetryWindow(String key, CacheEntry observed) {
@@ -2217,6 +2238,7 @@ public class HotKeyCache {
     if (stored == null || entryLifecycle.discardIfCleared(key, stored)) {
       return null;
     }
+    notifyKey(key);
     if (invalidateFlight) {
       singleFlight.invalidate(key);
     }
@@ -2414,6 +2436,7 @@ public class HotKeyCache {
       List<SyncEntry> entries = broadcast ? new ArrayList<>(blockKeys.size()) : null;
       for (int i = 0; i < blockKeys.size(); i++) {
         String key = blockKeys.get(i);
+        notifyKey(key);
         long stamp = base + i;
         if (!remoteOnly) {
           dropLocal(key, stamp, now);
@@ -2452,6 +2475,9 @@ public class HotKeyCache {
    * @return the allocated clear stamp, or {@code -1} for a remote-only clear
    */
   private long clearNow(@Nullable String prefix, InvalidatePolicy policy) {
+    if (prefix != null) {
+      notifyPrefix(prefix);
+    }
     long clearStamp = nextStamp();
     if (policy.scope() == InvalidatePolicy.Scope.REMOTE) {
       broadcastClear(prefix, clearStamp);
@@ -2578,6 +2604,20 @@ public class HotKeyCache {
     WarmScheduler scheduler = warmScheduler;
     if (scheduler != null) {
       scheduler.cancel(key, versionCeiling);
+    }
+  }
+
+  private void notifyKey(String key) {
+    Consumer<String> observer = keyObserver;
+    if (observer != null) {
+      observer.accept(key);
+    }
+  }
+
+  private void notifyPrefix(String prefix) {
+    Consumer<String> observer = prefixObserver;
+    if (observer != null) {
+      observer.accept(prefix);
     }
   }
 

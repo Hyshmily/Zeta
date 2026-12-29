@@ -42,7 +42,7 @@ class WorkerBroadcasterTest {
   @BeforeEach
   void setUp() {
     sink = new RecordingDecisionSink();
-    broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 30_000L, 65_536L);
+    broadcaster = new WorkerBroadcaster(sink, IDENTITY, new WorkerDetectionMetrics(null), 30_000L, 65_536L);
   }
 
   @Test
@@ -105,7 +105,7 @@ class WorkerBroadcasterTest {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
       WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(registry);
-      broadcaster = new WorkerBroadcaster(sink.receivers(0), IDENTITY, "order", metrics, 30_000L, 65_536L);
+      broadcaster = new WorkerBroadcaster(sink.receivers(0), IDENTITY, metrics, 30_000L, 65_536L);
 
       assertThat(broadcaster.send("k", DecisionKind.HOT, 7L, Long.MAX_VALUE)).isEqualTo(
         WorkerBroadcaster.Delivery.UNDELIVERED
@@ -276,7 +276,7 @@ class WorkerBroadcasterTest {
 
   @Test
   void aHotAcceptedRecordOutlivesTheQueueAgeBound(VirtualClock clock) {
-    broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 1L, 65_536L);
+    broadcaster = new WorkerBroadcaster(sink, IDENTITY, new WorkerDetectionMetrics(null), 1L, 65_536L);
 
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     clock.advanceMono(Duration.ofMillis(20));
@@ -287,7 +287,7 @@ class WorkerBroadcasterTest {
 
   @Test
   void aCoolEntryBehindARemovedHeadStillExpiresOnTime(VirtualClock clock) {
-    broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 500L, 65_536L);
+    broadcaster = new WorkerBroadcaster(sink, IDENTITY, new WorkerDetectionMetrics(null), 500L, 65_536L);
 
     assertThat(broadcaster.send("oldest", DecisionKind.COOL, 1L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
@@ -308,7 +308,7 @@ class WorkerBroadcasterTest {
 
   @Test
   void anExpiredCoolGivesUpTheHotRecordsLongRetention(VirtualClock clock) {
-    broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 20L, 65_536L);
+    broadcaster = new WorkerBroadcaster(sink, IDENTITY, new WorkerDetectionMetrics(null), 20L, 65_536L);
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
     assertThat(broadcaster.send("k", DecisionKind.COOL, 2L, 0L)).isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
 
@@ -319,7 +319,7 @@ class WorkerBroadcasterTest {
 
   @Test
   void aHotRecordOutlivesTheCoolRetention(VirtualClock clock) {
-    broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 20L, 65_536L);
+    broadcaster = new WorkerBroadcaster(sink, IDENTITY, new WorkerDetectionMetrics(null), 20L, 65_536L);
     assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(WorkerBroadcaster.Delivery.SENT);
 
     clock.advanceMono(Duration.ofMillis(120));
@@ -329,7 +329,7 @@ class WorkerBroadcasterTest {
 
   @Test
   void theCapEvictsTheOldestCoolRecordBeforeAnyHotRecord() {
-    broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", new WorkerDetectionMetrics(null), 30_000L, 2L);
+    broadcaster = new WorkerBroadcaster(sink, IDENTITY, new WorkerDetectionMetrics(null), 30_000L, 2L);
 
     assertThat(broadcaster.send("keep", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
       WorkerBroadcaster.Delivery.SENT
@@ -351,7 +351,6 @@ class WorkerBroadcasterTest {
     broadcaster = new WorkerBroadcaster(
       new RecordingDecisionSink(),
       IDENTITY,
-      "order",
       new WorkerDetectionMetrics(null),
       30_000L,
       1_000L
@@ -440,7 +439,7 @@ class WorkerBroadcasterTest {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
       WorkerDetectionMetrics counted = new WorkerDetectionMetrics(registry);
-      broadcaster = new WorkerBroadcaster(sink, IDENTITY, "order", counted, 30_000L, 65_536L);
+      broadcaster = new WorkerBroadcaster(sink, IDENTITY, counted, 30_000L, 65_536L);
 
       assertThat(broadcaster.send("k", DecisionKind.HOT, 1L, 0L)).isEqualTo(WorkerBroadcaster.Delivery.EXPIRED);
       assertThat(broadcaster.settleIfTerminal("j", DecisionKind.COOL, 1L, 0L, () -> true)).isEqualTo(
@@ -466,5 +465,34 @@ class WorkerBroadcasterTest {
     } finally {
       registry.close();
     }
+  }
+
+  @Test
+  void routesDecisionsThroughSendKeyWithCacheKey() {
+    List<String> routedKeys = new java.util.ArrayList<>();
+    io.github.hyshmily.zeta.transport.FrameSender keyRouter = new io.github.hyshmily.zeta.transport.FrameSender() {
+      @Override
+      public int send(io.github.hyshmily.zeta.transport.wire.WireFrame frame) {
+        throw new AssertionError("decision must route via sendKey, not send");
+      }
+
+      @Override
+      public int sendKey(String key, io.github.hyshmily.zeta.transport.wire.WireFrame frame) {
+        routedKeys.add(key);
+        return 1;
+      }
+    };
+    WorkerBroadcaster routed = new WorkerBroadcaster(
+      keyRouter,
+      IDENTITY,
+      new WorkerDetectionMetrics(null),
+      30_000L,
+      64L
+    );
+
+    assertThat(routed.send("orders:42", DecisionKind.HOT, 1L, Long.MAX_VALUE)).isEqualTo(
+      WorkerBroadcaster.Delivery.SENT
+    );
+    assertThat(routedKeys).containsExactly("orders:42");
   }
 }

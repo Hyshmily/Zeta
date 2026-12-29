@@ -263,6 +263,25 @@ public final class CompiledExpression {
   public record ConcatTemplate(String[] literals, int[] slots, boolean[] canBeContainer) {}
 
   /**
+   * Walks the leftmost {@link OpPlus} spine and returns its proven non-blank leading
+   * {@link StringLiteral}, or {@code null} when no static string prefix is guaranteed.
+   */
+  public @Nullable String leadingStringLiteral() {
+    SpelExpression spel = this.expression;
+    if (spel == null) {
+      return null;
+    }
+    SpelNode node = spel.getAST();
+    while (node instanceof OpPlus && node.getChildCount() == 2) {
+      node = node.getChild(0);
+    }
+    if (node instanceof StringLiteral literal && literal.getLiteralValue().getValue() instanceof String text) {
+      return text.isBlank() ? null : text;
+    }
+    return null;
+  }
+
+  /**
    * Recognizes a SpEL {@code +} concatenation chain whose every operand is a {@link StringLiteral}
    * or non-varargs parameter reference, with at least one proven {@link String} operand on every
    * {@code OpPlus} node and no {@code #result} or {@code #root} references.

@@ -82,15 +82,22 @@ class TenantRuntimesTest {
     CoolingWheels wheels = new CoolingWheels(2);
     try (
       GrpcWorkerServer server = new GrpcWorkerServer(
-        0,
-        TransportTuning.of(transport),
-        null,
-        null,
-        Map.of(
-          "orders",
-          new GrpcWorkerServer.TenantAccess(List.of("tok-orders"), List.of()),
-          "cart",
-          new GrpcWorkerServer.TenantAccess(List.of(), List.of())
+        new GrpcWorkerServer.Config(
+          0,
+          "default",
+          TransportTuning.of(transport),
+          null,
+          null,
+          Map.of(
+            "orders",
+            new GrpcWorkerServer.TenantAccess(List.of("tok-orders"), List.of()),
+            "cart",
+            new GrpcWorkerServer.TenantAccess(List.of(), List.of())
+          ),
+          null,
+          null,
+          null,
+          null
         )
       )
     ) {
@@ -146,15 +153,22 @@ class TenantRuntimesTest {
     CoolingWheels wheels = new CoolingWheels(2);
     try (
       GrpcWorkerServer server = new GrpcWorkerServer(
-        0,
-        TransportTuning.of(transport),
-        null,
-        null,
-        Map.of(
-          "orders",
-          new GrpcWorkerServer.TenantAccess(List.of(), List.of()),
-          "cart",
-          new GrpcWorkerServer.TenantAccess(List.of(), List.of())
+        new GrpcWorkerServer.Config(
+          0,
+          "default",
+          TransportTuning.of(transport),
+          null,
+          null,
+          Map.of(
+            "orders",
+            new GrpcWorkerServer.TenantAccess(List.of(), List.of()),
+            "cart",
+            new GrpcWorkerServer.TenantAccess(List.of(), List.of())
+          ),
+          null,
+          null,
+          null,
+          null
         )
       );
       TenantRuntimes runtimes = TenantRuntimes.create(

@@ -35,7 +35,6 @@ public interface ReportSinkContract {
     ReportSink sink = createSink();
     ReportMessage message = new ReportMessage(
       1L,
-      "test-app",
       1_700_000_000_000L,
       1L,
       new String[] { "contract:report" },
@@ -50,7 +49,6 @@ public interface ReportSinkContract {
     ReportSink sink = createRejectingSink();
     ReportMessage message = new ReportMessage(
       2L,
-      "test-app",
       1_700_000_000_000L,
       1L,
       new String[] { "contract:backpressure" },
@@ -67,7 +65,7 @@ public interface ReportSinkContract {
     long[] counts = new long[] { 10L, 20L };
     String[] keysBefore = keys.clone();
     long[] countsBefore = counts.clone();
-    ReportMessage message = new ReportMessage(3L, "test-app", 1_700_000_000_000L, 1L, keys, counts, 2);
+    ReportMessage message = new ReportMessage(3L, 1_700_000_000_000L, 1L, keys, counts, 2);
     sink.publish("worker-1", message);
     assertThat(keys).containsExactly(keysBefore);
     assertThat(counts).containsExactly(countsBefore);

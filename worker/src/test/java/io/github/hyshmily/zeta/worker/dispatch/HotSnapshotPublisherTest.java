@@ -20,11 +20,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
@@ -55,10 +59,7 @@ class HotSnapshotPublisherTest {
     HotSnapshotPublisher publisher = publisher(registry(entries), acceptedEveryEntry(), DEFAULT_FRAME_BYTES);
     List<WireFrame> frames = new ArrayList<>();
 
-    publisher.publish(frame -> {
-      frames.add(frame);
-      return 1;
-    });
+    publisher.publish(recordingTarget(PrefixSubscription.WILDCARD, frames));
 
     assertThat(frames).as("the hot set needs several chunks").hasSizeGreaterThan(1);
     assertThat(frames).allSatisfy(frame ->
@@ -80,10 +81,7 @@ class HotSnapshotPublisherTest {
     when(broadcaster.publishedHotVersion(anyString(), anyLong(), anyLong())).thenReturn(0L);
     List<WireFrame> frames = new ArrayList<>();
 
-    publisher(registry, broadcaster, DEFAULT_FRAME_BYTES).publish(frame -> {
-      frames.add(frame);
-      return 1;
-    });
+    publisher(registry, broadcaster, DEFAULT_FRAME_BYTES).publish(recordingTarget(PrefixSubscription.WILDCARD, frames));
 
     assertThat(frames).as("an empty set still states that this incarnation holds nothing").hasSize(1);
     assertThat(entries(frames)).isEmpty();
@@ -100,10 +98,7 @@ class HotSnapshotPublisherTest {
     when(broadcaster.publishedHotVersion(anyString(), anyLong(), anyLong())).thenReturn(5L);
     List<WireFrame> frames = new ArrayList<>();
 
-    publisher(registry, broadcaster, DEFAULT_FRAME_BYTES).publish(frame -> {
-      frames.add(frame);
-      return 1;
-    });
+    publisher(registry, broadcaster, DEFAULT_FRAME_BYTES).publish(recordingTarget(PrefixSubscription.WILDCARD, frames));
 
     assertThat(entries(frames))
       .singleElement()
@@ -124,10 +119,7 @@ class HotSnapshotPublisherTest {
     HotSnapshotPublisher publisher = publisher(registry(entries), acceptedEveryEntry(), 4 * 1024);
     List<WireFrame> frames = new ArrayList<>();
 
-    publisher.publish(frame -> {
-      frames.add(frame);
-      return 1;
-    });
+    publisher.publish(recordingTarget(PrefixSubscription.WILDCARD, frames));
 
     assertThat(frames).allSatisfy(frame -> assertThat(frame.size()).isLessThanOrEqualTo(4 * 1024));
     assertThat(keys(frames)).as("the key that cannot fit a single frame is skipped").hasSize(200);
@@ -139,13 +131,28 @@ class HotSnapshotPublisherTest {
     WorkerBroadcaster broadcaster,
     int maxInboundMessageBytes
   ) {
-    return new HotSnapshotPublisher(
-      registry,
-      broadcaster,
-      new WorkerIdentity("worker-1", 7L),
-      "order",
-      maxInboundMessageBytes
-    );
+    return new HotSnapshotPublisher(registry, broadcaster, new WorkerIdentity("worker-1", 7L), maxInboundMessageBytes);
+  }
+
+  private static SessionTarget recordingTarget(PrefixSubscription sub, List<WireFrame> received) {
+    return recordingTarget(sub, received, 1);
+  }
+
+  private static SessionTarget recordingTarget(PrefixSubscription sub, List<WireFrame> received, int result) {
+    return new SessionTarget() {
+      @Override
+      public PrefixSubscription subscription() {
+        return sub;
+      }
+
+      @Override
+      public int send(WireFrame frame) {
+        if (result > 0) {
+          received.add(frame);
+        }
+        return result;
+      }
+    };
   }
 
   @Test
@@ -157,15 +164,9 @@ class HotSnapshotPublisherTest {
 
     publisher.publishAll(
       List.of(
-        frame -> {
-          first.add(frame);
-          return 1;
-        },
-        frame -> 0,
-        frame -> {
-          second.add(frame);
-          return 1;
-        }
+        recordingTarget(PrefixSubscription.WILDCARD, first),
+        recordingTarget(PrefixSubscription.WILDCARD, new ArrayList<>(), 0),
+        recordingTarget(PrefixSubscription.WILDCARD, second)
       )
     );
 
@@ -173,6 +174,38 @@ class HotSnapshotPublisherTest {
     assertThat(second).hasSize(1);
     assertThat(second.get(0)).isSameAs(first.get(0));
     assertThat(keys(first)).containsExactly("k1", "k2");
+  }
+
+  @Test
+  void publishAllGroupsBySubscriptionDeduplicatesAndShortCircuitsNone() {
+    HotKeyRegistry emptyWalkRegistry = registry(List.of(entry("orders:1", 1L), entry("users:2", 2L)));
+    HotSnapshotPublisher nonePublisher = publisher(emptyWalkRegistry, acceptedEveryEntry(), DEFAULT_FRAME_BYTES);
+    List<WireFrame> noneFrames = new ArrayList<>();
+    nonePublisher.publishAll(List.of(recordingTarget(PrefixSubscription.NONE, noneFrames)));
+    assertThat(noneFrames).hasSize(1);
+    assertThat(entries(noneFrames)).isEmpty();
+    verify(emptyWalkRegistry, never()).hotEntries();
+
+    HotKeyRegistry mixed = registry(List.of(entry("orders:1", 1L), entry("users:2", 2L), entry("billing:3", 3L)));
+    HotSnapshotPublisher publisher = publisher(mixed, acceptedEveryEntry(), DEFAULT_FRAME_BYTES);
+    List<WireFrame> ordersA = new ArrayList<>();
+    List<WireFrame> ordersB = new ArrayList<>();
+    List<WireFrame> wild = new ArrayList<>();
+    SessionTarget dupOrders = recordingTarget(PrefixSubscription.of("orders:"), ordersA);
+
+    publisher.publishAll(
+      List.of(
+        dupOrders,
+        dupOrders,
+        recordingTarget(PrefixSubscription.of("orders:"), ordersB),
+        recordingTarget(PrefixSubscription.WILDCARD, wild)
+      )
+    );
+
+    assertThat(keys(ordersA)).containsExactly("orders:1");
+    assertThat(ordersB.get(0)).isSameAs(ordersA.get(0));
+    assertThat(keys(wild)).containsExactly("orders:1", "users:2", "billing:3");
+    verify(mixed).hotEntries();
   }
 
   @Test
@@ -210,7 +243,7 @@ class HotSnapshotPublisherTest {
   private static List<HotSnapshot.Entry> entries(List<WireFrame> frames) {
     List<HotSnapshot.Entry> entries = new ArrayList<>();
     for (WireFrame frame : frames) {
-      HotSnapshot chunk = WireCodec.decodeHotSnapshot(frame, appName -> true);
+      HotSnapshot chunk = WireCodec.decodeHotSnapshot(frame);
       assertThat(chunk).as("every chunk this publisher writes must decode").isNotNull();
       entries.addAll(chunk.entries());
     }

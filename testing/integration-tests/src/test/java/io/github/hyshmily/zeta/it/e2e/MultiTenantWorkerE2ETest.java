@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAutoConfiguration;
 import io.github.hyshmily.zeta.autoconfigure.ZetaClusterAutoConfiguration;
 import io.github.hyshmily.zeta.autoconfigure.ZetaRuntimeAutoConfiguration;
@@ -29,6 +30,7 @@ import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.app.ZetaGrpcTransportAutoConfiguration;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -198,7 +200,7 @@ class MultiTenantWorkerE2ETest {
             catalog.put("item:1", "catalog-v1");
             awaitNextWallTick();
 
-            sendSpoofedSync(port, "orders", "orders-spoof", ORDERS_TOKEN, "catalog", "item:1");
+            sendSyncFromOrders(port, "orders", "orders-spoof", ORDERS_TOKEN, "item:1");
             orders0.invalidate("item:1");
             Await.until(() -> orders1.peek("item:1") == null, AWAIT_TIMEOUT);
             assertThat((Object) catalog.peek("item:1")).isEqualTo("catalog-v1");
@@ -263,7 +265,7 @@ class MultiTenantWorkerE2ETest {
   }
 
   private static Status.Code probeDownlink(int port, String appName, String instanceId, @Nullable String token) {
-    Metadata headers = TransportMethods.handshakeHeaders(appName, instanceId);
+    Metadata headers = TransportMethods.handshakeHeaders(appName, ZetaAppProperties.DEFAULT_GROUP, instanceId);
     if (token != null) {
       headers.put(TransportMethods.AUTH_TOKEN, token);
     }
@@ -276,7 +278,7 @@ class MultiTenantWorkerE2ETest {
       AtomicReference<Throwable> failure = new AtomicReference<>();
       ClientCalls.asyncServerStreamingCall(
         channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-        TransportMethods.Empty.INSTANCE,
+        WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
         new StreamObserver<>() {
           @Override
           public void onNext(WireFrame value) {}
@@ -305,15 +307,8 @@ class MultiTenantWorkerE2ETest {
     }
   }
 
-  private static void sendSpoofedSync(
-    int port,
-    String connApp,
-    String instanceId,
-    String token,
-    String forgedPayloadApp,
-    String key
-  ) {
-    Metadata headers = TransportMethods.handshakeHeaders(connApp, instanceId);
+  private static void sendSyncFromOrders(int port, String connApp, String instanceId, String token, String key) {
+    Metadata headers = TransportMethods.handshakeHeaders(connApp, ZetaAppProperties.DEFAULT_GROUP, instanceId);
     headers.put(TransportMethods.AUTH_TOKEN, token);
     ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", port)
       .usePlaintext()
@@ -342,9 +337,8 @@ class MultiTenantWorkerE2ETest {
       );
       uplink.onNext(
         WireCodec.encodeSync(
-          forgedPayloadApp,
-          instanceId,
-          99L,
+          "orders-spoof",
+          77L,
           SyncType.INVALIDATE,
           1L,
           TimeSource.currentTimeMillis() + 10_000L,

@@ -114,35 +114,9 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
    * @throws IllegalArgumentException when the URI or port is malformed
    */
   public static DnsWorkerDiscovery fromUri(String uri, int fallbackPort) {
-    String trimmed = uri == null ? "" : uri.trim();
-    URI parsed;
-    try {
-      parsed = URI.create(trimmed);
-    } catch (IllegalArgumentException e) {
-      throw new IllegalArgumentException("Invalid dns:// Worker URI: " + uri, e);
-    }
-    if (!"dns".equalsIgnoreCase(parsed.getScheme()) || !trimmed.regionMatches(true, 0, URI_SCHEME, 0, 6)) {
-      throw new IllegalArgumentException("Worker DNS URI must start with dns://, got: " + uri);
-    }
-    if (parsed.getUserInfo() != null) {
-      throw new IllegalArgumentException("Worker DNS URI must not contain user info, got: " + uri);
-    }
-    if (parsed.getFragment() != null) {
-      throw new IllegalArgumentException("Worker DNS URI must not contain a fragment, got: " + uri);
-    }
-    String host = parsed.getHost();
-    if (host == null || host.isBlank()) {
-      throw new IllegalArgumentException("Worker DNS URI must specify a service name, got: " + uri);
-    }
-    if (parsed.getPort() != -1) {
-      throw new IllegalArgumentException("Worker DNS URI must not specify a numeric port, got: " + uri);
-    }
-    String path = parsed.getRawPath();
-    if (path != null && !path.isEmpty() && !"/".equals(path)) {
-      throw new IllegalArgumentException("Worker DNS URI must not contain a path, got: " + uri);
-    }
+    URI parsed = WorkerUri.parseServiceUri(uri, "dns", URI_SCHEME, "DNS");
     String portName = parsePortQuery(parsed.getRawQuery(), uri);
-    return new DnsWorkerDiscovery(host, portName, fallbackPort);
+    return new DnsWorkerDiscovery(parsed.getHost(), portName, fallbackPort);
   }
 
   /**
@@ -221,9 +195,7 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
     if (portName == null || portName.isBlank()) {
       throw new IllegalArgumentException("portName must not be blank");
     }
-    if (fallbackPort < 1 || fallbackPort > 65_535) {
-      throw new IllegalArgumentException("fallbackPort must be in [1, 65535], got: " + fallbackPort);
-    }
+    WorkerUri.requirePort(fallbackPort, "fallbackPort");
     String trimmedService = service.trim();
     boolean rooted = trimmedService.endsWith(".");
     this.service = stripTrailingDot(trimmedService);
@@ -397,14 +369,10 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
 
       String key = param.substring(0, eq);
       String value = param.substring(eq + 1);
-      if (!"port".equals(key) || value.isBlank()) {
+      if (!"port".equals(key)) {
         throw new IllegalArgumentException("Worker DNS URI only supports non-blank ?port=<portName>, got: " + uri);
       }
-
-      if (portName != null) {
-        throw new IllegalArgumentException("Duplicate port parameter in Worker DNS URI: " + uri);
-      }
-      portName = value.trim();
+      portName = WorkerUri.requireUniqueQueryValue(portName, "port", value, "DNS", uri);
     }
     return portName == null ? DEFAULT_PORT_NAME : portName;
   }

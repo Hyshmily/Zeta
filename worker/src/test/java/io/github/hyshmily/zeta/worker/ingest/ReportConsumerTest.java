@@ -72,27 +72,13 @@ class ReportConsumerTest {
   }
 
   private ReportConsumer consumer() {
-    return new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(null), "app");
+    return new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(null));
   }
 
   @Test
   void dropsReportsAddressedToAnotherIncarnation() {
     consumer().onFrame(frame(EPOCH - 1, Map.of("k", 5L)));
     verify(pipeline).enabled();
-    verifyNoMoreInteractions(pipeline);
-  }
-
-  @Test
-  void dropsReportsForAnotherApplication() {
-    ReportConsumer consumer = consumer();
-    consumer.onFrame(frame(EPOCH, Map.of("k", 1L)));
-    consumer.onFrame(frame("other", TimeSource.currentTimeMillis(), EPOCH, Map.of("x", 1L)));
-
-    verify(pipeline).enabled();
-    verify(pipeline).sliceIndex(anyLong());
-    verify(pipeline).snapshotView();
-    verify(pipeline).onReport(eq(view), eq("k"), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
-    verify(pipeline, never()).onReport(eq(view), eq("x"), eq(1L), anyLong(), eq(WorkerState.ACTIVE));
     verifyNoMoreInteractions(pipeline);
   }
 
@@ -134,7 +120,7 @@ class ReportConsumerTest {
   void anAllMalformedBatchDoesNotRecordAnEvaluationSample() {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
-      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry), "app");
+      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry));
       Map<String, Long> counts = new HashMap<>();
       counts.put("zero", 0L);
       counts.put("negative", -1L);
@@ -153,7 +139,7 @@ class ReportConsumerTest {
   void ignoresAnEmptyBatchWithoutTouchingThePipeline() {
     consumer().onFrame(
       WireCodec.encodeReport(
-        new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, new String[0], new long[0], 0)
+        new ReportMessage(1L, TimeSource.currentTimeMillis(), EPOCH, new String[0], new long[0], 0)
       )
     );
     verify(pipeline).enabled();
@@ -163,7 +149,7 @@ class ReportConsumerTest {
   @Test
   void anUnreadableFrameThrowsToTheTransportBoundary() {
     byte[] truncated = WireCodec.encodeReport(
-      new ReportMessage(1L, "app", TimeSource.currentTimeMillis(), EPOCH, new String[] { "k" }, new long[] { 1L }, 1)
+      new ReportMessage(1L, TimeSource.currentTimeMillis(), EPOCH, new String[] { "k" }, new long[] { 1L }, 1)
     ).bytes();
     WireFrame frame = new WireFrame(Arrays.copyOf(truncated, truncated.length - 1));
 
@@ -194,10 +180,10 @@ class ReportConsumerTest {
   }
 
   private static WireFrame frame(long epoch, Map<String, Long> counts) {
-    return frame("app", TimeSource.currentTimeMillis(), epoch, counts);
+    return frame(TimeSource.currentTimeMillis(), epoch, counts);
   }
 
-  private static WireFrame frame(String appName, long timestamp, long epoch, Map<String, Long> counts) {
+  private static WireFrame frame(long timestamp, long epoch, Map<String, Long> counts) {
     int size = counts.size();
     String[] keys = new String[size];
     long[] values = new long[size];
@@ -207,6 +193,6 @@ class ReportConsumerTest {
       values[index] = entry.getValue() == null ? 0L : entry.getValue();
       index++;
     }
-    return WireCodec.encodeReport(new ReportMessage(1L, appName, timestamp, epoch, keys, values, size));
+    return WireCodec.encodeReport(new ReportMessage(1L, timestamp, epoch, keys, values, size));
   }
 }

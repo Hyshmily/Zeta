@@ -19,6 +19,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.hyshmily.zeta.DefaultZeta;
 import io.github.hyshmily.zeta.Zeta;
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaCacheProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaCircuitBreakerProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaClusterProperties;
@@ -197,7 +198,7 @@ public final class E2EApp implements AutoCloseable {
       loadProperties.effectiveRefreshConcurrency(2)
     );
 
-    this.downlinkRouter = new AppDownlinkRouter(clusterHealth, ring, appName);
+    this.downlinkRouter = new AppDownlinkRouter(clusterHealth, ring);
     this.links = TransportTestAccess.createLinks(
       appName,
       identity,
@@ -211,7 +212,9 @@ public final class E2EApp implements AutoCloseable {
           .executor(appCallExecutor)
           .maxInboundMessageSize(spec.tuning.maxInboundMessageBytes())
           .intercept(
-            MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, identity.instanceId()))
+            MetadataUtils.newAttachHeadersInterceptor(
+              TransportMethods.handshakeHeaders(appName, ZetaAppProperties.DEFAULT_GROUP, identity.instanceId())
+            )
           )
           .build();
         channels.add(channel);
@@ -246,7 +249,7 @@ public final class E2EApp implements AutoCloseable {
       reportProperties.intervalMillis(),
       detectorProperties.intervalMillis()
     );
-    CacheSyncPublisher syncPublisher = new CacheSyncPublisher(syncSink, syncProperties, appName, identity);
+    CacheSyncPublisher syncPublisher = new CacheSyncPublisher(syncSink, syncProperties, identity);
     this.broadcastBuffer = new BroadcastBuffer(
       scheduler,
       syncPublisher,
@@ -293,15 +296,7 @@ public final class E2EApp implements AutoCloseable {
       keepWarm,
       policyStore
     );
-    this.syncListener = new SyncReceiver(
-      syncProperties,
-      scheduler,
-      spec.syncPolicy,
-      syncContext,
-      appName,
-      stampClock,
-      identity
-    );
+    this.syncListener = new SyncReceiver(syncProperties, scheduler, spec.syncPolicy, syncContext, stampClock, identity);
     HeatContextFactory contextFactory = HeatContextFactory.of(
       cache,
       heatView,
@@ -316,8 +311,7 @@ public final class E2EApp implements AutoCloseable {
       spec.hotKeyHandler,
       List.of(),
       contextFactory,
-      keepWarm,
-      appName
+      keepWarm
     );
     downlinkRouter.attach(workerListener, syncListener);
   }

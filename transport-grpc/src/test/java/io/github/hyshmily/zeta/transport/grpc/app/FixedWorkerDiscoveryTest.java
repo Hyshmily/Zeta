@@ -76,10 +76,10 @@ class FixedWorkerDiscoveryTest implements WorkerDiscoveryContract {
       .hasMessageContaining("bracketed");
     assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("127.0.0.1:abc")))
       .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("not a number");
+      .hasMessageContaining("must be in [1, 65535]");
     assertThatThrownBy(() -> new FixedWorkerDiscovery(List.of("127.0.0.1:70000")))
       .isInstanceOf(IllegalArgumentException.class)
-      .hasMessageContaining("port out of range");
+      .hasMessageContaining("must be in [1, 65535]");
   }
 
   @Test

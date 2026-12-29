@@ -64,7 +64,7 @@ public final class InMemoryMesh implements AutoCloseable {
         fixtureBuilder.clock(builder.clock);
       }
       ZetaFixture fixture = fixtureBuilder.build();
-      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, builder.workerId, 1L, builder.appName));
+      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, builder.workerId, 1L));
       fixture.syncSink().onSend(frame -> enqueueSyncFrom(nodeIndex, frame));
       created.add(fixture);
     }

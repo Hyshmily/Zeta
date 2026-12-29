@@ -81,7 +81,7 @@ public class DefaultKeyReporter implements KeyReporter {
    * Creates a reporter with a fixed flush cadence.
    *
    * @param reportSink          channel used to send report messages
-   * @param appName             application instance name stamped on every message
+   * @param appName             application name logged when the reporter starts
    * @param queueCapacity       bounded dispatcher work-queue capacity (positive; validated at {@code ZetaReportProperties})
    * @param queueOfferTimeoutMs shared whole-flush offer timeout budget in milliseconds (non-negative)
    * @param consumerCount       number of consumer threads draining the dispatcher queue (positive)
@@ -612,7 +612,7 @@ public class DefaultKeyReporter implements KeyReporter {
     // long-keyed shard from becoming one oversized frame the transport drops whole. A shard that
     // already fits is handed over without a copy.
     for (int offset = 0; offset < totalSize; ) {
-      int size = frameSize(keys, offset, totalSize - offset, appName.length());
+      int size = frameSize(keys, offset, totalSize - offset);
       boolean whole = offset == 0 && size == totalSize;
       ShardBatch batch = new ShardBatch(
         target,
@@ -648,8 +648,8 @@ public class DefaultKeyReporter implements KeyReporter {
    * {@link ReportMessage#MAX_ENTRIES} and at most {@link ReportMessage#MAX_FRAME_BYTES} of encoded
    * frame — header included.
    *
-   * <p>The header is part of the budget, not slack outside it: a frame carries a tag, the
-   * application name, three fixed-width longs and the declared entry count before its first entry,
+   * <p>The header is part of the budget, not slack outside it: a frame carries a tag, three
+   * fixed-width longs and the declared entry count before its first entry,
    * and a frame one byte over {@code MAX_FRAME_BYTES} is refused whole by the transport. Sizing the
    * entries alone let a shard fill the budget exactly and then push the header past it, so several
    * hundred healthy keys disappeared with the one overlong key that completed the frame.
@@ -658,15 +658,14 @@ public class DefaultKeyReporter implements KeyReporter {
    * transport, whose size guard reports it once and costs only that key; returning zero would leave
    * this loop on the same offset forever.
    *
-   * @param keys          the shard's key array
-   * @param offset        the first entry of the frame
-   * @param remaining     entries left in the shard
-   * @param appNameLength the reporting application name's length, which the header bound scales with
+   * @param keys      the shard's key array
+   * @param offset    the first entry of the frame
+   * @param remaining entries left in the shard
    * @return the entry count of the frame, at least {@code 1} when an entry remains
    */
-  static int frameSize(String[] keys, int offset, int remaining, int appNameLength) {
+  static int frameSize(String[] keys, int offset, int remaining) {
     int limit = Math.min(remaining, ReportMessage.MAX_ENTRIES);
-    long budget = ReportMessage.MAX_FRAME_BYTES - headerBytes(appNameLength);
+    long budget = ReportMessage.MAX_FRAME_BYTES - HEADER_BYTES;
     long bytes = 0L;
     int count = 0;
     while (count < limit) {
@@ -681,16 +680,10 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
-   * Upper bound on the bytes one frame spends before its first entry: the tag, the application
-   * name's length varint and UTF-8 bytes, {@code id}/{@code timestamp}/{@code targetEpoch}, and the
-   * declared entry count.
-   *
-   * @param appNameLength the application name's length
-   * @return the worst-case header size in bytes
+   * Upper bound on report frame bytes before the first entry: tag (1), {@code id} (8),
+   * {@code timestamp} (8), {@code targetEpoch} (8), and declared entry count varint (5).
    */
-  private static long headerBytes(int appNameLength) {
-    return 35L + 3L * appNameLength;
-  }
+  private static final long HEADER_BYTES = 30L;
 
   /**
    * Upper bound on one encoded entry: a varint byte length, the UTF-8 bytes of the key, and a
@@ -996,7 +989,6 @@ public class DefaultKeyReporter implements KeyReporter {
           batch.target(),
           new ReportMessage(
             TimeSource.currentTimeMillis(),
-            appName,
             batch.timestamp(),
             batch.targetEpoch(),
             batch.keys(),

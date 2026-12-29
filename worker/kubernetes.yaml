@@ -2,10 +2,10 @@
 # 无命名空间绑定的 Zeta Worker 部署清单（StatefulSet + 无头 Service + ConfigMap + PDB + NetworkPolicy）。
 # Deploy into any namespace: kubectl -n <ns> apply -f worker/kubernetes.yaml
 # 部署到任意命名空间：kubectl -n <ns> apply -f worker/kubernetes.yaml
-# Set ZETA_APP_NAME to match every App's zeta.app-name; Apps discover via zeta.workers: ["dns://zeta-worker"]
-# (auto-expands the cluster search domain to <ns>.svc.cluster.local).
-# 将 ZETA_APP_NAME 设为与所有 App 的 zeta.app-name 一致；App 配置 zeta.workers: ["dns://zeta-worker"] 即可自动发现
-# （自动展开集群搜索域为 <ns>.svc.cluster.local）。
+# Set ZETA_APP_NAME to match every App's zeta.app-name and ZETA_GROUP to split Worker pools (default "default");
+# Apps discover via zeta.workers: ["dns://zeta-worker"] (auto-expands the cluster search domain to <ns>.svc.cluster.local).
+# 将 ZETA_APP_NAME 设为与所有 App 的 zeta.app-name 一致，并通过 ZETA_GROUP 拆分 Worker 池（默认 "default"）；
+# App 配置 zeta.workers: ["dns://zeta-worker"] 即可自动发现（自动展开集群搜索域为 <ns>.svc.cluster.local）。
 
 # External Worker rule overrides mounted at /etc/zeta/ and hot-reloaded automatically on ConfigMap refresh.
 # 外部 Worker 规则覆盖配置，挂载至 /etc/zeta/，在 ConfigMap 刷新后自动热加载，无需重启 Pod。
@@ -146,11 +146,15 @@ spec:
             preStop:
               exec:
                 command: ["sh", "-c", "sleep 5"]
-          # ZETA_APP_NAME must match Apps' zeta.app-name; drain delay broadcasts draining heartbeat before stream close.
-          # ZETA_APP_NAME 须与 App 的 zeta.app-name 一致；引流延迟会在关闭流前广播 draining 心跳。
+          # ZETA_APP_NAME matches Apps' zeta.app-name; ZETA_GROUP splits physical Worker pools per business/namespace (default "default").
+          # Drain delay broadcasts draining heartbeat before stream close.
+          # ZETA_APP_NAME 须与 App 的 zeta.app-name 一致；ZETA_GROUP 按业务/命名空间拆分物理 Worker 池（默认 "default"）。
+          # 引流延迟会在关闭流前广播 draining 心跳。
           env:
             - name: ZETA_APP_NAME
               value: default
+            - name: ZETA_GROUP
+              value: "default"
             - name: ZETA_WORKER_SHUTDOWN_DRAIN_DELAY
               value: "3s"
           # /var/lib/zeta persists epoch; /etc/zeta mounts rules read-only; /tmp backs the read-only rootfs.

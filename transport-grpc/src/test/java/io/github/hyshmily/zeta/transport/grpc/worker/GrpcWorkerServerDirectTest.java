@@ -18,15 +18,17 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
-import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.SessionTarget;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.testkit.GrpcCluster;
 import io.github.hyshmily.zeta.transport.grpc.testkit.HandshakeFaultInterceptor;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -54,14 +56,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.ssl.DefaultSslBundleRegistry;
 import org.springframework.boot.ssl.SslBundle;
 import org.springframework.boot.ssl.pem.PemSslStoreBundle;
 import org.springframework.boot.ssl.pem.PemSslStoreDetails;
 
-/** Direct in-process tests for {@link GrpcWorkerServer} lifecycle, hooks, broadcasting, and gating. */
+/** Direct in-process tests for {@link GrpcWorkerServer} lifecycle, hooks, subscriptions, and gating. */
 @ZetaIntegrationTest
 class GrpcWorkerServerDirectTest {
 
@@ -73,7 +74,8 @@ class GrpcWorkerServerDirectTest {
     30_000L,
     10_000L,
     true,
-    22_500L
+    22_500L,
+    0L
   );
 
   @Test
@@ -91,27 +93,31 @@ class GrpcWorkerServerDirectTest {
     try {
       assertThat(server.port()).isEqualTo(-1);
       server.stopAccepting();
-      server.on(WireFrame.Tag.REPORT, frame -> {});
-      assertThatThrownBy(() -> server.on(WireFrame.Tag.REPORT, frame -> {})).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> server.on(null, frame -> {})).isInstanceOf(NullPointerException.class);
-      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, (Consumer<WireFrame>) null)).isInstanceOf(
-        NullPointerException.class
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {});
+      assertThatThrownBy(() -> server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {})).isInstanceOf(
+        IllegalStateException.class
       );
+      assertThatThrownBy(() -> server.on(WireFrame.Tag.SUBSCRIBE, (tenant, frame) -> {})).isInstanceOf(
+        IllegalArgumentException.class
+      );
+      assertThatThrownBy(() -> server.on(null, (tenant, frame) -> {})).isInstanceOf(NullPointerException.class);
+      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, null)).isInstanceOf(NullPointerException.class);
 
       server.start();
       server.start();
-      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, frame -> {})).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() ->
-        server.onSessionOpened((Supplier<WireFrame>) null, (Consumer<FrameSender>) null)
-      ).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, (tenant, frame) -> {})).isInstanceOf(
+        IllegalStateException.class
+      );
+      assertThatThrownBy(() -> server.onSessionOpened(null, null)).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() -> server.onSubscriptionWidened(null)).isInstanceOf(IllegalStateException.class);
 
       server.close();
       server.close();
       assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, frame -> {})).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() ->
-        server.onSessionOpened((Supplier<WireFrame>) null, (Consumer<FrameSender>) null)
-      ).isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() -> server.on(WireFrame.Tag.SYNC, (tenant, frame) -> {})).isInstanceOf(
+        IllegalStateException.class
+      );
+      assertThatThrownBy(() -> server.onSessionOpened(null, null)).isInstanceOf(IllegalStateException.class);
       assertThat(callExecutor.isShutdown()).isFalse();
       assertThat(drainExecutor.isShutdown()).isFalse();
     } finally {
@@ -174,7 +180,19 @@ class GrpcWorkerServerDirectTest {
     tls.setEnabled(true);
     tls.setReload(true);
     tls.setBundle("worker-tls");
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of(), tls, bundles)) {
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of(),
+          tls,
+          bundles
+        )
+      )
+    ) {
       assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class);
       assertThat(server.port()).isEqualTo(-1);
 
@@ -190,7 +208,7 @@ class GrpcWorkerServerDirectTest {
     CountDownLatch firstDelivered = new CountDownLatch(1);
     BlockingQueue<WireFrame> downlinkFrames = new LinkedBlockingQueue<>();
     try (GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, TUNING, "order", null, null)) {
-      server.on(WireFrame.Tag.REPORT, frame -> {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {
         reports.incrementAndGet();
         firstDelivered.countDown();
       });
@@ -199,7 +217,7 @@ class GrpcWorkerServerDirectTest {
       try {
         ClientCalls.asyncServerStreamingCall(
           channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-          TransportMethods.Empty.INSTANCE,
+          WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
           inboxObserver(downlinkFrames)
         );
         Await.until(() -> server.sessions().size() == 1);
@@ -230,8 +248,77 @@ class GrpcWorkerServerDirectTest {
   }
 
   @Test
+  void liveAdditiveSubscribeWidensSessionAndFiresHookWithTargetAndRejectsInvalidFlags() throws Exception {
+    String serverName = InProcessServerBuilder.generateName();
+    AtomicInteger widenedCount = new AtomicInteger();
+    AtomicReference<SessionTarget> widenedTarget = new AtomicReference<>();
+    BlockingQueue<WireFrame> inbox = new LinkedBlockingQueue<>();
+    try (GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, TUNING, "order", null, null)) {
+      server.onSubscriptionWidened((tenant, target) -> {
+        widenedCount.incrementAndGet();
+        widenedTarget.set(target);
+        target.send(new WireFrame(new byte[] { WireFrame.TAG_HOT_SNAPSHOT, 4 }));
+      });
+      server.start();
+      ManagedChannel channel = channel(serverName, "order", "app-1");
+      try {
+        CountDownLatch badDownlinkDone = new CountDownLatch(1);
+        AtomicReference<Throwable> badDownlinkError = new AtomicReference<>();
+        ClientCalls.asyncServerStreamingCall(
+          channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
+          WireCodec.encodeSubscribe(PrefixSubscription.of("orders:"), true),
+          new StreamObserver<>() {
+            @Override
+            public void onNext(WireFrame frame) {}
+
+            @Override
+            public void onError(Throwable t) {
+              badDownlinkError.set(t);
+              badDownlinkDone.countDown();
+            }
+
+            @Override
+            public void onCompleted() {
+              badDownlinkDone.countDown();
+            }
+          }
+        );
+        assertThat(badDownlinkDone.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(Status.fromThrowable(badDownlinkError.get()).getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+
+        ClientCalls.asyncServerStreamingCall(
+          channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
+          WireCodec.encodeSubscribe(PrefixSubscription.of("orders:"), false),
+          inboxObserver(inbox)
+        );
+        Await.until(() -> server.sessions().size() == 1);
+        assertThat(server.sessions().hasSubscriberFor("orders:1")).isTrue();
+        assertThat(server.sessions().hasSubscriberFor("pay:1")).isFalse();
+
+        CountDownLatch acked = new CountDownLatch(1);
+        AtomicReference<TransportMethods.Ack> ack = new AtomicReference<>();
+        ClientCallStreamObserver<WireFrame> uplink = openUplink(channel, ackObserver(ack, acked));
+        uplink.onNext(WireCodec.encodeSubscribe(PrefixSubscription.of("only:"), false));
+        uplink.onNext(WireCodec.encodeSubscribe(PrefixSubscription.of("pay:"), true));
+        Await.until(() -> widenedCount.get() == 1);
+        assertThat(widenedTarget.get()).isNotNull();
+        assertThat(widenedTarget.get().subscription()).isEqualTo(PrefixSubscription.of("orders:", "pay:"));
+        assertThat(pollTag(inbox, WireFrame.TAG_HOT_SNAPSHOT)).isNotNull();
+        assertThat(server.sessions().hasSubscriberFor("orders:1")).isTrue();
+        assertThat(server.sessions().hasSubscriberFor("pay:1")).isTrue();
+        assertThat(server.sessions().hasSubscriberFor("only:1")).isFalse();
+        uplink.onCompleted();
+        assertThat(acked.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(ack.get().accepted()).isEqualTo(1);
+      } finally {
+        shutdown(channel);
+      }
+    }
+  }
+
+  @Test
   void greetingHookIsolationAndBroadcastExcludeWorkAcrossSessions() throws Exception {
-    WireFrame greeting = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(7L, "worker-0", 1L, "order"));
+    WireFrame greeting = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(7L, "worker-0", 1L));
     WireFrame snapshot = new WireFrame(new byte[] { WireFrame.TAG_HOT_SNAPSHOT, 3 });
     try (
       GrpcCluster cluster = GrpcCluster.builder()
@@ -256,9 +343,10 @@ class GrpcWorkerServerDirectTest {
       assertThat(app0Second.tag()).isEqualTo(WireFrame.TAG_HOT_SNAPSHOT);
 
       assertThat(
-        cluster.worker(0).broadcast(new WireFrame(new byte[] { WireFrame.TAG_SYNC, 5 }), cluster.appInstanceId(0))
+        cluster
+          .worker(0)
+          .broadcast("order", new WireFrame(new byte[] { WireFrame.TAG_SYNC, 5 }), cluster.appInstanceId(0))
       ).isEqualTo(1);
-      // Wait for app-1's greeting, snapshot, and sync frame; app-0 must not receive its excluded echo.
       WireFrame app1Third = pollTag(cluster.appInbox(1), WireFrame.TAG_SYNC);
       assertThat(app1Third).isNotNull();
       assertThat(cluster.appInbox(0)).isEmpty();
@@ -270,7 +358,7 @@ class GrpcWorkerServerDirectTest {
     String serverName = InProcessServerBuilder.generateName();
     AtomicInteger handled = new AtomicInteger();
     try (GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, TUNING, "order", null, null)) {
-      server.on(WireFrame.Tag.REPORT, frame -> {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {
         if (handled.incrementAndGet() == 1) {
           throw new IllegalStateException("poison frame");
         }
@@ -294,6 +382,7 @@ class GrpcWorkerServerDirectTest {
       }
 
       assertHandshakeRejected(serverName, HandshakeFaultInterceptor.missingAppName());
+      assertHandshakeRejected(serverName, HandshakeFaultInterceptor.missingGroup());
       assertHandshakeRejected(serverName, HandshakeFaultInterceptor.missingInstanceId());
       assertHandshakeRejected(serverName, HandshakeFaultInterceptor.blankInstanceId());
     }
@@ -303,14 +392,18 @@ class GrpcWorkerServerDirectTest {
     ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
       .directExecutor()
       .intercept(interceptor)
-      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+      .intercept(
+        MetadataUtils.newAttachHeadersInterceptor(
+          TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+        )
+      )
       .build();
     try {
       CountDownLatch done = new CountDownLatch(1);
       AtomicReference<Throwable> failure = new AtomicReference<>();
       ClientCalls.asyncServerStreamingCall(
         channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-        TransportMethods.Empty.INSTANCE,
+        WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
         new StreamObserver<>() {
           @Override
           public void onNext(WireFrame frame) {}
@@ -348,7 +441,11 @@ class GrpcWorkerServerDirectTest {
   private static ManagedChannel channel(String serverName, String appName, String instanceId) {
     return InProcessChannelBuilder.forName(serverName)
       .directExecutor()
-      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, instanceId)))
+      .intercept(
+        MetadataUtils.newAttachHeadersInterceptor(
+          TransportMethods.handshakeHeaders(appName, ZetaAppProperties.DEFAULT_GROUP, instanceId)
+        )
+      )
       .build();
   }
 

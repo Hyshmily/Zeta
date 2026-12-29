@@ -19,6 +19,7 @@ import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServerTestAccess;
+import io.github.hyshmily.zeta.transport.grpc.worker.SessionRegistry;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -123,16 +124,10 @@ public final class E2EWorker implements AutoCloseable {
       drainExecutor
     );
 
+    SessionRegistry sessions = server.sessions();
     long liveCapacity = (long) spec.maxActiveHotKeys + spec.hotQueueCapacity + spec.coolQueueCapacity;
     long maxAcceptedEntries = Math.max(65_536L, 4L * liveCapacity);
-    this.broadcaster = new WorkerBroadcaster(
-      server::broadcast,
-      identity,
-      spec.appName,
-      metrics,
-      spec.maxDecisionAgeMs,
-      maxAcceptedEntries
-    );
+    this.broadcaster = new WorkerBroadcaster(sessions, identity, metrics, spec.maxDecisionAgeMs, maxAcceptedEntries);
     this.dispatcher = new DecisionDispatcher(
       spec.hotQueueCapacity,
       spec.coolQueueCapacity,
@@ -163,7 +158,7 @@ public final class E2EWorker implements AutoCloseable {
     this.heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(
       new ZetaThreadFactory("zeta-e2e-worker-heartbeat")
     );
-    this.heartbeatProducer = new WorkerHeartbeatProducer(server::broadcast, identity, spec.appName);
+    this.heartbeatProducer = new WorkerHeartbeatProducer(sessions, identity);
     this.lifecycle = new WorkerLifecycle(
       spec.appName,
       spec.warmupDurationMs,
@@ -177,28 +172,37 @@ public final class E2EWorker implements AutoCloseable {
       }
     );
     this.metrics.bindLifecycleState(this.lifecycle::state);
-    this.consumer = new ReportConsumer(pipeline, identity.epoch(), metrics, spec.appName, null, this.lifecycle);
+    this.consumer = new ReportConsumer(pipeline, identity.epoch(), metrics, null, this.lifecycle);
     this.snapshotPublisher = new HotSnapshotPublisher(
       registry,
       broadcaster,
       identity,
-      spec.appName,
       spec.tuning.maxInboundMessageBytes()
     );
 
-    server.on(WireFrame.Tag.REPORT, consumer::onFrame);
-    server.on(WireFrame.Tag.SYNC, frame -> {
-      WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
-      if (!appName.equals(route.appName())) {
+    server.on(WireFrame.Tag.REPORT, (tenant, frame) -> consumer.onFrame(frame));
+    server.on(WireFrame.Tag.SYNC, (tenant, frame) -> {
+      WireCodec.SyncRoute route;
+      try {
+        route = WireCodec.peekSyncRoute(frame, server.currentPeerInstanceId());
+      } catch (IllegalArgumentException e) {
         return;
       }
-      server.broadcast(frame, route.originInstance());
+      switch (route.kind()) {
+        case ALL -> sessions.sendAll(frame, route.originInstance());
+        case KEY -> sessions.sendKey(Objects.requireNonNull(route.target()), frame, route.originInstance());
+        case PREFIX -> sessions.sendPrefix(Objects.requireNonNull(route.target()), frame, route.originInstance());
+      }
     });
     dispatcher.setSnapshotPublisher(snapshotPublisher::publishAll);
-    server.onSessionOpened(() -> {
-      lifecycle.armWarmup();
-      return heartbeatProducer.heartbeatFrame(lifecycle.state());
-    }, dispatcher::submitSnapshot);
+    server.onSessionOpened(
+      tenant -> {
+        lifecycle.armWarmup();
+        return heartbeatProducer.heartbeatFrame(lifecycle.state());
+      },
+      (tenant, target) -> dispatcher.submitSnapshot(target)
+    );
+    server.onSubscriptionWidened((tenant, target) -> dispatcher.submitSnapshot(target));
   }
 
   /** Starts the dispatcher, cooling wheels, periodic heartbeats, and gRPC endpoint in Spring phase order. */

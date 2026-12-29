@@ -17,6 +17,8 @@ package io.github.hyshmily.zeta.sync.local;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -36,37 +38,27 @@ import java.util.List;
 import java.util.random.RandomGenerator;
 import org.junit.jupiter.api.Test;
 
-/** Tests {@link SyncReceiver} filtering, self-echo dropping, collision healing, and dispatch-rejection fallback. */
+/** Tests {@link SyncReceiver} self-echo dropping, collision healing, malformed drops, and batch decomposition. */
 @ZetaContractTest
 @WithSeededRandom
 class CacheSyncListenerTest {
 
-  private static WireFrame invalidateFrame(String app, long nodeId, String origin, String key, long version) {
-    return WireCodec.encodeSync(app, origin, nodeId, SyncType.INVALIDATE, 1L, version, key);
+  private static WireFrame invalidateFrame(long nodeId, String origin, String key, long version) {
+    return WireCodec.encodeSync(origin, nodeId, SyncType.INVALIDATE, 1L, version, key);
   }
 
   @Test
-  void dropsForeignAppAndSelfEchoFramesWithoutDispatching() {
+  void dropsSelfEchoAndMalformedFramesWithoutDispatching() {
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     SyncContext context = mock(SyncContext.class);
     SyncPolicy policy = new SyncPolicy() {};
     NodeIdentity identity = NodeIdentity.resolve("self", 5);
-    SyncReceiver listener = new SyncReceiver(
-      new CacheSyncProperties(),
-      scheduler,
-      policy,
-      context,
-      "orders",
-      null,
-      identity
-    );
+    SyncReceiver listener = new SyncReceiver(new CacheSyncProperties(), scheduler, policy, context, null, identity);
 
-    listener.onFrame(invalidateFrame("billing", 9L, "peer-1", "k1", 10L));
-    listener.onFrame(invalidateFrame("orders", 5L, "self", "k2", 11L));
+    listener.onFrame(invalidateFrame(5L, "self", "k2", 11L));
+    listener.onFrame(new WireFrame(new byte[] { WireFrame.TAG_SYNC, 1 }));
     scheduler.runAllPending();
 
-    assertThat(listener.foreignAppDrops()).isEqualTo(1L);
-    assertThat(listener.lastForeignApp()).isEqualTo("billing");
     assertThat(listener.nodeIdCollisions()).isZero();
     verify(context, never()).apply(any(), any());
     listener.destroy();
@@ -85,13 +77,12 @@ class CacheSyncListenerTest {
       scheduler,
       policy,
       context,
-      "orders",
       stampClock,
       identity,
       () -> rng
     );
 
-    listener.onFrame(invalidateFrame("orders", 7L, "peer-2", "k:collide", peerVersion));
+    listener.onFrame(invalidateFrame(7L, "peer-2", "k:collide", peerVersion));
     scheduler.runAllPending();
 
     assertThat(listener.nodeIdCollisions()).isEqualTo(1L);
@@ -109,29 +100,20 @@ class CacheSyncListenerTest {
     SyncContext context = mock(SyncContext.class);
     SyncPolicy policy = new SyncPolicy() {};
     NodeIdentity identity = NodeIdentity.resolve("self", 3);
-    SyncReceiver listener = new SyncReceiver(
-      new CacheSyncProperties(),
-      scheduler,
-      policy,
-      context,
-      "orders",
-      null,
-      identity
-    );
+    SyncReceiver listener = new SyncReceiver(new CacheSyncProperties(), scheduler, policy, context, null, identity);
 
     WireFrame batch = WireCodec.encodeSyncBatch(
-      "orders",
       "peer-1",
       9L,
+      SyncType.INVALIDATE,
       2L,
       List.of(new SyncEntry("a", 1L), new SyncEntry("b", 2L))
     );
     listener.onFrame(batch);
     scheduler.runAllPending();
-    verify(context, org.mockito.Mockito.atLeastOnce()).apply(any(), any());
+    verify(context, atLeastOnce()).apply(any(), any());
 
     WireFrame refreshBatch = WireCodec.encodeSyncBatch(
-      "orders",
       "peer-1",
       9L,
       SyncType.REFRESH,
@@ -140,10 +122,10 @@ class CacheSyncListenerTest {
     );
     listener.onFrame(refreshBatch);
     scheduler.runAllPending();
-    verify(context, org.mockito.Mockito.atLeast(3)).apply(any(), any());
+    verify(context, atLeast(3)).apply(any(), any());
 
     listener.destroy();
-    listener.onFrame(invalidateFrame("orders", 9L, "peer-1", "after", 3L));
+    listener.onFrame(invalidateFrame(9L, "peer-1", "after", 3L));
     assertThat(scheduler.pendingCount()).isZero();
     assertThat(listener.syncDispatchRejections()).isZero();
   }

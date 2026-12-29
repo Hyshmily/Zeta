@@ -229,6 +229,7 @@ public final class SnapshotAdmin {
     view.put("alreadyHot", summary.alreadyHot());
     view.put("unowned", summary.unowned());
     view.put("filtered", summary.filtered());
+    view.put("unsubscribed", summary.unsubscribed());
     view.put("capacity", summary.capacity());
     view.put("stale", summary.stale());
     view.put("startedAtMs", summary.startedAtMs());
@@ -242,6 +243,7 @@ public final class SnapshotAdmin {
     view.put("started", result.started());
     view.put("queued", result.queued());
     view.put("filtered", result.filtered());
+    view.put("unsubscribed", result.unsubscribed());
     view.put("unowned", result.unowned());
     view.put("capacitySkipped", result.capacitySkipped());
     view.put("keysPerSecond", result.keysPerSecond());

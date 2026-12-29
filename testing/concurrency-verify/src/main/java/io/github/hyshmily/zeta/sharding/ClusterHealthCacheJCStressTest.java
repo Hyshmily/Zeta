@@ -45,7 +45,7 @@ public class ClusterHealthCacheJCStressTest {
   public ClusterHealthCacheJCStressTest() {
     TimeSource.freeze(FROZEN_MS, FROZEN_MS);
     health = new ClusterHealth(60_000L, 60_000L, false, 0L);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, WORKER_ID, 1L, null));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, WORKER_ID, 1L));
   }
 
   @Actor

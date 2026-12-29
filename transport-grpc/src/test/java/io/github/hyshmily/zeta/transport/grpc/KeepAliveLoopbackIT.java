@@ -17,10 +17,13 @@ package io.github.hyshmily.zeta.transport.grpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLoopbackTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
@@ -51,10 +54,11 @@ class KeepAliveLoopbackIT {
       PING_MILLIS,
       1_000L,
       true,
-      PING_MILLIS - PING_MILLIS / 4
+      PING_MILLIS - PING_MILLIS / 4,
+      0L
     );
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, tuning, "app-1")) {
-      server.on(WireFrame.Tag.DECISION, frame -> {});
+    try (GrpcWorkerServer server = new GrpcWorkerServer(GrpcWorkerServer.Config.singleTenant(0, tuning, "app-1"))) {
+      server.on(WireFrame.Tag.DECISION, (tenant, frame) -> {});
       server.start();
 
       CountDownLatch terminated = new CountDownLatch(1);
@@ -63,12 +67,16 @@ class KeepAliveLoopbackIT {
         .keepAliveTime(PING_MILLIS, TimeUnit.MILLISECONDS)
         .keepAliveTimeout(1, TimeUnit.SECONDS)
         .keepAliveWithoutCalls(true)
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("app-1", "instance-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("app-1", ZetaAppProperties.DEFAULT_GROUP, "instance-1")
+          )
+        )
         .build();
       try {
         ClientCalls.asyncServerStreamingCall(
           channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-          TransportMethods.Empty.INSTANCE,
+          WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
           new StreamObserver<>() {
             @Override
             public void onNext(WireFrame frame) {}

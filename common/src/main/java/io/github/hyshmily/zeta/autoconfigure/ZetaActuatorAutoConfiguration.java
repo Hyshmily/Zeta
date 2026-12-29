@@ -30,8 +30,8 @@ import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import org.springframework.beans.factory.ObjectProvider;
@@ -74,8 +74,8 @@ public class ZetaActuatorAutoConfiguration {
     ObjectProvider<KeyReporter> hotKeyReporterProvider,
     ObjectProvider<AccessCounter> accessCounterProvider,
     ObjectProvider<HealthView> healthViewProvider,
-    ObjectProvider<SyncReceiver> syncReceiverProvider,
     ObjectProvider<WorkerListener> workerListenerProvider,
+    ObjectProvider<SubscriptionTracker> subscriptionTrackerProvider,
     ObjectProvider<HeatDirectory> heatDirectoryProvider,
     ObjectProvider<KeyPolicyStore> policyStoreProvider,
     ObjectProvider<KeepWarm> keepWarmProvider,
@@ -88,6 +88,7 @@ public class ZetaActuatorAutoConfiguration {
     EntryLifecycle lifecycle = entryLifecycleProvider.getIfAvailable();
     return ZetaEndpoint.builder()
       .appName(appProperties.getAppName())
+      .group(appProperties.getGroup())
       .identity(identity)
       .keyRedactor(KeyRedactor.of(!monitor.isRedactKeys()))
       .hotKeyDetector(topKProvider.getIfUnique())
@@ -97,8 +98,8 @@ public class ZetaActuatorAutoConfiguration {
       .hotKeyReporter(hotKeyReporterProvider.getIfAvailable())
       .accessCounter(accessCounterProvider.getIfAvailable())
       .healthView(healthViewProvider.getIfAvailable())
-      .syncReceiver(syncReceiverProvider.getIfAvailable())
       .workerListener(workerListenerProvider.getIfAvailable())
+      .subscriptionTracker(subscriptionTrackerProvider.getIfAvailable())
       .heatDirectory(heatDirectoryProvider.getIfAvailable())
       .policyStore(policyStoreProvider.getIfAvailable())
       .keepWarm(keepWarmProvider.getIfAvailable())

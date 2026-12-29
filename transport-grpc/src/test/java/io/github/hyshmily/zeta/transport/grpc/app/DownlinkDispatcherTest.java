@@ -50,8 +50,7 @@ class DownlinkDispatcherTest {
         provider(workerListener),
         provider(syncListener),
         provider(healthView),
-        provider(null),
-        "app-1"
+        provider(null)
       );
     dispatcher.resolve();
 
@@ -69,14 +68,14 @@ class DownlinkDispatcherTest {
     dispatcher.accept(decision);
     dispatcher.accept(snapshot);
     dispatcher.accept(sync);
-    dispatcher.accept(heartbeat("app-1"));
+    dispatcher.accept(heartbeat());
 
     verifyNoMoreInteractions(workerListener, syncListener);
     verifyNoInteractions(healthView);
   }
 
   @Test
-  void onlyHeartbeatStampedWithThisTenantIsRecorded() {
+  void validHeartbeatsRecordAndMalformedHeartbeatsAreDroppedCleanly() {
     ClusterHealth healthView = mock(ClusterHealth.class);
     ConsistentHashRing ring = mock(ConsistentHashRing.class);
     ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher dispatcher =
@@ -84,19 +83,15 @@ class DownlinkDispatcherTest {
         provider(null),
         provider(null),
         provider(healthView),
-        provider(ring),
-        "app-1"
+        provider(ring)
       );
     dispatcher.resolve();
 
-    dispatcher.accept(heartbeat("app-1"));
-    dispatcher.accept(heartbeat(null));
-    dispatcher.accept(heartbeat("another-app"));
-    byte[] validHeartbeat = heartbeat("app-1").bytes();
+    dispatcher.accept(heartbeat());
+    byte[] validHeartbeat = heartbeat().bytes();
     dispatcher.accept(new WireFrame(Arrays.copyOf(validHeartbeat, validHeartbeat.length + 1)));
-
-    dispatcher.acceptHeartbeat(new WorkerHeartbeatMessage(2L, "worker-1", 1L, "app-1"));
-    dispatcher.acceptHeartbeat(new WorkerHeartbeatMessage(3L, "worker-1", 1L, "another-app"));
+    dispatcher.accept(new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }));
+    dispatcher.acceptHeartbeat(new WorkerHeartbeatMessage(2L, "worker-1", 1L));
 
     verify(healthView, times(2)).onHeartbeat(any(WorkerHeartbeatMessage.class));
     verify(ring, times(2)).rebuildIfPossible(healthView);
@@ -111,8 +106,7 @@ class DownlinkDispatcherTest {
         provider(null),
         provider(null),
         provider(healthView),
-        provider(ring),
-        "app-1"
+        provider(ring)
       );
     dispatcher.resolve();
 
@@ -129,21 +123,20 @@ class DownlinkDispatcherTest {
         provider(null),
         provider(null),
         provider(null),
-        provider(null),
-        "app-1"
+        provider(null)
       );
     dispatcher.resolve();
 
     dispatcher.accept(new WireFrame(new byte[] { WireFrame.TAG_DECISION, 1 }));
     dispatcher.accept(new WireFrame(new byte[] { WireFrame.TAG_HOT_SNAPSHOT, 1 }));
     dispatcher.accept(new WireFrame(new byte[] { WireFrame.TAG_SYNC, 1 }));
-    dispatcher.accept(heartbeat("app-1"));
+    dispatcher.accept(heartbeat());
     dispatcher.accept(new WireFrame(new byte[] { 99 }));
     dispatcher.onWorkerRemoved("worker-0");
   }
 
-  private static WireFrame heartbeat(@Nullable String sender) {
-    return WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L, sender));
+  private static WireFrame heartbeat() {
+    return WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L));
   }
 
   @SuppressWarnings("unchecked")

@@ -23,57 +23,42 @@ import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
-/**
- * The heartbeat record's own invariants: one normalized Worker identity and one optional tenant.
- * Frame encoding and decoding are covered by {@code WireCodecTest}.
- */
+/** Pins the heartbeat record invariants for identity, epoch, and lifecycle state. */
 @ZetaUnitTest
 class WorkerHeartbeatMessageTest {
 
   @Test
   void constructor_shouldSetAllFields() {
-    WorkerHeartbeatMessage hb = new WorkerHeartbeatMessage(3L, "w-1", 2L, null);
+    WorkerHeartbeatMessage hb = new WorkerHeartbeatMessage(3L, "w-1", 2L);
 
     assertThat(hb.id()).isEqualTo(3L);
     assertThat(hb.workerId()).isEqualTo("w-1");
     assertThat(hb.epoch()).isEqualTo(2L);
-    assertThat(hb.appName()).isNull();
     assertThat(hb.state()).isEqualTo(WorkerState.ACTIVE);
 
-    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(4L, "w-2", 5L, "order", WorkerState.DRAINING);
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(4L, "w-2", 5L, WorkerState.DRAINING);
     assertThat(draining.state()).isEqualTo(WorkerState.DRAINING);
 
-    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(5L, "w-3", 6L, "order", WorkerState.WARMING);
+    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(5L, "w-3", 6L, WorkerState.WARMING);
     assertThat(warming.state()).isEqualTo(WorkerState.WARMING);
 
-    assertThatThrownBy(() -> new WorkerHeartbeatMessage(6L, "w-4", 7L, "order", null))
+    assertThatThrownBy(() -> new WorkerHeartbeatMessage(6L, "w-4", 7L, null))
       .isInstanceOf(NullPointerException.class)
       .hasMessageContaining("state");
   }
 
-  /** A padded id is one Worker on the wire, whichever end trimmed it. */
   @Test
   void constructor_trimsTheWorkerId() {
-    assertThat(new WorkerHeartbeatMessage(0L, "  w-42  ", 0L, null).workerId()).isEqualTo("w-42");
+    assertThat(new WorkerHeartbeatMessage(0L, "  w-42  ", 0L).workerId()).isEqualTo("w-42");
   }
 
   @Test
-  void constructor_rejectsANullWorkerId() {
-    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, null, 0L, null))
+  void constructor_rejectsNullOrBlankWorkerId() {
+    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, null, 0L))
       .isInstanceOf(NullPointerException.class)
       .hasMessageContaining("workerId");
-  }
-
-  @Test
-  void constructor_rejectsABlankWorkerId() {
-    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, "   ", 0L, null))
+    assertThatThrownBy(() -> new WorkerHeartbeatMessage(0L, "   ", 0L))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("workerId");
-  }
-
-  /** A blank tenant declares nothing, so it is the same state as an absent one. */
-  @Test
-  void constructor_normalizesABlankAppNameToNull() {
-    assertThat(new WorkerHeartbeatMessage(0L, "w-1", 0L, "   ").appName()).isNull();
   }
 }

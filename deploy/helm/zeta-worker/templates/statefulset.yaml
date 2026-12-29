@@ -126,6 +126,8 @@ spec:
           env:
             - name: ZETA_APP_NAME
               value: {{ .Values.appName | quote }}
+            - name: ZETA_GROUP
+              value: {{ .Values.group | quote }}
             - name: ZETA_WORKER_SHUTDOWN_DRAIN_DELAY
               value: {{ .Values.shutdownDrainDelay | quote }}
             {{- /* Mount primary and optional secondary Secret keys for zero-downtime dual-active auth token rotation. */}}

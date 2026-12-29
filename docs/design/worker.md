@@ -132,6 +132,36 @@ no start-up warm-up state (the removed boot-anchored `ready-grace-ms` failed bec
 reports to unready Workers). Owner: `WorkerLifecycle`, `WorkerHeartbeatProducer`, `ReportConsumer`,
 `DetectionPipeline`, `WorkerGracefulShutdown`, `TenantRuntimes`.
 
+**Subscriber-gated promotion prevents `hotLane` token-bucket starvation (`DetectionPipeline`).**
+When `sessions.size() > 0` and an App (`STRICT` mode or `tag(REPORT_ONLY)`) reports a hot key with
+no matching subscriber, promoting unconditionally sends `sendKey == 0` → `WorkerBroadcaster.emit`
+burns a `hotLane` rate-limit token → `Delivery.UNDELIVERED` → `HotKeyRegistry.abort` returns the
+seat. On the next 50 ms tide the same key repeats promote → encode → burn token → abort (`20×/s/key`),
+so 250 unsubscribed hot keys exhaust the entire `5000/s` `hotLane` budget and starve genuinely
+subscribed hot keys. `DetectionPipeline` checks `sessions.size() == 0 || sessions.hasSubscriberFor(key)`
+(lock-free `RoutingSnapshot` read on `FrameSender`) before `HotKeyRegistry.promote`, keeping
+`SlidingWindowDetector` tracking hot counts so promotion happens within one tide once a subscriber
+connects (and preserving `sessions.size() == 0` unit tests). Owner: `DetectionPipeline`,
+`FrameSender`, `SessionRegistry`.
+
+**Staggered startup replay and `ReplaySkipReason.UNSUBSCRIBED` (`HotspotReplayer`).** Firing
+`triggerStartupReplayIfReady()` once on the first opened session (e.g. `user-service` subscribing
+`["users:"]`) previously aborted all `orders:*` keys (`sendKey == 0`) while falsely counting them in
+`promoted`, leaving `order-service` connecting 1 s later with an empty snapshot. `HotspotReplayer`
+checks `Predicate<String> hasSubscriber` and adds `ReplaySkipReason.UNSUBSCRIBED` (`"unsubscribed"`):
+manual `startReplay` skips unmatched keys cleanly without burning `hotLane` tokens or inflating
+`promoted`; startup replay retains unmatched keys in a bounded `pendingStartupKeys` list (with
+`exportedAtMs`) and replays newly-subscribed subsets on subsequent `onSessionOpened` /
+`onSubscriptionWidened` callbacks while within `maxAge` and `!isActive()`, clearing the list once
+empty or expired (zero extra threads). Owner: `HotspotReplayer`, `ReplaySkipReason`,
+`WorkerAutoConfiguration`.
+
+**Worker identity and session telemetry expose `group` and subscription buckets.** `WorkerIdentity`
+carries `group` (2-arg convenience constructor defaults `"default"`); `ZetaWorkerEndpoint` emits
+`identity.group` in both single-tenant and multi-tenant envelopes and exposes per-tenant
+`sessions.{buckets,wildcardSessions,prefixSessions}`. Owner: `WorkerIdentity`, `ZetaWorkerEndpoint`,
+`WorkerAutoConfiguration`.
+
 **One detection path.** `ReportConsumer` validates and fences a report batch, then feeds every
 `(key, count)` to `DetectionPipeline`: the shared `SlidingWindowDetector` adds the count, the rule
 resolver is consulted only when the window sum reaches the promotion floor (or an exact rule's own
@@ -1288,16 +1318,21 @@ lost frame: a snapshot over `max-inbound-message-bytes` is answered with `RESOUR
 resets the whole stream pair, and the reconnect produces the same oversize snapshot — every
 heartbeat, decision and sync frame on that link stops with it. Owner: `HotSnapshotPublisher`.
 
-**One reconnect burst shares one snapshot walk and one chunk encoding.** `HotSnapshotPublisher`
-exposes `publishAll(List<FrameSender>)` (single-target `publish` delegates to it).
+**One reconnect burst shares one snapshot walk and groups chunk encoding by subscription.**
+`HotSnapshotPublisher.publishAll(List<SessionTarget>)` (single-target `publish` delegates to it)
+deduplicates identical targets and groups them by canonical `PrefixSubscription` (fast-pathing
+wildcard-only batches without allocating a `LinkedHashMap`, and short-circuiting
+`PrefixSubscription.NONE` to one empty last chunk without walking `hotEntries()`).
 `DecisionDispatcher` drains snapshot targets in batches of at most `SNAPSHOT_BATCH_LIMIT = 64` and
-invokes the batch publisher once per round. `publishAll` walks `HotKeyRegistry` once, resolves each
-published HOT version once, encodes the `HotSnapshot` chunks once, and offers those same immutable
-`WireFrame` instances to every session in the batch. Previously N reconnecting sessions each
-walked the registry and encoded the full hot set independently, multiplying CPU and garbage by N
-during a rolling restart or network flap. A session that refuses a chunk aborts only its own
-sequence and logs one warning; the remaining targets still receive the complete sequence. Owner:
-`HotSnapshotPublisher.publishAll`, `DecisionDispatcher`, `WorkerAutoConfiguration`.
+invokes the batch publisher once per round. `publishAll` walks `HotKeyRegistry` once (one `nowMs`,
+one `fenceVersion`, one `publishedHotVersion` per entry), builds filtered chunks per distinct
+subscription group, and delivers chunks directly through each session's `DeliveryShard` (bypassing
+`SubscriptionBucket` so `moveSession` cannot split chunks `0..k`). `HotSnapshot` header no longer
+carries `appName` (`v9`), reducing frame overhead. Difference-revoke on the App stays exact because
+an App only ever holds leases matching its subscription (and live updates are additive-only). A
+session that refuses a chunk aborts only its own sequence and logs one warning. Owner:
+`HotSnapshotPublisher.publishAll`, `DecisionDispatcher`, `SessionRegistry`,
+`WorkerAutoConfiguration`.
 
 **A snapshot publishes only decisions that reached the wire.** A lease carries no expiry, so an entry
 the funnel has not accepted yet — the HOT is still queued, or the lane was full and `abort` removed the

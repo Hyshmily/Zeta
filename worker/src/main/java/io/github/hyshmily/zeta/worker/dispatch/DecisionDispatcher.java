@@ -18,7 +18,7 @@ package io.github.hyshmily.zeta.worker.dispatch;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.heat.DecisionKind;
 import io.github.hyshmily.zeta.heat.ZetaDecision;
-import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.SessionTarget;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -416,11 +416,11 @@ public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
    */
   private final ConcurrentHashMap<String, Pending> queued = new ConcurrentHashMap<>();
 
-  /** Targets queued via {@link #submitSnapshot(FrameSender)} for shared snapshot encoding. */
-  private final Queue<FrameSender> snapshotTargets = new ConcurrentLinkedQueue<>();
+  /** Targets queued via {@link #submitSnapshot(SessionTarget)} for shared snapshot encoding. */
+  private final Queue<SessionTarget> snapshotTargets = new ConcurrentLinkedQueue<>();
 
   /** Batch publisher invoked on the drain thread with up to {@value #SNAPSHOT_BATCH_LIMIT} targets. */
-  private volatile @Nullable Consumer<List<FrameSender>> snapshotBatchPublisher;
+  private volatile @Nullable Consumer<List<SessionTarget>> snapshotBatchPublisher;
 
   /**
    * Parks the drain while it has nothing it can do, and is released only by a submission whose fact
@@ -620,11 +620,11 @@ public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
 
   /**
    * Configures the shared snapshot publisher invoked with batches of targets submitted via
-   * {@link #submitSnapshot(FrameSender)}.
+   * {@link #submitSnapshot(SessionTarget)}.
    *
    * @param publisher consumer walking the HOT set once per batch, never {@code null}
    */
-  public void setSnapshotPublisher(Consumer<List<FrameSender>> publisher) {
+  public void setSnapshotPublisher(Consumer<List<SessionTarget>> publisher) {
     this.snapshotBatchPublisher = Objects.requireNonNull(publisher, "publisher must not be null");
   }
 
@@ -635,10 +635,10 @@ public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
    * @param target the target session sender
    * @throws IllegalStateException when {@link #setSnapshotPublisher(Consumer)} was not called
    */
-  public void submitSnapshot(FrameSender target) {
+  public void submitSnapshot(SessionTarget target) {
     Objects.requireNonNull(target, "target must not be null");
     if (snapshotBatchPublisher == null) {
-      throw new IllegalStateException("snapshot publisher must be configured before submitSnapshot(FrameSender)");
+      throw new IllegalStateException("snapshot publisher must be configured before submitSnapshot(SessionTarget)");
     }
     if (!running) {
       return;
@@ -815,13 +815,13 @@ public class DecisionDispatcher implements SmartLifecycle, DecisionSink {
    * @return the number of targets drained this round
    */
   private int publishSnapshots() {
-    Consumer<List<FrameSender>> batchPublisher = snapshotBatchPublisher;
+    Consumer<List<SessionTarget>> batchPublisher = snapshotBatchPublisher;
     if (batchPublisher == null) {
       return 0;
     }
-    List<FrameSender> batch = null;
+    List<SessionTarget> batch = null;
     int published = 0;
-    FrameSender target;
+    SessionTarget target;
     while (published < SNAPSHOT_BATCH_LIMIT && (target = snapshotTargets.poll()) != null) {
       if (batch == null) {
         batch = new ArrayList<>(16);

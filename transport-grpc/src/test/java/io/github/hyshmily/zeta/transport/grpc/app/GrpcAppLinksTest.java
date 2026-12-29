@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.transport.grpc.app;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
@@ -28,6 +29,7 @@ import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServerTestAccess;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
@@ -248,8 +250,10 @@ class GrpcAppLinksTest {
     discovery.endpoints = List.of(endpoint(firstName, 1));
     links = GrpcAppLinks.create(
       "app-1",
+      ZetaAppProperties.DEFAULT_GROUP,
       NodeIdentity.resolve("instance-1", 1),
       discovery,
+      () -> PrefixSubscription.WILDCARD,
       frame -> {},
       tuning(),
       0L,
@@ -331,8 +335,10 @@ class GrpcAppLinksTest {
   ) {
     return GrpcAppLinks.create(
       "app-1",
+      ZetaAppProperties.DEFAULT_GROUP,
       NodeIdentity.resolve("instance-1", 1),
       discovery,
+      () -> PrefixSubscription.WILDCARD,
       frame -> {},
       tuning(),
       refreshMillis,
@@ -348,17 +354,27 @@ class GrpcAppLinksTest {
       ManagedChannel channel = InProcessChannelBuilder.forName(endpoint.host())
         .executor(callExecutor)
         .maxInboundMessageSize(tuning().maxInboundMessageBytes())
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("app-1", "instance-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("app-1", ZetaAppProperties.DEFAULT_GROUP, "instance-1")
+          )
+        )
         .build();
       channels.add(channel);
-      return GrpcTransport.forChannel(channel, downlink, scheduler, tuning().maxInboundMessageBytes());
+      return GrpcTransport.forChannel(
+        channel,
+        downlink,
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        tuning().maxInboundMessageBytes()
+      );
     };
   }
 
   private GrpcWorkerServer startServer(String serverName, String nodeId) {
     GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, tuning(), "app-1", callExecutor, null);
-    WireFrame greeting = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(0L, nodeId, 1L, "app-1"));
-    server.onSessionOpened(() -> greeting, null);
+    WireFrame greeting = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(0L, nodeId, 1L));
+    server.onSessionOpened(ignored -> greeting, null);
     try {
       server.start();
     } catch (Exception e) {
@@ -373,7 +389,7 @@ class GrpcAppLinksTest {
   }
 
   private static TransportTuning tuning() {
-    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
+    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L, 0L);
   }
 
   private static void awaitChannel(ManagedChannel channel) {

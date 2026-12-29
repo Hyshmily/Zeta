@@ -50,7 +50,7 @@ class ClusterHealthViewTest {
   }
 
   private static WorkerHeartbeatMessage hb(String workerId, long epoch) {
-    return new WorkerHeartbeatMessage(0L, workerId, epoch, null);
+    return new WorkerHeartbeatMessage(0L, workerId, epoch);
   }
 
   private void expire() {
@@ -451,7 +451,7 @@ class ClusterHealthViewTest {
     assertThat(view.getRoutableWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
     assertThat(view.isDraining("w1")).isFalse();
 
-    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, WorkerState.DRAINING));
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, WorkerState.DRAINING));
     assertThat(view.isDraining("w1")).isTrue();
     assertThat(view.isAlive("w1")).isTrue();
     assertThat(view.isCurrentIncarnation("w1", 2L, now)).isTrue();
@@ -464,7 +464,7 @@ class ClusterHealthViewTest {
     assertThat(view.isClusterHealthy()).isTrue();
 
     // A restarted incarnation clears draining state.
-    view.onHeartbeat(new WorkerHeartbeatMessage(2L, "w1", 3L, null, WorkerState.ACTIVE));
+    view.onHeartbeat(new WorkerHeartbeatMessage(2L, "w1", 3L, WorkerState.ACTIVE));
     assertThat(view.isDraining("w1")).isFalse();
     assertThat(view.isRoutable("w1", now)).isTrue();
     assertThat(view.getRoutableWorkerIds()).containsExactlyInAnyOrder("w1", "w2");
@@ -473,7 +473,7 @@ class ClusterHealthViewTest {
   @Test
   void supersededDrainingHeartbeatIsIgnored() {
     view.onHeartbeat(hb("w1", 3));
-    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, null, WorkerState.DRAINING));
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 2L, WorkerState.DRAINING));
 
     assertThat(view.isDraining("w1")).isFalse();
     assertThat(view.epochOf("w1")).isEqualTo(3L);

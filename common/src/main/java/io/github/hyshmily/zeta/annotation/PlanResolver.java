@@ -35,6 +35,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.stream.BaseStream;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
@@ -140,6 +142,9 @@ public final class PlanResolver {
    * pure function of that pair.
    */
   private final Map<MethodTargetKey, InvocableMethod> invocableMethods = new ConcurrentHashMap<>();
+  private final Set<String> staticPrefixes = ConcurrentHashMap.newKeySet();
+  private final AtomicBoolean unboundedDynamicKey = new AtomicBoolean();
+  private volatile @Nullable Consumer<@Nullable String> subscriptionObserver;
 
   /**
    * Creates a resolver over the bean factory that backs {@code ${...}} placeholders.
@@ -264,6 +269,56 @@ public final class PlanResolver {
    */
   List<WarmSpec> warmSpecs() {
     return List.copyOf(warmSpecs.values());
+  }
+
+  /** Returns the proven static leading key literals discovered across scanned annotations. */
+  public Set<String> staticPrefixes() {
+    return Set.copyOf(staticPrefixes);
+  }
+
+  /** Returns whether any scanned annotation declares a key/prefix without a static leading literal. */
+  public boolean hasUnboundedDynamicKey() {
+    return unboundedDynamicKey.get();
+  }
+
+  /**
+   * Registers an observer notified when late-scanned beans (e.g. {@code @Lazy}) introduce a new
+   * static prefix (non-null) or an unbounded dynamic key ({@code null}).
+   */
+  public void setSubscriptionObserver(@Nullable Consumer<@Nullable String> observer) {
+    this.subscriptionObserver = observer;
+  }
+
+  private void recordPlanSubscription(CachePlan plan) {
+    if (plan instanceof CachePlan.Read read) {
+      observePlanLiteral(read.key().leadingLiteral());
+    } else if (plan instanceof CachePlan.Write write) {
+      for (CachePlan.Write.Store store : write.stores()) {
+        observePlanLiteral(store.key().leadingLiteral());
+      }
+      for (CachePlan.Invalidate.Operation op : write.invalidations()) {
+        observePlanLiteral(op.leadingLiteral());
+      }
+    } else if (plan instanceof CachePlan.Invalidate invalidate) {
+      for (CachePlan.Invalidate.Operation op : invalidate.operations()) {
+        observePlanLiteral(op.leadingLiteral());
+      }
+    }
+  }
+
+  private void observePlanLiteral(@Nullable String literal) {
+    if (literal == null || literal.isBlank()) {
+      unboundedDynamicKey.set(true);
+      Consumer<@Nullable String> observer = subscriptionObserver;
+      if (observer != null) {
+        observer.accept(null);
+      }
+    } else if (staticPrefixes.add(literal)) {
+      Consumer<@Nullable String> observer = subscriptionObserver;
+      if (observer != null) {
+        observer.accept(literal);
+      }
+    }
   }
 
   /**
@@ -531,6 +586,9 @@ public final class PlanResolver {
       }
     }
     publishWarmSpecs(collectedWarm);
+    for (CachePlan plan : new LinkedHashSet<>(resolved.values())) {
+      recordPlanSubscription(plan);
+    }
     return Map.copyOf(resolved);
   }
 

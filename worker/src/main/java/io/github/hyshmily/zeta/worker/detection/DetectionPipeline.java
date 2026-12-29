@@ -25,6 +25,7 @@ import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -53,6 +54,7 @@ import org.jspecify.annotations.Nullable;
 public class DetectionPipeline {
 
   private final @Nullable ShadowTracker shadowTracker;
+  private final Predicate<String> hasSubscriber;
   private final SlidingWindowDetector detector;
   private final HotKeyRegistry registry;
   private final DecisionSink dispatcher;
@@ -80,7 +82,7 @@ public class DetectionPipeline {
     long retentionMs,
     boolean enabled
   ) {
-    this(detector, rules, registry, dispatcher, null, retentionMs, enabled);
+    this(detector, rules, registry, dispatcher, null, key -> true, retentionMs, enabled);
   }
 
   /**
@@ -103,12 +105,38 @@ public class DetectionPipeline {
     long retentionMs,
     boolean enabled
   ) {
+    this(detector, rules, registry, dispatcher, shadowTracker, key -> true, retentionMs, enabled);
+  }
+
+  /**
+   * Creates a pipeline with optional {@link ShadowTracker} evaluation and subscription gating.
+   *
+   * @param detector      the shared window table
+   * @param rules         the published rule set and its match cache
+   * @param registry      the authoritative HOT set
+   * @param dispatcher    the single decision submission point
+   * @param shadowTracker isolated shadow state table, or {@code null} when shadow tracking is disabled
+   * @param hasSubscriber predicate returning whether promoting {@code key} has at least one target subscriber
+   * @param retentionMs   idle-window reclamation threshold
+   * @param enabled       the detection switch
+   */
+  public DetectionPipeline(
+    SlidingWindowDetector detector,
+    RuleResolver rules,
+    HotKeyRegistry registry,
+    DecisionSink dispatcher,
+    @Nullable ShadowTracker shadowTracker,
+    Predicate<String> hasSubscriber,
+    long retentionMs,
+    boolean enabled
+  ) {
     this.rules = rules;
     this.enabled = enabled;
     this.detector = detector;
     this.registry = registry;
     this.dispatcher = dispatcher;
     this.retentionMs = retentionMs;
+    this.hasSubscriber = hasSubscriber;
     this.shadowTracker = shadowTracker;
   }
 
@@ -340,6 +368,9 @@ public class DetectionPipeline {
   }
 
   private boolean promote(String key, RuleBinding binding) {
+    if (!hasSubscriber.test(key)) {
+      return false;
+    }
     HE promoted = registry.promote(key, binding);
     if (promoted == null) {
       return false;

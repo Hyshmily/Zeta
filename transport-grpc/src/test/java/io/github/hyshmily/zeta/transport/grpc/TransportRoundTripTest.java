@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.transport.grpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.heat.DecisionKind;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
 import io.github.hyshmily.zeta.sync.SyncType;
@@ -30,6 +31,7 @@ import io.github.hyshmily.zeta.transport.grpc.testkit.GrpcTopology;
 import io.github.hyshmily.zeta.transport.grpc.testkit.HandshakeFaultInterceptor;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServerTestAccess;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
@@ -72,7 +74,7 @@ class TransportRoundTripTest {
     assertThat(delivered).isNotNull();
     assertThat(delivered.tag()).isEqualTo(WireFrame.TAG_DECISION);
     assertThat(delivered.bytes()).isEqualTo(decision.bytes());
-    assertThat(WireCodec.decodeDecision(delivered, app -> true).key()).isEqualTo("user:42");
+    assertThat(WireCodec.decodeDecision(delivered).key()).isEqualTo("user:42");
   }
 
   @Test
@@ -81,15 +83,14 @@ class TransportRoundTripTest {
     try (GrpcCluster cluster = GrpcCluster.builder().workerHandler(WireFrame.Tag.REPORT, reports::add).start()) {
       cluster.awaitConnected();
       Await.until(() -> cluster.transport(0, 0).isReady());
-      ReportMessage report = new ReportMessage(1L, "order", 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
+      ReportMessage report = new ReportMessage(1L, 2L, 3L, new String[] { "k" }, new long[] { 1L }, 1);
       assertThat(cluster.reportSink(0).publish(cluster.workerNodeId(0), report)).isTrue();
 
       WireFrame received = reports.poll(AWAIT_MS, TimeUnit.MILLISECONDS);
       assertThat(received).isNotNull();
       assertThat(received.tag()).isEqualTo(WireFrame.TAG_REPORT);
-      ReportMessage decoded = WireCodec.decodeReport(received, (app, ts, epoch, size) -> true);
+      ReportMessage decoded = WireCodec.decodeReport(received, (ts, epoch, size) -> true);
       assertThat(decoded).isNotNull();
-      assertThat(decoded.appName()).isEqualTo("order");
       assertThat(decoded.targetEpoch()).isEqualTo(3L);
       assertThat(decoded.keys()).containsExactly("k");
       assertThat(decoded.counts()).containsExactly(1L);
@@ -103,7 +104,9 @@ class TransportRoundTripTest {
     ManagedChannel replacementChannel = InProcessChannelBuilder.forName(cluster.serverName(0))
       .directExecutor()
       .intercept(
-        MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", cluster.appInstanceId(0)))
+        MetadataUtils.newAttachHeadersInterceptor(
+          TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, cluster.appInstanceId(0))
+        )
       )
       .build();
     GrpcTransport replacement = TransportTestAccess.forChannel(
@@ -132,14 +135,18 @@ class TransportRoundTripTest {
       ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
         .directExecutor()
         .intercept(HandshakeFaultInterceptor.wrongTenant("other"))
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+          )
+        )
         .build();
       try {
         CountDownLatch terminated = new CountDownLatch(1);
         AtomicReference<Throwable> failure = new AtomicReference<>();
         ClientCalls.asyncServerStreamingCall(
           channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-          TransportMethods.Empty.INSTANCE,
+          WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
           terminalObserver(failure, terminated)
         );
 
@@ -185,7 +192,7 @@ class TransportRoundTripTest {
     String serverName = InProcessServerBuilder.generateName();
     CountDownLatch delivered = new CountDownLatch(1);
     try (GrpcWorkerServer server = inProcessServer(serverName, tuning(4 * 1024 * 1024))) {
-      server.on(WireFrame.Tag.REPORT, frame -> delivered.countDown());
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> delivered.countDown());
       server.start();
       ManagedChannel channel = inProcessChannel(serverName, "order", "app-1");
       try {
@@ -208,12 +215,16 @@ class TransportRoundTripTest {
     String serverName = InProcessServerBuilder.generateName();
     AtomicInteger delivered = new AtomicInteger();
     try (GrpcWorkerServer server = inProcessServer(serverName, tuning(4 * 1024 * 1024))) {
-      server.on(WireFrame.Tag.REPORT, frame -> delivered.incrementAndGet());
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> delivered.incrementAndGet());
       server.start();
       ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
         .directExecutor()
         .intercept(HandshakeFaultInterceptor.wrongTenant("another-app"))
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+          )
+        )
         .build();
       try {
         CountDownLatch terminated = new CountDownLatch(1);
@@ -240,16 +251,8 @@ class TransportRoundTripTest {
     try (GrpcCluster cluster = GrpcCluster.builder().tuning(tuning(1024)).start()) {
       cluster.awaitConnected();
       Await.until(() -> cluster.transport(0, 0).isReady());
-      WireFrame oversized = WireCodec.encodeSync(
-        "order",
-        "instance-1",
-        1L,
-        SyncType.INVALIDATE,
-        1L,
-        1L,
-        "k".repeat(4096)
-      );
-      WireFrame accepted = WireCodec.encodeSync("order", "instance-1", 1L, SyncType.INVALIDATE, 1L, 2L, "k");
+      WireFrame oversized = WireCodec.encodeSync("instance-1", 1L, SyncType.INVALIDATE, 1L, 1L, "k".repeat(4096));
+      WireFrame accepted = WireCodec.encodeSync("instance-1", 1L, SyncType.INVALIDATE, 1L, 2L, "k");
 
       assertThat(cluster.transport(0, 0).send(oversized)).isFalse();
       assertThat(cluster.transport(0, 0).isConnected()).isTrue();
@@ -263,7 +266,7 @@ class TransportRoundTripTest {
     CountDownLatch delivered = new CountDownLatch(1);
     ExecutorService pool = Executors.newFixedThreadPool(2, new ZetaThreadFactory("zeta-test-roundtrip-race"));
     try (GrpcWorkerServer server = inProcessServer(serverName, tuning(4 * 1024 * 1024))) {
-      server.on(WireFrame.Tag.REPORT, frame -> delivered.countDown());
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> delivered.countDown());
       server.start();
       ManagedChannel channel = inProcessChannel(serverName, "order", "app-1");
       AtomicInteger terminals = new AtomicInteger();
@@ -333,7 +336,7 @@ class TransportRoundTripTest {
     String serverName = InProcessServerBuilder.generateName();
     AtomicInteger delivered = new AtomicInteger();
     try (GrpcWorkerServer server = inProcessServer(serverName, tuning(4 * 1024 * 1024))) {
-      server.on(WireFrame.Tag.REPORT, frame -> delivered.incrementAndGet());
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> delivered.incrementAndGet());
       server.start();
       int boundPort = server.port();
       server.stopAccepting();
@@ -367,7 +370,11 @@ class TransportRoundTripTest {
   private static ManagedChannel inProcessChannel(String serverName, String appName, String instanceId) {
     return InProcessChannelBuilder.forName(serverName)
       .directExecutor()
-      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, instanceId)))
+      .intercept(
+        MetadataUtils.newAttachHeadersInterceptor(
+          TransportMethods.handshakeHeaders(appName, ZetaAppProperties.DEFAULT_GROUP, instanceId)
+        )
+      )
       .build();
   }
 
@@ -437,11 +444,21 @@ class TransportRoundTripTest {
   }
 
   private static WireFrame decision(String cacheKey, DecisionKind kind, long version) {
-    return WireCodec.encodeDecision(cacheKey, kind, version, 1L, 1L, "worker-1", "order");
+    return WireCodec.encodeDecision(cacheKey, kind, version, 1L, 1L, "worker-1");
   }
 
   private static TransportTuning tuning(int maxInboundMessageBytes) {
-    return new TransportTuning(maxInboundMessageBytes, 64, 1024 * 1024, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
+    return new TransportTuning(
+      maxInboundMessageBytes,
+      64,
+      1024 * 1024,
+      256 * 1024,
+      30_000L,
+      10_000L,
+      true,
+      22_500L,
+      0L
+    );
   }
 
   private static void awaitLatch(CountDownLatch latch) {

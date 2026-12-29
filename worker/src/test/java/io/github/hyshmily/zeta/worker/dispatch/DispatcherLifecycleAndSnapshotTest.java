@@ -24,7 +24,9 @@ import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.testkit.sync.RaceGate;
 import io.github.hyshmily.zeta.testkit.time.VirtualClock;
-import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
+import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.testkit.RecordingDecisionSink;
@@ -59,7 +61,7 @@ class DispatcherLifecycleAndSnapshotTest {
     meterRegistry = new SimpleMeterRegistry();
     metrics = new WorkerDetectionMetrics(meterRegistry);
     decisionSink = new RecordingDecisionSink();
-    broadcaster = new WorkerBroadcaster(decisionSink, IDENTITY, "order", metrics, 30_000L, 65_536L);
+    broadcaster = new WorkerBroadcaster(decisionSink, IDENTITY, metrics, 30_000L, 65_536L);
   }
 
   @AfterEach
@@ -135,6 +137,20 @@ class DispatcherLifecycleAndSnapshotTest {
       .count();
   }
 
+  private static SessionTarget wildcardTarget() {
+    return new SessionTarget() {
+      @Override
+      public PrefixSubscription subscription() {
+        return PrefixSubscription.WILDCARD;
+      }
+
+      @Override
+      public int send(WireFrame frame) {
+        return 1;
+      }
+    };
+  }
+
   /** A connect-time snapshot runs without spending a decision send token. */
   @Test
   void aSnapshotIsPublishedWithoutSpendingASendToken(VirtualClock clock) throws InterruptedException {
@@ -142,7 +158,7 @@ class DispatcherLifecycleAndSnapshotTest {
     CountDownLatch published = new CountDownLatch(1);
     dispatcher.setSnapshotPublisher(targets -> published.countDown());
 
-    dispatcher.submitSnapshot(frame -> 1);
+    dispatcher.submitSnapshot(wildcardTarget());
 
     assertThat(published.await(2, TimeUnit.SECONDS)).isTrue();
   }
@@ -151,12 +167,12 @@ class DispatcherLifecycleAndSnapshotTest {
   @Test
   void submitSnapshotTargetsCoalescesIntoOneBatchAndRejectsUnwiredPublisher(VirtualClock clock) {
     dispatcher = manual(1_000, 1_000, 8, 8, clock);
-    FrameSender first = frame -> 1;
-    FrameSender second = frame -> 1;
+    SessionTarget first = wildcardTarget();
+    SessionTarget second = wildcardTarget();
 
     assertThatThrownBy(() -> dispatcher.submitSnapshot(first)).isInstanceOf(IllegalStateException.class);
 
-    List<List<FrameSender>> batches = new CopyOnWriteArrayList<>();
+    List<List<SessionTarget>> batches = new CopyOnWriteArrayList<>();
     dispatcher.setSnapshotPublisher(batches::add);
     dispatcher.submitSnapshot(first);
     dispatcher.submitSnapshot(second);
@@ -175,7 +191,7 @@ class DispatcherLifecycleAndSnapshotTest {
     dispatcher.setSnapshotPublisher(targets -> ran.set(true));
     dispatcher.shutdown();
 
-    dispatcher.submitSnapshot(frame -> 1);
+    dispatcher.submitSnapshot(wildcardTarget());
 
     assertThat(ran).isFalse();
   }
@@ -336,7 +352,7 @@ class DispatcherLifecycleAndSnapshotTest {
       dispatcher.submit(ZetaDecision.hot("blocker", 1L));
       gate.awaitArrivals("send", 1);
 
-      dispatcher.submitSnapshot(frame -> 1);
+      dispatcher.submitSnapshot(wildcardTarget());
       ExecutorService pool = Executors.newSingleThreadExecutor();
       try {
         Future<?> stopper = pool.submit(dispatcher::shutdown);

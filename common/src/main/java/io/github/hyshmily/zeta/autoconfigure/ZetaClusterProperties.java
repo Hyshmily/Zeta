@@ -16,13 +16,17 @@
 package io.github.hyshmily.zeta.autoconfigure;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import io.github.hyshmily.zeta.policy.SubscriptionMode;
 import io.github.hyshmily.zeta.transport.WorkerDiscovery;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.util.Internal;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.BooleanSupplier;
 import lombok.Getter;
 import lombok.Setter;
@@ -85,6 +89,17 @@ public class ZetaClusterProperties {
   @Min(0)
   private int minAliveWorkers;
 
+  /** Downlink prefix subscription scoping mode ({@code AUTO}, {@code STRICT}, or {@code ALL}). */
+  @NotNull
+  private SubscriptionMode subscriptionMode = SubscriptionMode.AUTO;
+
+  /** Explicit literal downlink key prefixes (or bare {@code "*"}) subscribed in addition to declared patterns. */
+  @NotNull
+  private List<String> subscriptions = new ArrayList<>();
+
+  /** Maximum literal entries accepted in {@link #subscriptions}; mirrors the wire subscribe limit. */
+  public static final int MAX_SUBSCRIPTIONS = 4096;
+
   /** Returns the configured heartbeat timeout in milliseconds. */
   public long heartbeatTimeoutMillis() {
     return heartbeatTimeout != null ? heartbeatTimeout.toMillis() : 10_000L;
@@ -107,6 +122,23 @@ public class ZetaClusterProperties {
     } catch (ArithmeticException e) {
       return false;
     }
+  }
+
+  /** Validates that {@link #subscriptions} holds only non-blank literal prefixes or bare {@code "*"}. */
+  @JsonIgnore
+  @AssertTrue(
+    message = "zeta.cluster.subscriptions entries must be non-blank literal prefixes or bare '*' (max 4096 entries); do not use '*' inside a prefix (use 'orders:' instead of 'orders:*')"
+  )
+  public boolean isSubscriptionsValid() {
+    if (subscriptions == null || subscriptions.size() > MAX_SUBSCRIPTIONS) {
+      return false;
+    }
+    for (String entry : subscriptions) {
+      if (!PrefixSubscription.isValidEntry(entry)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** Returns whether {@code zeta.workers} (or {@code zeta.workers[0]}) is configured and non-blank. */

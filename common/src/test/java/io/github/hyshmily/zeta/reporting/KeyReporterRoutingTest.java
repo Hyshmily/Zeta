@@ -103,7 +103,7 @@ class KeyReporterRoutingTest {
   }
 
   private static void registerWorker(HealthView hv, String workerId) {
-    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L, null));
+    hv.onHeartbeat(new WorkerHeartbeatMessage(0L, workerId, 1L));
   }
 
   private void awaitPublish(int minCount) {

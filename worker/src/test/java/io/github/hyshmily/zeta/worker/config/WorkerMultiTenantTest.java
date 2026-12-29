@@ -279,8 +279,8 @@ class WorkerMultiTenantTest {
         assertThat(runtime.settings().ruleSet().defaultRule().hotCount()).isEqualTo(7L);
         assertThat(runtime.rules().ruleCount()).isEqualTo(1);
         assertThat(runtime.rules().reloadCount()).isZero();
-        assertThat(server.verifyAuthToken("single-file-tok")).isTrue();
-        assertThat(server.verifyAuthToken("shared-tok")).isFalse();
+        assertThat(server.verifyAuthToken("catalog", "single-file-tok")).isTrue();
+        assertThat(server.verifyAuthToken("catalog", "shared-tok")).isFalse();
         assertThat(endpoint.reload(null, "single-file-tok")).containsEntry("reloaded", false);
       });
 
@@ -393,10 +393,8 @@ class WorkerMultiTenantTest {
         return;
       }
       if (value.tag() == WireFrame.TAG_DECISION) {
-        WorkerDecision decoded = WireCodec.decodeDecision(value, app -> true);
-        if (decoded != null) {
-          kinds.add(decoded.stamp().kind());
-        }
+        WorkerDecision decoded = WireCodec.decodeDecision(value);
+        kinds.add(decoded.stamp().kind());
       }
     }
 

@@ -209,19 +209,19 @@ class SyncMeshSpecTest {
   @Test
   @DisplayName("malformed or non-positive-version wire frames are dropped or fail decoding cleanly")
   void malformedAndNonPositiveFramesAreRejected() {
-    WireFrame syncZero = WireCodec.encodeSync("app", "inst-1", 1L, SyncType.INVALIDATE, 1L, 0L, "k");
-    WireFrame syncNeg = WireCodec.encodeSync("app", "inst-1", 1L, SyncType.INVALIDATE, 1L, -5L, "k");
-    assertThat(WireCodec.decodeSync(syncZero, app -> true, "inst-2")).isNull();
-    assertThat(WireCodec.decodeSync(syncNeg, app -> true, "inst-2")).isNull();
+    WireFrame syncZero = WireCodec.encodeSync("inst-1", 1L, SyncType.INVALIDATE, 1L, 0L, "k");
+    WireFrame syncNeg = WireCodec.encodeSync("inst-1", 1L, SyncType.INVALIDATE, 1L, -5L, "k");
+    assertThatThrownBy(() -> WireCodec.decodeSync(syncZero, "inst-2")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> WireCodec.decodeSync(syncNeg, "inst-2")).isInstanceOf(IllegalArgumentException.class);
 
-    WireFrame decZero = WireCodec.encodeDecision("k", DecisionKind.HOT, 0L, 1L, 1L, "worker-1", "app");
-    WireFrame decNeg = WireCodec.encodeDecision("k", DecisionKind.COOL, -1L, 1L, 1L, "worker-1", "app");
-    assertThat(WireCodec.decodeDecision(decZero, app -> true)).isNull();
-    assertThat(WireCodec.decodeDecision(decNeg, app -> true)).isNull();
+    WireFrame decZero = WireCodec.encodeDecision("k", DecisionKind.HOT, 0L, 1L, 1L, "worker-1");
+    WireFrame decNeg = WireCodec.encodeDecision("k", DecisionKind.COOL, -1L, 1L, 1L, "worker-1");
+    assertThatThrownBy(() -> WireCodec.decodeDecision(decZero)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> WireCodec.decodeDecision(decNeg)).isInstanceOf(IllegalArgumentException.class);
 
-    byte[] full = WireCodec.encodeSync("app", "inst-1", 1L, SyncType.INVALIDATE, 1L, 5L, "key").bytes();
+    byte[] full = WireCodec.encodeSync("inst-1", 1L, SyncType.INVALIDATE, 1L, 5L, "key").bytes();
     WireFrame truncated = new WireFrame(Arrays.copyOf(full, full.length - 1));
-    assertThatThrownBy(() -> WireCodec.decodeSync(truncated, app -> true, "inst-2"))
+    assertThatThrownBy(() -> WireCodec.decodeSync(truncated, "inst-2"))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("Malformed string length");
   }

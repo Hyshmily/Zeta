@@ -109,10 +109,8 @@ class DefaultZetaWarmAndDegradedTest {
   void unhealthyClusterPreservesLocalVerbsAndDropsClusterHeat(VirtualClock clock) {
     try (ZetaFixture fixture = ZetaFixture.builder().clock(clock).build()) {
       fixture.ring().rebuild(Set.of("worker-1"));
-      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L, "test-app"));
-      fixture
-        .workerListener()
-        .onFrame(WireCodec.encodeDecision(KEY, DecisionKind.HOT, 1L, 1L, 1L, "worker-1", "test-app"));
+      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L));
+      fixture.workerListener().onFrame(WireCodec.encodeDecision(KEY, DecisionKind.HOT, 1L, 1L, 1L, "worker-1"));
       fixture.drainTasks();
       assertThat(fixture.zeta().detector().isClusterHot(KEY)).isTrue();
 
@@ -188,7 +186,7 @@ class DefaultZetaWarmAndDegradedTest {
         .build()
     ) {
       fixture.ring().rebuild(Set.of("worker-1"));
-      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L, "test-app"));
+      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L));
       HeatDirectory bounded = new HeatDirectory(
         maxLeases,
         60_000L,

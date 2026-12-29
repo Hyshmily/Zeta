@@ -21,18 +21,18 @@ import io.github.hyshmily.zeta.sync.SyncEvent;
 import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.testkit.RecordingSyncSink;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Tests for {@link CacheSyncPublisher} covering outbound encoding, deduplication, batch chunking,
- * origin/tenant stamping, and transport refusal counting.
+ * Tests for {@link CacheSyncPublisher} covering outbound encoding, deduplication, prefix/delimiter
+ * batch partitioning, byte budget enforcement, and transport refusal counting.
  */
 @ZetaUnitTest
 class CacheSyncPublisherTest {
@@ -46,7 +46,7 @@ class CacheSyncPublisherTest {
   void setUp() {
     sink = new RecordingSyncSink();
     properties = new CacheSyncProperties();
-    publisher = new CacheSyncPublisher(sink, properties, null, identity);
+    publisher = new CacheSyncPublisher(sink, properties, identity);
   }
 
   @Test
@@ -79,7 +79,6 @@ class CacheSyncPublisherTest {
     assertThat(sink.frames()).hasSize(1);
   }
 
-  /** A suppressed duplicate is not a failure: the caller must not count it against the buffer. */
   @Test
   void aDeduplicatedSendReturnsTrue() {
     assertThat(publisher.broadcastRefresh("key1", 1L)).isTrue();
@@ -87,10 +86,9 @@ class CacheSyncPublisherTest {
     assertThat(publisher.sendFailures()).isZero();
   }
 
-  /** A transport that refuses the frame is reported to the caller and counted by the publisher. */
   @Test
   void aRefusedSendReturnsFalseAndCounts() {
-    CacheSyncPublisher refusing = new CacheSyncPublisher(frame -> 0, properties, null, identity);
+    CacheSyncPublisher refusing = new CacheSyncPublisher(frame -> 0, properties, identity);
 
     assertThat(refusing.broadcastRefresh("key1", 1L)).isFalse();
     assertThat(refusing.broadcastInvalidate("key2", 1L)).isFalse();
@@ -120,7 +118,6 @@ class CacheSyncPublisherTest {
     assertThat(sink.frames()).hasSize(2);
   }
 
-  /** At an equal version, INVALIDATE replaces a REFRESH claim while REFRESH does not replace INVALIDATE. */
   @Test
   void equalVersionInvalidateOutranksRefreshInDedupWindow() {
     publisher.broadcastRefresh("key-1", 10L);
@@ -129,7 +126,6 @@ class CacheSyncPublisherTest {
 
     assertThat(sink.frames()).hasSize(2);
     WireCodec.SingleSync second = (WireCodec.SingleSync) RecordingSyncSink.decode(sink.frames().get(1));
-    assertThat(second).isNotNull();
     assertThat(second.event().type()).isEqualTo(SyncType.INVALIDATE);
   }
 
@@ -146,49 +142,97 @@ class CacheSyncPublisherTest {
     assertThat(sent).hasSize(3);
     int decoded = 0;
     for (WireFrame frame : sent) {
-      WireCodec.BatchSync batch = (WireCodec.BatchSync) RecordingSyncSink.decode(frame);
-      assertThat(batch).isNotNull();
-      assertThat(batch.entries()).hasSizeLessThanOrEqualTo(SyncEntry.MAX_BATCH_ENTRIES);
-      decoded += batch.entries().size();
+      WireCodec.DecodedSync decodedSync = RecordingSyncSink.decode(frame);
+      if (decodedSync instanceof WireCodec.BatchSync batch) {
+        assertThat(batch.entries()).hasSizeLessThanOrEqualTo(SyncEntry.MAX_BATCH_ENTRIES);
+        decoded += batch.entries().size();
+      } else if (decodedSync instanceof WireCodec.SingleSync single) {
+        assertThat(single.event().type()).isEqualTo(SyncType.INVALIDATE);
+        decoded++;
+      } else {
+        throw new AssertionError("Unexpected sync frame: " + decodedSync);
+      }
     }
     assertThat(decoded).isEqualTo(entries.size());
   }
 
   @Test
-  void broadcastRefresh_withAppName_shouldStampTheSender() {
-    RecordingSyncSink stampedSink = new RecordingSyncSink();
-    CacheSyncPublisher stamped = new CacheSyncPublisher(stampedSink, properties, "appA", identity);
+  void broadcastInvalidateBatchPartitionsByDelimiterAndCapsGroupsAt16() {
+    List<SyncEntry> mixed = List.of(
+      new SyncEntry("orders:1", 1L),
+      new SyncEntry("users:2", 2L),
+      new SyncEntry("orders:3", 3L),
+      new SyncEntry("inv/4", 4L),
+      new SyncEntry("plain", 5L)
+    );
 
-    stamped.broadcastRefresh("key1", 1L);
+    publisher.broadcastInvalidateBatch(mixed);
 
-    assertThat(senderAppOf(stampedSink.only())).isEqualTo("appA");
+    List<WireCodec.SyncRoute> routes = sink
+      .frames()
+      .stream()
+      .map(frame -> WireCodec.peekSyncRoute(frame, null))
+      .toList();
+    assertThat(routes).containsExactly(
+      new WireCodec.SyncRoute(identity.instanceId(), WireCodec.RouteKind.PREFIX, "orders:"),
+      new WireCodec.SyncRoute(identity.instanceId(), WireCodec.RouteKind.KEY, "users:2"),
+      new WireCodec.SyncRoute(identity.instanceId(), WireCodec.RouteKind.KEY, "inv/4"),
+      new WireCodec.SyncRoute(identity.instanceId(), WireCodec.RouteKind.KEY, "plain")
+    );
+
+    sink.clear();
+    List<SyncEntry> manyGroups = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      manyGroups.add(new SyncEntry("p" + i + ":1", i + 1L));
+    }
+    publisher.broadcastInvalidateBatch(manyGroups);
+    assertThat(sink.frames()).hasSize(CacheSyncPublisher.MAX_PARTITION_GROUPS + 1);
   }
 
   @Test
-  void broadcastInvalidate_withAppName_shouldStampTheSender() {
-    RecordingSyncSink stampedSink = new RecordingSyncSink();
-    CacheSyncPublisher stamped = new CacheSyncPublisher(stampedSink, properties, "appA", identity);
+  void broadcastInvalidateBatchPartitionsBySubscriptionAndRespectsByteBudget() {
+    PrefixSubscription sub = PrefixSubscription.of("orders:v1:", "users:");
+    RecordingSyncSink subSink = new RecordingSyncSink();
+    CacheSyncPublisher scoped = new CacheSyncPublisher(subSink, properties, identity, () -> sub);
 
-    stamped.broadcastInvalidate("key1", 1L);
+    scoped.broadcastInvalidateBatch(
+      List.of(
+        new SyncEntry("orders:v1:1", 1L),
+        new SyncEntry("orders:v1:2", 2L),
+        new SyncEntry("users:1", 3L),
+        new SyncEntry("orders:v2:1", 4L)
+      )
+    );
 
-    assertThat(senderAppOf(stampedSink.only())).isEqualTo("appA");
+    List<WireCodec.SyncRoute> routes = subSink
+      .frames()
+      .stream()
+      .map(frame -> WireCodec.peekSyncRoute(frame, null))
+      .toList();
+    assertThat(routes).containsExactly(
+      new WireCodec.SyncRoute(identity.instanceId(), WireCodec.RouteKind.PREFIX, "orders:v1:"),
+      new WireCodec.SyncRoute(identity.instanceId(), WireCodec.RouteKind.KEY, "users:1"),
+      new WireCodec.SyncRoute(identity.instanceId(), WireCodec.RouteKind.KEY, "orders:v2:1")
+    );
+
+    subSink.clear();
+    String sharedPrefix = "orders:" + "a".repeat(2_000) + ":";
+    List<SyncEntry> heavy = new ArrayList<>();
+    for (int i = 0; i < 80; i++) {
+      heavy.add(new SyncEntry(sharedPrefix + i, i + 1L));
+    }
+    scoped.broadcastInvalidateBatch(heavy);
+    assertThat(subSink.frames()).allSatisfy(frame ->
+      assertThat(frame.size()).isLessThanOrEqualTo(SyncEntry.MAX_BATCH_BYTES)
+    );
   }
 
-  @Test
-  void withoutAppName_shouldOmitTheSender() {
-    publisher.broadcastRefresh("key1", 1L);
-
-    assertThat(senderAppOf(sink.only())).isNull();
-  }
-
-  /** The clear-all frame names the whole table and carries no key. */
   @Test
   void broadcastInvalidateAll_carriesTheClearStampWithoutAKey() {
     publisher.broadcastInvalidateAll(13L);
 
     SyncEvent message = ((WireCodec.SingleSync) RecordingSyncSink.decode(sink.only())).event();
 
-    assertThat(message).isNotNull();
     assertThat(message.type()).isEqualTo(SyncType.INVALIDATE_ALL);
     assertThat(message.version()).isEqualTo(13L);
     assertThat(message.key()).isNull();
@@ -214,7 +258,6 @@ class CacheSyncPublisherTest {
       new SyncEvent("k2", SyncType.REFRESH, 3L, batch.entries().get(0).traceId())
     );
 
-    // Dedup-suppressed batch sends nothing and reports zero failures.
     assertThat(publisher.broadcastRefreshBatch(List.of(new SyncEntry("k1", 2L), new SyncEntry("k2", 3L)))).isZero();
     assertThat(sink.frames()).hasSize(2);
 
@@ -225,27 +268,12 @@ class CacheSyncPublisherTest {
     assertThat(publisher.broadcastRefreshBatch(large)).isZero();
     assertThat(sink.frames()).hasSize(4);
 
-    // Failed send releases claims so a retry inside the dedup window is not suppressed.
     boolean[] refuse = { true };
-    CacheSyncPublisher flaky = new CacheSyncPublisher(frame -> refuse[0] ? 0 : 1, properties, null, identity);
+    CacheSyncPublisher flaky = new CacheSyncPublisher(frame -> refuse[0] ? 0 : 1, properties, identity);
     List<SyncEntry> retryable = List.of(new SyncEntry("a", 5L), new SyncEntry("b", 6L));
     assertThat(flaky.broadcastRefreshBatch(retryable)).isEqualTo(2);
     assertThat(flaky.sendFailures()).isEqualTo(1L);
     refuse[0] = false;
     assertThat(flaky.broadcastRefreshBatch(retryable)).isZero();
-  }
-
-  /** Reads the sender's tenant the way a receiver's gate does. */
-  private static String senderAppOf(WireFrame frame) {
-    AtomicReference<String> sender = new AtomicReference<>();
-    WireCodec.decodeSync(
-      frame,
-      app -> {
-        sender.set(app);
-        return true;
-      },
-      ""
-    );
-    return sender.get();
   }
 }

@@ -45,6 +45,7 @@ class TransportTuningTest {
     assertThat(tuning.keepAliveMillis()).isEqualTo(30_000L);
     assertThat(tuning.keepAliveWithoutCalls()).isTrue();
     assertThat(tuning.permitKeepAliveMillis()).isEqualTo(7_500L);
+    assertThat(tuning.batchLingerMillis()).isEqualTo(TransportProperties.DEFAULT_BATCH_LINGER.toMillis());
   }
 
   @Test
@@ -53,6 +54,7 @@ class TransportTuningTest {
     properties.setMaxFrameSize(DataSize.ofMegabytes(2));
     properties.setKeepAliveTime(Duration.ofSeconds(60));
     properties.setKeepAliveTimeout(Duration.ofSeconds(3));
+    properties.setBatchLinger(Duration.ofMillis(5));
 
     TransportTuning tuning = TransportTuning.of(properties);
 
@@ -61,6 +63,7 @@ class TransportTuningTest {
     assertThat(tuning.keepAliveTimeoutMillis()).isEqualTo(3_000L);
     assertThat(tuning.keepAliveWithoutCalls()).isTrue();
     assertThat(tuning.permitKeepAliveMillis()).isEqualTo(7_500L);
+    assertThat(tuning.batchLingerMillis()).isEqualTo(5L);
   }
 
   @Test
@@ -74,31 +77,37 @@ class TransportTuningTest {
   @Test
   void recordRejectsOutOfBoundsValues() {
     assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 30_000L)
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 30_000L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, -1L)
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, -1L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(512, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+      new TransportTuning(512, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(WireFrame.MAX_FRAME_BYTES + 1, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+      new TransportTuning(WireFrame.MAX_FRAME_BYTES + 1, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 0, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+      new TransportTuning(1 << 20, 0, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 64, 512, 256 * 1024, 30_000L, 10_000L, true, 7_500L)
+      new TransportTuning(1 << 20, 64, 512, 256 * 1024, 30_000L, 10_000L, true, 7_500L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 64, 1 << 20, 65_534, 30_000L, 10_000L, true, 7_500L)
+      new TransportTuning(1 << 20, 64, 1 << 20, 65_534, 30_000L, 10_000L, true, 7_500L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 9_999L, 10_000L, true, 7_500L)
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 9_999L, 10_000L, true, 7_500L, 0L)
     ).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() ->
-      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 9L, true, 7_500L)
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 9L, true, 7_500L, 0L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L, -1L)
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L, 101L)
     ).isInstanceOf(IllegalArgumentException.class);
   }
 

@@ -199,6 +199,7 @@ Map<String, User> users = zeta.getAll(List.of("users:1", "users:2", "orders:9"),
 | `r.prewarm(trigger)` / `r.keepWarm(trigger)` / `r.warm(trigger)` | —                                  | `HeatTrigger`：`OFF`（默认）、`LOCAL`、`CLUSTER`、`ANY`。                                                                                                                                                                      |
 | `r.disableWarm()`                                                | —                                  | 显式将两个触发器均设为 `OFF`（可否决从父前缀继承的活跃触发器）。                                                                                                                                                               |
 | `registry.fallbackLoader(loader)` / `fallbackBatchLoader(batch)` | 业务 Key 原文                      | 全局兜底 Loader，仅命中未匹配任何模式的 Key；每种最多注册一个。                                                                                                                                                                |
+| `registry.subscribe(String...)`                                  | —                                  | 显式声明下行推送的字面量前缀（如 `"orders:"`）或裸 `"*"` 通配；拒绝内嵌 `'*'`（如 `"orders:*"`）。显式声明后可将自定义监听器/策略纳入窄范围订阅。                                                                              |
 
 ```java
 @Configuration
@@ -244,10 +245,15 @@ public class WarmConfiguration {
 
       // 动态多租户兜底（批量兜底同时自动适配单 Key 调用）
       registry.fallbackBatchLoader(fallbackSource::loadBatch);
+
+      // 可选：显式声明下行推送订阅范围（字面量前缀或裸 "*"；勿传 "orders:*"）
+      registry.subscribe("users:", "orders:", "catalog:", "tenants:", "home_banner");
     };
   }
 }
 ```
+
+**前缀定向下行推送（`SubscriptionMode`）**：在集群模式下，每个 App 在 `DOWNLINK` 请求中发送 `PrefixSubscription`（运行期扩围时经 `UPLINK` 发送增量更新），使 Worker 仅向匹配会话（及 `WILDCARD` 会话）推送按 Key 归属的 `HOT`/`COOL` 决策、`HOT` 快照与同步帧。通过 `zeta.cluster.subscription-mode`（默认 `AUTO`，可选 `STRICT`、`ALL`）与 `zeta.cluster.subscriptions` 控制行为（见 [CONFIG §1](CONFIG.zh.md#1-部署激活与租户身份)）：`AUTO` 在边界可证时收敛为已声明/显式前缀，遇到未覆盖的写入、失效、`REPORT_ONLY`/潮汐 Key 时永久升级为 `"*"`（若未显式声明订阅且存在自定义监听器/策略、兜底 Loader 或无界注解，则直接以 `"*"` 启动，见 [EXTENSIONS §2](EXTENSIONS.zh.md#2-事件监听器heatlistenersynclistenerzetaerrorlistener)）；`STRICT` 仅接收已声明/显式前缀，遇到未覆盖写入仅告警一次且不升级；`ALL` 始终订阅 `"*"`。
 
 **常见陷阱**：
 

@@ -17,12 +17,14 @@ package io.github.hyshmily.zeta.it.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.heat.DecisionKind;
 import io.github.hyshmily.zeta.it.testkit.E2EWorker;
 import io.github.hyshmily.zeta.it.testkit.ZetaE2ECluster;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.CallOptions;
@@ -60,19 +62,21 @@ class AppSessionDisplacementE2ETest {
         RecordingStream oldStream = new RecordingStream();
         RecordingStream newStream = new RecordingStream();
 
-        ClientCall<TransportMethods.Empty, WireFrame> oldCall = oldChannel.newCall(
-          TransportMethods.DOWNLINK,
-          CallOptions.DEFAULT
+        ClientCall<WireFrame, WireFrame> oldCall = oldChannel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT);
+        ClientCalls.asyncServerStreamingCall(
+          oldCall,
+          WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
+          oldStream
         );
-        ClientCalls.asyncServerStreamingCall(oldCall, TransportMethods.Empty.INSTANCE, oldStream);
         Await.until(() -> worker.server().sessions().size() == 2 && !oldStream.frames.isEmpty(), AWAIT_TIMEOUT);
 
         long openedBefore = worker.server().sessions().opened();
-        ClientCall<TransportMethods.Empty, WireFrame> newCall = newChannel.newCall(
-          TransportMethods.DOWNLINK,
-          CallOptions.DEFAULT
+        ClientCall<WireFrame, WireFrame> newCall = newChannel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT);
+        ClientCalls.asyncServerStreamingCall(
+          newCall,
+          WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
+          newStream
         );
-        ClientCalls.asyncServerStreamingCall(newCall, TransportMethods.Empty.INSTANCE, newStream);
         Await.until(oldStream.completed::get, AWAIT_TIMEOUT);
         Await.until(() -> worker.server().sessions().opened() == openedBefore + 1L, AWAIT_TIMEOUT);
         assertThat(worker.server().sessions().size()).isEqualTo(2);
@@ -84,11 +88,10 @@ class AppSessionDisplacementE2ETest {
           7L,
           worker.epoch(),
           7L,
-          worker.nodeId(),
-          tenant
+          worker.nodeId()
         );
         worker.server().broadcast(live);
-        Await.until(() -> newStream.hasDecisionKey("displaced:live", tenant), AWAIT_TIMEOUT);
+        Await.until(() -> newStream.hasDecisionKey("displaced:live"), AWAIT_TIMEOUT);
         assertThat(oldStream.frames).hasSize(oldFrameCount);
 
         oldCall.cancel("old-stream-cleanup", null);
@@ -100,11 +103,10 @@ class AppSessionDisplacementE2ETest {
           8L,
           worker.epoch(),
           8L,
-          worker.nodeId(),
-          tenant
+          worker.nodeId()
         );
         worker.server().broadcast(afterCancel);
-        Await.until(() -> newStream.hasDecisionKey("displaced:after", tenant), AWAIT_TIMEOUT);
+        Await.until(() -> newStream.hasDecisionKey("displaced:after"), AWAIT_TIMEOUT);
         assertThat(worker.server().sessions().size()).isEqualTo(2);
         newCall.cancel("test-done", null);
       } finally {
@@ -117,7 +119,7 @@ class AppSessionDisplacementE2ETest {
   }
 
   private static ManagedChannel channelFor(String serverName, String tenant, String instanceId) {
-    Metadata headers = TransportMethods.handshakeHeaders(tenant, instanceId);
+    Metadata headers = TransportMethods.handshakeHeaders(tenant, ZetaAppProperties.DEFAULT_GROUP, instanceId);
     return InProcessChannelBuilder.forName(serverName)
       .directExecutor()
       .intercept(MetadataUtils.newAttachHeadersInterceptor(headers))
@@ -129,21 +131,21 @@ class AppSessionDisplacementE2ETest {
     private final List<WireFrame> frames = new CopyOnWriteArrayList<>();
     private final AtomicBoolean completed = new AtomicBoolean();
 
-    boolean hasDecisionKey(String key, String tenant) {
-      return containsDecisionKey(frames, key, tenant);
+    boolean hasDecisionKey(String key) {
+      return containsDecisionKey(frames, key);
     }
 
-    private static boolean containsDecisionKey(List<WireFrame> candidates, String key, String tenant) {
+    private static boolean containsDecisionKey(List<WireFrame> candidates, String key) {
       for (WireFrame frame : candidates) {
         if (frame.tag() == WireFrame.TAG_BATCH) {
           List<WireFrame> inner = new CopyOnWriteArrayList<>();
           WireCodec.decodeFrameBatch(frame, inner::add);
-          if (containsDecisionKey(inner, key, tenant)) {
+          if (containsDecisionKey(inner, key)) {
             return true;
           }
         } else if (frame.tag() == WireFrame.TAG_DECISION) {
-          var decoded = WireCodec.decodeDecision(frame, tenant::equals);
-          if (decoded != null && key.equals(decoded.key())) {
+          var decoded = WireCodec.decodeDecision(frame);
+          if (key.equals(decoded.key())) {
             return true;
           }
         }

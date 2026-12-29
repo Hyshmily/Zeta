@@ -78,6 +78,11 @@ public class ZetaWorkerContainer extends GenericContainer<ZetaWorkerContainer> {
     return withEnv("ZETA_APP_NAME", requireNonBlank(appName, "appName"));
   }
 
+  /** Sets {@code ZETA_GROUP} for the Worker container. */
+  public ZetaWorkerContainer withGroup(String group) {
+    return withEnv("ZETA_GROUP", requireNonBlank(group, "group"));
+  }
+
   /** Sets {@code ZETA_TRANSPORT_AUTH_TOKENS_0} for the Worker container. */
   public ZetaWorkerContainer withAuthToken(String token) {
     return withEnv("ZETA_TRANSPORT_AUTH_TOKENS_0", requireNonBlank(token, "token"));

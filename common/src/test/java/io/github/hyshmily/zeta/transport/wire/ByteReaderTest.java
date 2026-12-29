@@ -181,12 +181,14 @@ class ByteReaderTest {
     assertThat(reader.readLong()).isEqualTo(1L);
     assertThat(reader.remaining()).isZero();
 
-    assertThatThrownBy(reader::readByte).isInstanceOf(IndexOutOfBoundsException.class);
+    assertThatThrownBy(reader::readByte).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> new ByteReader(new byte[] { 0x01, 0x02 }, 0).readLong()).isInstanceOf(
-      IndexOutOfBoundsException.class
+      IllegalArgumentException.class
     );
     assertThatThrownBy(() -> new ByteReader(new byte[] { (byte) 0x80 }, 0).readVarInt()).isInstanceOf(
-      IndexOutOfBoundsException.class
+      IllegalArgumentException.class
     );
+    assertThatThrownBy(() -> new ByteReader(new byte[] { 0x01 }, -1)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> new ByteReader(new byte[] { 0x01 }, 2)).isInstanceOf(IllegalArgumentException.class);
   }
 }

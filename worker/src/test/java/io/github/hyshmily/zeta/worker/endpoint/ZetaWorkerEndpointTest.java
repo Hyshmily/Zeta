@@ -207,7 +207,14 @@ class ZetaWorkerEndpointTest {
       .containsEntry("nodeId", "worker-0")
       .containsEntry("epoch", 3L)
       .containsEntry("appName", "order");
-    assertThat((Map<String, Object>) summary.get("sessions")).containsOnlyKeys("active", "opened", "dropped");
+    assertThat((Map<String, Object>) summary.get("sessions")).containsOnlyKeys(
+      "active",
+      "opened",
+      "dropped",
+      "buckets",
+      "wildcardSessions",
+      "prefixSessions"
+    );
     assertThat((Map<String, Object>) summary.get("detection"))
       .containsOnlyKeys("window", "minHotCount", "rulesHash", "rulesReloads", "rulesFile", "runtimeOverride")
       .containsEntry("window", "992ms/16")
@@ -285,5 +292,97 @@ class ZetaWorkerEndpointTest {
     assertThatThrownBy(() -> secured.reload(null, "secret"))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("bad rule");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void summaryExposesGroupAndSessionSubscriptionStatsInSingleAndMultiTenantModes() {
+    RuleResolver rules = mock(RuleResolver.class);
+    when(rules.bindings()).thenReturn(List.of());
+    HotKeyRegistry registry = mock(HotKeyRegistry.class);
+    CoolingWheels wheels = mock(CoolingWheels.class);
+    SlidingWindowDetector detector = mock(SlidingWindowDetector.class);
+    WindowGeometry window = WindowGeometry.of(1_000, 16);
+    WorkerIdentity identity = new WorkerIdentity("worker-0", 3L, "payments");
+
+    ZetaWorkerEndpoint single = new ZetaWorkerEndpoint(
+      Map.of(
+        "order",
+        new ZetaWorkerEndpoint.TenantView(
+          "order",
+          rules,
+          window,
+          registry,
+          wheels,
+          detector,
+          new SessionRegistry(),
+          null,
+          null,
+          token -> true,
+          null,
+          null,
+          null,
+          null
+        )
+      ),
+      KeyRedactor.of(true),
+      identity
+    );
+    Map<String, Object> singleSummary = single.info(null, null, null);
+    assertThat((Map<String, Object>) singleSummary.get("identity")).containsEntry("group", "payments");
+    assertThat((Map<String, Object>) singleSummary.get("sessions"))
+      .containsEntry("buckets", 0)
+      .containsEntry("wildcardSessions", 0)
+      .containsEntry("prefixSessions", 0);
+
+    ZetaWorkerEndpoint multi = new ZetaWorkerEndpoint(
+      Map.of(
+        "order",
+        new ZetaWorkerEndpoint.TenantView(
+          "order",
+          rules,
+          window,
+          registry,
+          wheels,
+          detector,
+          new SessionRegistry(),
+          null,
+          null,
+          token -> true,
+          null,
+          null,
+          null,
+          null
+        ),
+        "cart",
+        new ZetaWorkerEndpoint.TenantView(
+          "cart",
+          rules,
+          window,
+          registry,
+          wheels,
+          detector,
+          new SessionRegistry(),
+          null,
+          null,
+          token -> true,
+          null,
+          null,
+          null,
+          null
+        )
+      ),
+      KeyRedactor.of(true),
+      identity
+    );
+    Map<String, Object> multiSummary = multi.info(null, null, null);
+    assertThat((Map<String, Object>) multiSummary.get("identity")).containsEntry("group", "payments");
+    Map<String, Object> tenants = (Map<String, Object>) multiSummary.get("tenants");
+    Map<String, Object> orderSummary = (Map<String, Object>) tenants.get("order");
+    assertThat((Map<String, Object>) orderSummary.get("identity")).containsEntry("group", "payments");
+    assertThat((Map<String, Object>) orderSummary.get("sessions"))
+      .containsEntry("buckets", 0)
+      .containsEntry("wildcardSessions", 0)
+      .containsEntry("prefixSessions", 0);
   }
 }

@@ -30,7 +30,7 @@ Day-1 deployment and Day-2 operations guide for the standalone Zeta Worker (`ghc
 - **Identity & Epoch persistence**:
   - `zeta.worker.node-id` resolves in order: explicit property → `INSTANCE_ID` → non-ephemeral `HOSTNAME` → random `worker-<uuid8>`.
   - Mount a persistent volume at `/var/lib/zeta` so `epoch` stays strictly monotonic across NTP clock steps and sub-millisecond restarts.
-  - Set `ZETA_APP_NAME` (or `zeta.app-name`) to match every App instance exactly; leaving `"default"` logs a startup warning. For multi-tenant deployments serving multiple Apps on one gRPC port, keep top-level `zeta.app-name: default` and configure `zeta.worker.tenants.<appName>` blocks (see [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)).
+  - Set `ZETA_APP_NAME` (or `zeta.app-name`) to match every App instance exactly; leaving `"default"` logs a startup warning. Set `ZETA_GROUP` (or `zeta.group`, default `"default"`) to partition physical Worker pools per business or namespace — orthogonal to `zeta.app-name` tenant isolation. For multi-tenant deployments serving multiple Apps on one gRPC port within a pool, keep top-level `zeta.app-name: default` and configure `zeta.worker.tenants.<appName>` blocks (see [CONFIG §9](CONFIG.md#9-worker-configuration-and-rules)).
 
 ---
 
@@ -42,6 +42,7 @@ Day-1 deployment and Day-2 operations guide for the standalone Zeta Worker (`ghc
 docker run -d --name zeta-worker \
   -p 9090:9090 \
   -e ZETA_APP_NAME=order-service \
+  -e ZETA_GROUP=default \
   -e ZETA_WORKER_NODE_ID=worker-1 \
   -v zeta_worker_epoch:/var/lib/zeta \
   ghcr.io/hyshmily/zeta-worker:2.0.0
@@ -133,6 +134,21 @@ A Helm chart matching these PSS `restricted` defaults lives at `deploy/helm/zeta
 helm install zeta-worker deploy/helm/zeta-worker -n orders --set appName=order-service
 kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
 ```
+
+### Splitting Worker Pools (`zeta.group` / `ZETA_GROUP`)
+
+Each Worker pool serves its own `zeta.group` (default `"default"`), bounding connection count `N` and event rate `M` per pool while preserving unique-Worker consistent-hash key convergence inside each pool and keeping `zeta.app-name` / `zeta.worker.tenants` tenant isolation orthogonal. Handshake validation (`x-zeta-group-bin`) fails closed with `PERMISSION_DENIED` if an App dials the wrong pool:
+
+```bash
+# Dedicated orders pool via Helm (set zeta.group: orders on matching Apps)
+helm install zeta-worker-orders deploy/helm/zeta-worker -n orders \
+  --set appName=order-service --set group=orders
+
+# Raw manifest pool override
+kubectl -n orders set env statefulset/zeta-worker ZETA_GROUP=orders
+```
+
+Point Apps at the pool via `dns://zeta-worker-orders`, static endpoints, or `discovery://zeta-worker?group=orders&group-meta=zeta.group` (when `zeta.group` is `"default"`, instances omitting `group-meta` or tagged `"default"` match; non-default groups match strictly).
 
 ---
 
@@ -324,7 +340,7 @@ zeta:
 If you prefer not to build a custom JAR, run `ghcr.io/hyshmily/zeta-worker:2.0.0` unchanged and register each replica from outside the process using a Consul Agent definition, a Kubernetes-to-Nacos sync controller (such as `nacos-sync`), or a registration sidecar:
 
 - **Address & port**: Worker pod/host IP with gRPC stream port `9090`.
-- **Metadata**: `"zeta.grpc.port": "9090"` (matching the App's `port-meta` query parameter).
+- **Metadata**: `"zeta.grpc.port": "9090"` (matching the App's `port-meta` query parameter) and optional `"zeta.group": "<pool>"` (matching `group-meta`, default `zeta.group`, when splitting pools).
 - **Readiness check**: HTTP GET on port `8080`, path `/actuator/health/readiness` (flips to `REFUSING_TRAFFIC` during `WorkerGracefulShutdown`).
 
 ### 4.3 App Discovery (`discovery://` and Custom `WorkerDiscovery`)
@@ -338,7 +354,7 @@ zeta:
     - "discovery://zeta-worker?port-meta=zeta.grpc.port&default-port=9090"
 ```
 
-`DiscoveryClientWorkerDiscovery` reads the `port-meta` metadata key (default `zeta.grpc.port`, falling back to `default-port=9090`), reacts to Spring Cloud `HeartbeatEvent` and `InstanceRegisteredEvent` notifications for push updates, and keeps `zeta.transport.discovery-refresh` (default `30s`) as a polling fallback. Empty or failed lookups never drop active connections.
+`DiscoveryClientWorkerDiscovery` reads the `port-meta` metadata key (default `zeta.grpc.port`, falling back to `default-port=9090`) and optional `group` / `group-meta` filter (default `zeta.group`, matching `AppProperties.getGroup()`), reacts to Spring Cloud `HeartbeatEvent` and `InstanceRegisteredEvent` notifications for push updates, and keeps `zeta.transport.discovery-refresh` (default `30s`) as a polling fallback. Empty or failed lookups never drop active connections.
 
 **Custom `WorkerDiscovery` SPI (non-Spring-Cloud)**: For native Nacos `NamingService`, Consul clients, or Kubernetes EndpointSlice watches, expose a `@Bean WorkerDiscovery` (full contract in [EXTENSIONS §6](EXTENSIONS.md#6-custom-worker-service-discovery-workerdiscovery-spi)) — registering it automatically activates cluster mode without setting `zeta.workers` (unless `zeta.cluster.enabled=false`):
 

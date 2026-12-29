@@ -81,7 +81,7 @@ class ZetaRuntimeAutoConfigurationTest {
       .run(ctx -> {
         assertThat(ctx).hasSingleBean(HealthView.class);
         HealthView view = ctx.getBean(HealthView.class);
-        view.onHeartbeat(new WorkerHeartbeatMessage(0L, "worker-1", 1L, null));
+        view.onHeartbeat(new WorkerHeartbeatMessage(0L, "worker-1", 1L));
         assertThat(view.isClusterHealthy()).isFalse();
       });
   }

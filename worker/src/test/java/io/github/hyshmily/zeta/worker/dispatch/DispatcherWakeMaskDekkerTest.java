@@ -64,7 +64,7 @@ class DispatcherWakeMaskDekkerTest {
     meterRegistry = new SimpleMeterRegistry();
     metrics = new WorkerDetectionMetrics(meterRegistry);
     decisionSink = new RecordingDecisionSink();
-    broadcaster = new WorkerBroadcaster(decisionSink, IDENTITY, "order", metrics, 30_000L, 65_536L);
+    broadcaster = new WorkerBroadcaster(decisionSink, IDENTITY, metrics, 30_000L, 65_536L);
   }
 
   @AfterEach

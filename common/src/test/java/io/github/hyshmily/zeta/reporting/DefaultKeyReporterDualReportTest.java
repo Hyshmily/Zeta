@@ -45,8 +45,8 @@ class DefaultKeyReporterDualReportTest {
   void dualReportsOnlyMigratingKeysToWarmingWorkerAndTracksDualReportedKeys() {
     ClusterHealth health = new ClusterHealth(30_000L);
     ConsistentHashRing ring = new ConsistentHashRing(100);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
 
     String migratingKey = findKey(snap, true);
@@ -80,8 +80,8 @@ class DefaultKeyReporterDualReportTest {
   void coldBootstrapRoutesSingleTargetWithZeroDualReportCount() {
     ClusterHealth health = new ClusterHealth(30_000L);
     ConsistentHashRing ring = new ConsistentHashRing(100);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.WARMING));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
 
     String key1 = findKeyOnPrimary(snap, "w1");
@@ -112,8 +112,8 @@ class DefaultKeyReporterDualReportTest {
   void activeShardEnqueuesAheadOfWarmingAndFullQueueDropsWarmingNonBlocking() throws Exception {
     ClusterHealth health = new ClusterHealth(30_000L);
     ConsistentHashRing ring = new ConsistentHashRing(100);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
     String migratingKey = findKey(snap, true);
 

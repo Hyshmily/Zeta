@@ -34,8 +34,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Each message carries a monotonically increasing <b>decision version</b> allocated upstream under
  * the per-key lock that performed the transition (see {@link #send}), so version order is causal, not
- * the order threads reached the wire. The frame is stamped with this process's node id and epoch and
- * addressed to one application; the receiver still checks the tenant the frame declares.
+ * the order threads reached the wire. The frame is stamped with this process's node id and epoch
+ * and routed only to sessions subscribing to the key.
  *
  * <p><b>The accepted record is wire truth, not a guess about the cluster.</b> It stores the last
  * decision that at least one session accepted, plus the version watermark advanced by an elided
@@ -353,31 +353,24 @@ public class WorkerBroadcaster {
   /** This process's node id and epoch, stamped on every decision. */
   private final WorkerIdentity identity;
 
-  /** This application's tenant key, stamped so another App on the transport can drop the frame. */
-  private final String appName;
-
   /**
    * Constructs a broadcaster that sends each decision once.
    *
-   * @param sender            hands one encoded frame to the transport and returns the number of
-   *                          sessions that accepted it
-   * @param identity          this process's node id and epoch
-   * @param appName           the tenant the frame is addressed to; never blank
-   * @param metrics           the emission counters (a meter-less instance is a no-op)
-   * @param maxDecisionAgeMs  the queue-residency bound whose double sizes the COOL retention
+   * @param sender             routes one key-scoped decision frame to matching subscribed sessions
+   * @param identity           this process's node id and epoch
+   * @param metrics            the emission counters (a meter-less instance is a no-op)
+   * @param maxDecisionAgeMs   the queue-residency bound whose double sizes the COOL retention
    * @param maxAcceptedEntries the hard cap on retained per-key records
    */
   public WorkerBroadcaster(
     FrameSender sender,
     WorkerIdentity identity,
-    String appName,
     WorkerDetectionMetrics metrics,
     long maxDecisionAgeMs,
     long maxAcceptedEntries
   ) {
     this.sender = sender;
     this.identity = identity;
-    this.appName = appName;
     this.metrics = metrics;
     long retentionMs = maxDecisionAgeMs > Long.MAX_VALUE / 2L ? Long.MAX_VALUE : 2L * maxDecisionAgeMs;
     this.accepted = new AcceptedStore(maxAcceptedEntries, retentionMs);
@@ -478,15 +471,15 @@ public class WorkerBroadcaster {
   private Delivery emit(String key, DecisionKind kind, long version, long sentAtMs, @Nullable AcceptedDecision prev) {
     int receivers;
     try {
-      receivers = sender.send(
+      receivers = sender.sendKey(
+        key,
         WireCodec.encodeDecision(
           key,
           kind,
           version,
           identity.epoch(),
           TimeSource.currentTimeMillis(),
-          identity.nodeId(),
-          appName
+          identity.nodeId()
         )
       );
     } catch (RuntimeException e) {

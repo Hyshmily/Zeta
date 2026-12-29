@@ -101,7 +101,6 @@ public class DecisionDispatcherSubmitBenchmark {
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       frame -> 1,
       identity,
-      "bench-app",
       metrics,
       MAX_AGE_MS,
       MAX_ACCEPTED_ENTRIES

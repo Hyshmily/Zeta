@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.worker.config;
 import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.grpc.worker.SessionRegistry;
-import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
@@ -50,6 +49,7 @@ import java.nio.file.Path;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -84,7 +84,6 @@ public final class TenantRuntime {
   private final ShadowTracker shadow;
   private final RuleResolver rules;
   private final RuleAdmin ruleAdmin;
-  private final byte[] tenantField;
   private final String appName;
 
   private TenantRuntime(
@@ -133,7 +132,6 @@ public final class TenantRuntime {
     this.replayer = replayer;
     this.snapshotAdmin = snapshotAdmin;
     this.snapshot = snapshot;
-    this.tenantField = WireCodec.encodedNullableString(appName);
   }
 
   static TenantRuntime create(
@@ -204,7 +202,6 @@ public final class TenantRuntime {
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       sender,
       identity,
-      appName,
       metrics,
       DetectionSettings.MAX_DECISION_AGE_MS,
       maxAcceptedEntries
@@ -227,17 +224,27 @@ public final class TenantRuntime {
     rules.attachCoolingTarget(new CoolingTarget(registry, dispatcher));
 
     SliceTotalWindow trafficWindow = new SliceTotalWindow(window);
+    SessionRegistry sessions = server.sessions(appName);
+    // Promotion is gated on a real subscriber of the key: with zero sessions a broadcast would
+    // accept no version and leave a ghost HOT lease that snapshots omit and later reports never
+    // re-promote.
+    Predicate<String> hasPipelineSubscriber = checkServerSessionsOnActivation
+      ? sessions::hasSubscriberFor
+      : sender::hasSubscriberFor;
+    Predicate<String> hasReplaySubscriber = checkServerSessionsOnActivation
+      ? sessions::hasSubscriberFor
+      : sender::hasSubscriberFor;
     DetectionPipeline pipeline = new DetectionPipeline(
       detector,
       rules,
       registry,
       dispatcher,
       shadow,
+      hasPipelineSubscriber,
       settings.retentionMs(),
       settings.enabled()
     );
-    SessionRegistry sessions = server.sessions(appName);
-    WorkerHeartbeatProducer heartbeat = new WorkerHeartbeatProducer(sender, identity, appName);
+    WorkerHeartbeatProducer heartbeat = new WorkerHeartbeatProducer(sender, identity);
     BooleanSupplier hasReceivers = checkServerSessionsOnActivation ? () -> sessions.size() > 0 : () -> true;
     WorkerLifecycle lifecycle = new WorkerLifecycle(
       appName,
@@ -251,15 +258,8 @@ public final class TenantRuntime {
         }
       }
     );
-    ReportConsumer reportConsumer = new ReportConsumer(
-      pipeline,
-      identity.epoch(),
-      metrics,
-      appName,
-      trafficWindow,
-      lifecycle
-    );
-    HotSnapshotPublisher snapshots = new HotSnapshotPublisher(registry, broadcaster, identity, appName, maxFrameBytes);
+    ReportConsumer reportConsumer = new ReportConsumer(pipeline, identity.epoch(), metrics, trafficWindow, lifecycle);
+    HotSnapshotPublisher snapshots = new HotSnapshotPublisher(registry, broadcaster, identity, maxFrameBytes);
     WorkerConfigReloader reloader = new WorkerConfigReloader(
       plan.rulesPath(),
       window,
@@ -299,6 +299,7 @@ public final class TenantRuntime {
       sweepScheduler,
       snapshotStore,
       sessions::size,
+      hasReplaySubscriber,
       lifecycle::isPromoteEnabled,
       settings.maxHotKeys(),
       snap
@@ -460,9 +461,5 @@ public final class TenantRuntime {
     if (snapshotStore.isFileEnabled() && snapshot.exportOnShutdown()) {
       snapshotStore.exportQuietly(true);
     }
-  }
-
-  public byte[] tenantField() {
-    return tenantField;
   }
 }

@@ -98,9 +98,9 @@ public final class RecordingSyncSink implements SyncSink {
     sent.clear();
   }
 
-  /** Decodes a captured sync frame without tenant or self-origin filtering. */
+  /** Decodes a captured sync frame without self-origin filtering. */
   public static WireCodec.DecodedSync decode(WireFrame frame) {
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, app -> true, "");
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "");
     if (decoded == null) {
       throw new IllegalStateException("recorded frame is not decodable by a peer: " + frame);
     }

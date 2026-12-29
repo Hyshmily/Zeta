@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.transport.grpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.AllowRealSleep;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLoopbackTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
@@ -48,9 +49,9 @@ class InboundBackpressureLoopbackIT {
     AtomicInteger delivered = new AtomicInteger();
     CountDownLatch handlerEntered = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
-    TransportTuning tuning = new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, tuning, "order")) {
-      server.on(WireFrame.Tag.REPORT, frame -> {
+    TransportTuning tuning = new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 22_500L, 0L);
+    try (GrpcWorkerServer server = new GrpcWorkerServer(GrpcWorkerServer.Config.singleTenant(0, tuning, "order"))) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {
         delivered.incrementAndGet();
         handlerEntered.countDown();
         try {
@@ -63,7 +64,11 @@ class InboundBackpressureLoopbackIT {
 
       ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.port())
         .usePlaintext()
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "instance-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "instance-1")
+          )
+        )
         .build();
       try {
         ClientCallStreamObserver<WireFrame> uplink =

@@ -36,13 +36,11 @@ import org.junit.jupiter.api.Test;
 @ZetaContractTest
 class ReportGateZeroDecodeTest {
 
-  private static final String APP = "order";
   private static final long EPOCH = 7L;
 
-  private static WireFrame undecodablePayloadFrame(String appName, long timestamp, long targetEpoch) {
+  private static WireFrame undecodablePayloadFrame(long timestamp, long targetEpoch) {
     ByteWriter writer = new ByteWriter(64);
     writer.writeByte(WireFrame.TAG_REPORT);
-    writer.writeString(appName);
     writer.writeLong(1L);
     writer.writeLong(timestamp);
     writer.writeLong(targetEpoch);
@@ -55,29 +53,13 @@ class ReportGateZeroDecodeTest {
   }
 
   @Test
-  void wrongTenantShortCircuitsBeforeDecodingEntries(VirtualClock clock) {
-    DetectionPipeline pipeline = mock(DetectionPipeline.class);
-    SimpleMeterRegistry registry = new SimpleMeterRegistry();
-    try {
-      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry), APP);
-      consumer.onFrame(undecodablePayloadFrame("foreign", clock.wallMillis(), EPOCH));
-      verifyNoMoreInteractions(pipeline);
-      assertThat(
-        registry.get(WorkerDetectionMetrics.METRIC_REPORTS_DROPPED).tag("reason", "epoch").functionCounter().count()
-      ).isZero();
-    } finally {
-      registry.close();
-    }
-  }
-
-  @Test
   void disabledPipelineShortCircuitsBeforeDecodingEntries(VirtualClock clock) {
     DetectionPipeline pipeline = mock(DetectionPipeline.class);
     when(pipeline.enabled()).thenReturn(false);
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
-      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry), APP);
-      consumer.onFrame(undecodablePayloadFrame(APP, clock.wallMillis(), EPOCH));
+      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry));
+      consumer.onFrame(undecodablePayloadFrame(clock.wallMillis(), EPOCH));
       verify(pipeline).enabled();
       verifyNoMoreInteractions(pipeline);
       assertThat(
@@ -94,8 +76,8 @@ class ReportGateZeroDecodeTest {
     when(pipeline.enabled()).thenReturn(true);
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
     try {
-      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry), APP);
-      consumer.onFrame(undecodablePayloadFrame(APP, clock.wallMillis(), EPOCH - 1L));
+      ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(registry));
+      consumer.onFrame(undecodablePayloadFrame(clock.wallMillis(), EPOCH - 1L));
       verify(pipeline).enabled();
       verifyNoMoreInteractions(pipeline);
       assertThat(
@@ -110,8 +92,8 @@ class ReportGateZeroDecodeTest {
   void acceptingHeaderAttemptsEntryDecodeAndFailsOnCorruptPayload(VirtualClock clock) {
     DetectionPipeline pipeline = mock(DetectionPipeline.class);
     when(pipeline.enabled()).thenReturn(true);
-    ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(null), APP);
-    assertThatThrownBy(() -> consumer.onFrame(undecodablePayloadFrame(APP, clock.wallMillis(), EPOCH))).isInstanceOf(
+    ReportConsumer consumer = new ReportConsumer(pipeline, EPOCH, new WorkerDetectionMetrics(null));
+    assertThatThrownBy(() -> consumer.onFrame(undecodablePayloadFrame(clock.wallMillis(), EPOCH))).isInstanceOf(
       RuntimeException.class
     );
   }

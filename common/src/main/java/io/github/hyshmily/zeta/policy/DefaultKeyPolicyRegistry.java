@@ -76,6 +76,11 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
     store.setFallbackBatchLoader((BatchCacheLoader<Object>) Objects.requireNonNull(loader, "loader"));
   }
 
+  @Override
+  public void subscribe(String... prefixes) {
+    store.addExplicitSubscriptions(prefixes);
+  }
+
   private final class Registration implements KeyRegistration {
 
     private final KeyPattern pattern;

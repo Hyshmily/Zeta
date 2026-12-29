@@ -28,7 +28,6 @@ import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.scheduler.BackgroundRefresher;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.version.VersionGuard;
@@ -147,7 +146,6 @@ public class ZetaMicrometerAutoConfiguration {
     ObjectProvider<HealthView> healthViewProvider,
     ObjectProvider<WorkerListener> workerListenerProvider,
     ObjectProvider<BroadcastBuffer> broadcastBufferProvider,
-    ObjectProvider<SyncReceiver> syncReceiverProvider,
     ObjectProvider<KeyReporter> reporterProvider,
     ObjectProvider<AccessCounter> accessCounterProvider
   ) {
@@ -252,16 +250,6 @@ public class ZetaMicrometerAutoConfiguration {
           VersionGuard.class,
           ignored -> VersionGuard.epochRegressSkips()
         );
-        counter(
-          registry,
-          "zeta.isolation.foreign.dropped",
-          "Inbound messages dropped due to foreign appName",
-          "messages",
-          wl,
-          WorkerListener::foreignAppDrops,
-          "plane",
-          "decision"
-        );
       });
       broadcastBufferProvider.ifAvailable(bb ->
         counter(
@@ -271,18 +259,6 @@ public class ZetaMicrometerAutoConfiguration {
           "messages",
           bb,
           b -> b.sendFailures() + b.saturationDrops()
-        )
-      );
-      syncReceiverProvider.ifAvailable(receiver ->
-        counter(
-          registry,
-          "zeta.isolation.foreign.dropped",
-          "Inbound messages dropped due to foreign appName",
-          "messages",
-          receiver,
-          SyncReceiver::foreignAppDrops,
-          "plane",
-          "sync"
         )
       );
       reporterProvider.ifAvailable(reporter -> registerReporterMeters(reporter, registry));

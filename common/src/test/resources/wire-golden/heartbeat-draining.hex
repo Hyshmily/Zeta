@@ -1,9 +1,6 @@
-# WireCodec golden vector: heartbeat-draining (positive)
-# format: versionless tagged frame (WireFrame v1 layout)
+# WireCodec golden vector: heartbeat-draining (positive, v9)
 # tag: 4 (TAG_HEARTBEAT)
-# payload: appName="order", id=3, epoch=17, workerId="worker-1", flags=0x01 (draining)
-# expected: WorkerHeartbeatMessage(3, "worker-1", 17, "order", true)
+# payload: id=3, epoch=17, workerId="worker-1", state=0x01 (DRAINING)
 
-04 06 6F 72 64 65 72 00 00 00 00 00 00 00 03 00
-00 00 00 00 00 00 11 08 77 6F 72 6B 65 72 2D 31
-01
+04 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00
+11 08 77 6F 72 6B 65 72 2D 31 01

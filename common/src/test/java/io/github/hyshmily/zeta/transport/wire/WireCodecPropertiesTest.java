@@ -28,7 +28,6 @@ import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import java.util.List;
-import java.util.function.Predicate;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
@@ -45,15 +44,13 @@ import org.jspecify.annotations.Nullable;
 @Tag("unit")
 class WireCodecPropertiesTest {
 
-  private static final Predicate<String> ACCEPT_ALL = app -> true;
-  private static final WireCodec.ReportGate ACCEPT_ALL_REPORT = (app, ts, epoch, size) -> true;
+  private static final WireCodec.ReportGate ACCEPT_ALL_REPORT = (ts, epoch, size) -> true;
 
   @Property(tries = 200)
   void reportRoundTrips(
     @ForAll long id,
     @ForAll long timestamp,
     @ForAll long targetEpoch,
-    @ForAll("plainText") String appName,
     @ForAll("validKeyList") List<String> keys,
     @ForAll @Size(max = 32) List<@LongRange(min = 0L) Long> counts
   ) {
@@ -63,13 +60,12 @@ class WireCodecPropertiesTest {
     for (int i = 0; i < size; i++) {
       countArray[i] = counts.get(i);
     }
-    ReportMessage original = new ReportMessage(id, appName, timestamp, targetEpoch, keyArray, countArray, size);
+    ReportMessage original = new ReportMessage(id, timestamp, targetEpoch, keyArray, countArray, size);
 
     ReportMessage decoded = WireCodec.decodeReport(WireCodec.encodeReport(original), ACCEPT_ALL_REPORT);
 
     assertThat(decoded).isNotNull();
     assertThat(decoded.id()).isEqualTo(id);
-    assertThat(decoded.appName()).isEqualTo(appName);
     assertThat(decoded.timestamp()).isEqualTo(timestamp);
     assertThat(decoded.targetEpoch()).isEqualTo(targetEpoch);
     assertThat(decoded.size()).isEqualTo(size);
@@ -84,12 +80,11 @@ class WireCodecPropertiesTest {
     @ForAll @LongRange(min = 1L) long version,
     @ForAll @LongRange(min = 0L) long epoch,
     @ForAll("validKey") String cacheKey,
-    @ForAll("nullableText") @Nullable String nodeId,
-    @ForAll("nullableText") @Nullable String appName
+    @ForAll("nullableText") @Nullable String nodeId
   ) {
-    WireFrame frame = WireCodec.encodeDecision(cacheKey, kind, version, epoch, id, nodeId, appName);
+    WireFrame frame = WireCodec.encodeDecision(cacheKey, kind, version, epoch, id, nodeId);
 
-    WorkerDecision decoded = WireCodec.decodeDecision(frame, ACCEPT_ALL);
+    WorkerDecision decoded = WireCodec.decodeDecision(frame);
 
     assertThat(decoded).isEqualTo(new WorkerDecision(cacheKey, new DecisionStamp(version, nodeId, epoch, kind), id));
   }
@@ -99,10 +94,9 @@ class WireCodecPropertiesTest {
     @ForAll long id,
     @ForAll @LongRange(min = 0L) long epoch,
     @ForAll("validKey") String workerId,
-    @ForAll("nullableText") @Nullable String appName,
     @ForAll WorkerState state
   ) {
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, state);
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, state);
 
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(original))).isEqualTo(original);
   }
@@ -115,23 +109,13 @@ class WireCodecPropertiesTest {
     @ForAll @IntRange(min = 0, max = 10_000) int chunkIndex,
     @ForAll boolean lastChunk,
     @ForAll("validKey") String workerId,
-    @ForAll("nullableText") @Nullable String appName,
     @ForAll("snapshotEntryList") List<HotSnapshot.Entry> entries
   ) {
     long safeEpoch = Math.abs(epoch == Long.MIN_VALUE ? 0L : epoch);
     long safeFence = Math.abs(fenceVersion == Long.MIN_VALUE ? 0L : fenceVersion);
-    HotSnapshot original = new HotSnapshot(
-      snapshotId,
-      workerId,
-      safeEpoch,
-      safeFence,
-      chunkIndex,
-      lastChunk,
-      entries,
-      appName
-    );
+    HotSnapshot original = new HotSnapshot(snapshotId, workerId, safeEpoch, safeFence, chunkIndex, lastChunk, entries);
 
-    assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original), ACCEPT_ALL)).isEqualTo(original);
+    assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original))).isEqualTo(original);
   }
 
   @Property(tries = 250)
@@ -140,15 +124,14 @@ class WireCodecPropertiesTest {
     @ForAll long id,
     @ForAll @LongRange(min = 1L) long version,
     @ForAll @LongRange(min = 0L) long originNodeId,
-    @ForAll("nullableText") @Nullable String appName,
     @ForAll("plainText") String originInstance,
     @ForAll("validKey") String key
   ) {
     String effectiveKey = type == SyncType.INVALIDATE_ALL ? null : key;
     String selfId = originInstance + "-other";
-    WireFrame frame = WireCodec.encodeSync(appName, originInstance, originNodeId, type, id, version, effectiveKey);
+    WireFrame frame = WireCodec.encodeSync(originInstance, originNodeId, type, id, version, effectiveKey);
 
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, selfId);
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, selfId);
 
     assertThat(decoded).isEqualTo(
       new WireCodec.SingleSync(originInstance, originNodeId, new SyncEvent(effectiveKey, type, version, id))
@@ -156,18 +139,24 @@ class WireCodecPropertiesTest {
   }
 
   @Property(tries = 200)
-  void syncBatchRoundTripsWithMaxVersion(
+  void syncBatchRoundTripsWithLcpSoundness(
     @ForAll long id,
     @ForAll @LongRange(min = 0L) long originNodeId,
-    @ForAll("nullableText") @Nullable String appName,
     @ForAll("plainText") String originInstance,
     @ForAll("syncEntryList") List<SyncEntry> entries
   ) {
     String selfId = originInstance + "-other";
     long expectedMax = entries.stream().mapToLong(SyncEntry::version).max().orElseThrow();
-    WireFrame frame = WireCodec.encodeSyncBatch(appName, originInstance, originNodeId, id, entries);
+    WireFrame frame = WireCodec.encodeSyncBatch(originInstance, originNodeId, SyncType.INVALIDATE, id, entries);
 
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, selfId);
+    WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame, selfId);
+    if (route.kind() == WireCodec.RouteKind.PREFIX) {
+      String routePrefix = route.target();
+      assertThat(routePrefix).isNotBlank();
+      assertThat(entries).allSatisfy(entry -> assertThat(entry.key()).startsWith(routePrefix));
+    }
+
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, selfId);
 
     assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
     WireCodec.BatchSync batch = (WireCodec.BatchSync) decoded;

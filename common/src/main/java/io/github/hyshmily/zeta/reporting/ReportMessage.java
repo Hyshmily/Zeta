@@ -29,7 +29,6 @@ import java.util.Objects;
  * after construction.
  *
  * @param id          time-sortable message trace ID; orders nothing
- * @param appName     the reporting application name
  * @param timestamp   wall-clock ms when the batch was assembled; the Worker's optional staleness
  *                    filter measures the report's age against it
  * @param targetEpoch the epoch of the Worker incarnation this report was routed to; the receiving
@@ -39,15 +38,7 @@ import java.util.Objects;
  * @param size        number of valid entries
  */
 @Internal
-public record ReportMessage(
-  long id,
-  String appName,
-  long timestamp,
-  long targetEpoch,
-  String[] keys,
-  long[] counts,
-  int size
-) {
+public record ReportMessage(long id, long timestamp, long targetEpoch, String[] keys, long[] counts, int size) {
   /**
    * Largest entry count one frame may declare. A report is assembled from a local tide snapshot, so
    * a larger batch is a decoder-side failure, not a legitimate message: without the cap the declared
@@ -66,7 +57,6 @@ public record ReportMessage(
 
   /** Validates the one invariant every reader relies on: {@code size} addresses both arrays. */
   public ReportMessage {
-    Objects.requireNonNull(appName, "appName must not be null");
     Objects.requireNonNull(keys, "keys must not be null");
     Objects.requireNonNull(counts, "counts must not be null");
     if (size < 0 || size > keys.length || size > counts.length) {

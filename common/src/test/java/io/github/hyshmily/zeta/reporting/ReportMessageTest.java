@@ -27,17 +27,8 @@ class ReportMessageTest {
 
   @Test
   void exposesTheValidPrefixOfBothArrays() {
-    ReportMessage message = new ReportMessage(
-      0L,
-      "app1",
-      1000L,
-      0L,
-      new String[] { "key1", "key2" },
-      new long[] { 5L, 3L },
-      2
-    );
+    ReportMessage message = new ReportMessage(0L, 1000L, 0L, new String[] { "key1", "key2" }, new long[] { 5L, 3L }, 2);
 
-    assertThat(message.appName()).isEqualTo("app1");
     assertThat(message.timestamp()).isEqualTo(1000L);
     assertThat(message.keys()).containsExactly("key1", "key2");
     assertThat(message.counts()).containsExactly(5L, 3L);
@@ -46,7 +37,7 @@ class ReportMessageTest {
 
   @Test
   void anEmptyBatchIsValid() {
-    ReportMessage message = new ReportMessage(0L, "app1", 1000L, 0L, new String[0], new long[0], 0);
+    ReportMessage message = new ReportMessage(0L, 1000L, 0L, new String[0], new long[0], 0);
 
     assertThat(message.size()).isZero();
     assertThat(message.keys()).isEmpty();
@@ -55,54 +46,35 @@ class ReportMessageTest {
 
   @Test
   void aLargerBackingArrayIsAllowedBecauseTheReporterGrowsByDoubling() {
-    ReportMessage message = new ReportMessage(
-      0L,
-      "app1",
-      1000L,
-      0L,
-      new String[] { "key1", null },
-      new long[] { 5L, 0L },
-      1
-    );
+    ReportMessage message = new ReportMessage(0L, 1000L, 0L, new String[] { "key1", null }, new long[] { 5L, 0L }, 1);
 
     assertThat(message.size()).isEqualTo(1);
   }
 
   @Test
   void aSizeBeyondEitherArrayIsRejectedAtConstruction() {
-    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, new String[1], new long[2], 2))
+    assertThatThrownBy(() -> new ReportMessage(0L, 1L, 0L, new String[1], new long[2], 2))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("size 2");
-    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, new String[2], new long[1], 2))
+    assertThatThrownBy(() -> new ReportMessage(0L, 1L, 0L, new String[2], new long[1], 2))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("size 2");
   }
 
   @Test
-  void nullArraysAndANullAppNameAreRejected() {
-    assertThatThrownBy(() -> new ReportMessage(0L, null, 1L, 0L, new String[0], new long[0], 0)).isInstanceOf(
+  void nullArraysAreRejected() {
+    assertThatThrownBy(() -> new ReportMessage(0L, 1L, 0L, null, new long[0], 0)).isInstanceOf(
       NullPointerException.class
     );
-    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, null, new long[0], 0)).isInstanceOf(
-      NullPointerException.class
-    );
-    assertThatThrownBy(() -> new ReportMessage(0L, "app", 1L, 0L, new String[0], null, 0)).isInstanceOf(
+    assertThatThrownBy(() -> new ReportMessage(0L, 1L, 0L, new String[0], null, 0)).isInstanceOf(
       NullPointerException.class
     );
   }
 
   @Test
   void aNegativeTimestampIsAcceptedBecauseTheWorkerOwnsTheStalenessPolicy() {
-    ReportMessage message = new ReportMessage(0L, "app", -1L, 0L, new String[0], new long[0], 0);
+    ReportMessage message = new ReportMessage(0L, -1L, 0L, new String[0], new long[0], 0);
 
     assertThat(message.timestamp()).isNegative();
-  }
-
-  @Test
-  void aVeryLongAppNameIsAccepted() {
-    String longName = "a".repeat(10_000);
-    ReportMessage message = new ReportMessage(0L, longName, 1L, 0L, new String[0], new long[0], 0);
-
-    assertThat(message.appName()).isEqualTo(longName);
   }
 }

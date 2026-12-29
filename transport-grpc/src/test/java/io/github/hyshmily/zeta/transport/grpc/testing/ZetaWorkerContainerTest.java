@@ -61,11 +61,13 @@ class ZetaWorkerContainerTest {
     try (
       ZetaWorkerContainer container = new ZetaWorkerContainer()
         .withAppName("order")
+        .withGroup("payments")
         .withAuthToken("s3cr3t")
         .withRulesFile(rules)
     ) {
       assertThat(container.getEnvMap())
         .containsEntry("ZETA_APP_NAME", "order")
+        .containsEntry("ZETA_GROUP", "payments")
         .containsEntry("ZETA_TRANSPORT_AUTH_TOKENS_0", "s3cr3t")
         .containsEntry("SPRING_CONFIG_ADDITIONAL_LOCATION", "optional:file:" + ZetaWorkerContainer.RULES_MOUNT_PATH);
       assertThat(container.getCopyToFileContainerPathMap().values()).containsExactly(
@@ -80,6 +82,7 @@ class ZetaWorkerContainerTest {
     assertThatThrownBy(() -> new ZetaWorkerContainer((DockerImageName) null)).isInstanceOf(NullPointerException.class);
     try (ZetaWorkerContainer container = new ZetaWorkerContainer()) {
       assertThatThrownBy(() -> container.withAppName(" ")).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> container.withGroup(" ")).isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() -> container.withAuthToken(" ")).isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() -> container.withRulesFile(null)).isInstanceOf(NullPointerException.class);
     }

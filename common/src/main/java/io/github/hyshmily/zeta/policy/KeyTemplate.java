@@ -80,6 +80,11 @@ public final class KeyTemplate {
     this.initialCapacity = literalLength + slotCount * 8;
   }
 
+  /** Returns the template's leading literal segment. */
+  public String leadingLiteral() {
+    return literals[0];
+  }
+
   /**
    * Compiles a template with full forward formatting and Meet-in-the-Middle reverse decoding for a
    * programmatic loader whose slot order matches the argument array.

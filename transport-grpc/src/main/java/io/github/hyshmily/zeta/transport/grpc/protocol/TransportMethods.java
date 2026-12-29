@@ -33,32 +33,19 @@ import java.util.Objects;
 
 /**
  * The two RPCs of the transport, hand-declared so the module needs no protobuf compiler: a
- * client-streaming {@link #UPLINK} that carries reports and cache-sync frames up, and a
- * server-streaming {@link #DOWNLINK} that carries decisions and heartbeats down.
+ * client-streaming {@link #UPLINK} carrying reports, sync frames, and additive subscription
+ * updates, and a server-streaming {@link #DOWNLINK} opened with an initial subscription frame and
+ * carrying decisions, heartbeats, sync relays, hot snapshots, and batch bundles.
  *
- * <p>The message type is the plane-neutral {@link WireFrame}: gRPC moves one already-encoded frame
- * and never inspects it, so all layout knowledge stays in
- * {@link io.github.hyshmily.zeta.transport.wire.WireCodec}.
- *
- * <p>Both RPCs authenticate in {@code startCall} through {@link #handshakeHeaders}: every request
- * carries the tenant key and instance id in call metadata before the Worker grants or opens a
- * stream, so an App that names the wrong tenant is refused without a frame or request payload
- * ever being deframed for it.
- *
- * <p>The metadata values travel as {@code -bin} headers so any legal {@code zeta.app-name} — UTF-8,
- * spaces, punctuation — survives the wire unchanged.
+ * <p>Both RPCs carry the tenant, pool group, and instance id in UTF-8 {@code -bin} call metadata
+ * validated by {@code TenantGate} in {@code startCall} before any frame is granted or deframed.
  */
 @Internal
 public final class TransportMethods {
 
-  /**
-   * Fully-qualified gRPC service name. The {@code v8} segment isolates callers using frame and
-   * refresh batching plus the metadata handshake on both streams from peers on older contracts with
-   * {@code UNIMPLEMENTED}; both ends of a deployment must carry the same service name.
-   */
-  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v8.Transport";
+  /** Fully-qualified gRPC service name; both ends of a deployment must carry the same version. */
+  public static final String SERVICE = "io.github.hyshmily.zeta.transport.v9.Transport";
 
-  /** UTF-8 transport for the handshake metadata: a binary header carries the string as raw bytes. */
   private static final Metadata.BinaryMarshaller<String> UTF8 = new Metadata.BinaryMarshaller<>() {
     @Override
     public byte[] toBytes(String value) {
@@ -80,11 +67,17 @@ public final class TransportMethods {
   /** The sender's {@code zeta.app-name}, as call metadata. */
   public static final Metadata.Key<String> APP_NAME = Metadata.Key.of("x-zeta-app-name-bin", UTF8);
 
+  /** The sender's {@code zeta.group}, as call metadata. */
+  public static final Metadata.Key<String> GROUP = Metadata.Key.of("x-zeta-group-bin", UTF8);
+
   /** The sender's instance id, as call metadata. */
   public static final Metadata.Key<String> INSTANCE_ID = Metadata.Key.of("x-zeta-instance-id-bin", UTF8);
 
   /** Peer app name bound by {@code TenantGate} in {@code startCall} for both RPCs. */
   public static final Context.Key<String> PEER_APP_NAME = Context.key("zeta-peer-app-name");
+
+  /** Peer pool group bound by {@code TenantGate} in {@code startCall} for both RPCs. */
+  public static final Context.Key<String> PEER_GROUP = Context.key("zeta-peer-group");
 
   /** Peer instance id bound by {@code TenantGate} in {@code startCall} for both RPCs. */
   public static final Context.Key<String> PEER_INSTANCE_ID = Context.key("zeta-peer-instance-id");
@@ -97,10 +90,7 @@ public final class TransportMethods {
   /** Chunk size for a stream that cannot report its length up front. */
   private static final int READ_CHUNK_BYTES = 8 * 1024;
 
-  /**
-   * Reports and cache-sync frames travel App to Worker on this stream, with the tenant named in the
-   * call metadata.
-   */
+  /** Reports, sync frames, and additive subscription updates travel App to Worker on this stream. */
   public static final MethodDescriptor<WireFrame, Ack> UPLINK = MethodDescriptor.<WireFrame, Ack>newBuilder()
     .setType(MethodDescriptor.MethodType.CLIENT_STREAMING)
     .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE, "Uplink"))
@@ -108,42 +98,42 @@ public final class TransportMethods {
     .setResponseMarshaller(AckMarshaller.INSTANCE)
     .build();
 
-  /** Decisions, heartbeats, sync relays and hot snapshots travel Worker to App on this stream. */
-  public static final MethodDescriptor<Empty, WireFrame> DOWNLINK = MethodDescriptor.<Empty, WireFrame>newBuilder()
+  /**
+   * Decisions, heartbeats, sync relays, hot snapshots, and batch bundles travel Worker to App on
+   * this stream, opened by an initial {@link WireFrame#TAG_SUBSCRIBE} request frame.
+   */
+  public static final MethodDescriptor<WireFrame, WireFrame> DOWNLINK = MethodDescriptor.<
+    WireFrame,
+    WireFrame
+  >newBuilder()
     .setType(MethodDescriptor.MethodType.SERVER_STREAMING)
     .setFullMethodName(MethodDescriptor.generateFullMethodName(SERVICE, "Downlink"))
-    .setRequestMarshaller(EmptyMarshaller.INSTANCE)
+    .setRequestMarshaller(WireFrameMarshaller.INSTANCE)
     .setResponseMarshaller(WireFrameMarshaller.INSTANCE)
     .build();
 
   private TransportMethods() {}
 
   /**
-   * Builds the metadata every call this App opens carries: the tenant and the instance id.
-   *
-   * <p>The Worker validates both headers in {@code startCall} on both {@link #UPLINK} and
-   * {@link #DOWNLINK} before admitting the call.
+   * Builds the handshake metadata carried on every call this App opens.
    *
    * @param appName    the tenant key this App serves
+   * @param group      the Worker pool group this App connects to
    * @param instanceId this App instance's stable id
-   * @return fresh headers, safe to merge into one call's metadata
+   * @return fresh headers safe to merge into call metadata
    */
-  public static Metadata handshakeHeaders(String appName, String instanceId) {
+  public static Metadata handshakeHeaders(String appName, String group, String instanceId) {
     Metadata headers = new Metadata();
     headers.put(APP_NAME, appName);
+    headers.put(GROUP, group);
     headers.put(INSTANCE_ID, instanceId);
     return headers;
-  }
-
-  /** Zero-byte request sentinel for the server-streaming downlink. */
-  public enum Empty {
-    INSTANCE,
   }
 
   /**
    * The uplink summary returned when the client closes its stream.
    *
-   * @param accepted frames the Worker dispatched to a plane handler
+   * @param accepted frames the Worker processed
    */
   public record Ack(int accepted) {}
 
@@ -158,31 +148,8 @@ public final class TransportMethods {
 
     @Override
     public WireFrame parse(InputStream stream) {
-      // The reader must have a hard bound before it sizes an array; the configured inbound limit is
-      // enforced by gRPC on the server and by GrpcTransport.send on the client.
+      // The configured inbound limit is enforced by gRPC on the server and GrpcTransport.send on the client.
       return new WireFrame(readBytes(stream, WireFrame.MAX_FRAME_BYTES));
-    }
-  }
-
-  /** Zero-byte marshaller for the downlink request sentinel. */
-  private enum EmptyMarshaller implements MethodDescriptor.Marshaller<Empty> {
-    INSTANCE;
-
-    @Override
-    public InputStream stream(Empty value) {
-      return new BytesInputStream(EMPTY_BYTES);
-    }
-
-    @Override
-    public Empty parse(InputStream stream) {
-      try {
-        if (stream.read() != -1) {
-          throw new IllegalArgumentException("Unexpected payload in Empty message");
-        }
-        return Empty.INSTANCE;
-      } catch (IOException e) {
-        throw new UncheckedIOException("Cannot read a transport message", e);
-      }
     }
   }
 
@@ -211,29 +178,22 @@ public final class TransportMethods {
   }
 
   /**
-   * Reads one whole gRPC message into a single array, bounded by the protocol's own ceiling.
-   *
-   * <p>A length-reporting stream allocates exactly its declared length, which is why the ceiling is
-   * checked before the allocation. A stream that cannot report its length is read in chunks no wider
-   * than the remaining ceiling, and stopped at the ceiling instead of buffering an unbounded message.
+   * Reads one whole gRPC message into a single array bounded by {@code maxBytes}.
    *
    * @param stream   the message stream
-   * @param maxBytes the protocol's ceiling for this message type
+   * @param maxBytes the protocol ceiling for this message type
    * @return the bytes; empty when the peer sent no payload
    */
   private static byte[] readBytes(InputStream stream, int maxBytes) {
     try {
       if (stream instanceof KnownLength) {
-        // gRPC hands over a KnownLength stream whose available() is exactly the message length.
         int length = stream.available();
         if (length < 0 || length > maxBytes) {
           throw new IllegalArgumentException("Transport message length " + length + " exceeds " + maxBytes);
         }
-
         if (length == 0) {
           return EMPTY_BYTES;
         }
-
         byte[] out = new byte[length];
         int offset = 0;
         while (offset < length) {
@@ -246,23 +206,19 @@ public final class TransportMethods {
         return out;
       }
 
-      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, READ_CHUNK_BYTES));
       byte[] chunk = new byte[Math.max(1, Math.min(READ_CHUNK_BYTES, maxBytes))];
-
+      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, READ_CHUNK_BYTES));
       int total = 0;
       for (;;) {
-        // Never read more than one byte past the ceiling: an oversized message is rejected without
-        // buffering its tail, and the buffer starts at a sane capacity instead of the 32-byte default.
+        // Read at most one byte past maxBytes so an oversized message fails without buffering its tail.
         int read = stream.read(chunk, 0, Math.min(chunk.length, maxBytes - total + 1));
         if (read < 0) {
           return out.toByteArray();
         }
-
         total += read;
         if (total > maxBytes) {
           throw new IllegalArgumentException("Transport message exceeds " + maxBytes + " bytes");
         }
-
         out.write(chunk, 0, read);
       }
     } catch (IOException e) {
@@ -270,7 +226,7 @@ public final class TransportMethods {
     }
   }
 
-  /** A byte-array stream that lets gRPC write the message without synchronization or an extra copy. */
+  /** Byte-array stream letting gRPC drain the frame without synchronization or an extra copy. */
   private static final class BytesInputStream extends InputStream implements KnownLength, Drainable {
 
     private final byte[] buf;

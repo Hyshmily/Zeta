@@ -17,17 +17,16 @@ package io.github.hyshmily.zeta.it.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.it.testkit.E2EApp;
 import io.github.hyshmily.zeta.it.testkit.E2EWorker;
 import io.github.hyshmily.zeta.it.testkit.ZetaE2ECluster;
-import io.github.hyshmily.zeta.reporting.ReportMessage;
-import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
-import io.github.hyshmily.zeta.util.TimeSource;
 import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
@@ -41,14 +40,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
-/** Multi-tenant isolation across {@code TenantGate} handshakes, {@code ReportGate}, and {@code SYNC} relay. */
+/** Multi-tenant isolation across {@code TenantGate} handshakes, report routing, and sync planes. */
 @ZetaIntegrationTest
 class MultiTenantIsolationE2ETest {
 
   private static final Duration AWAIT_TIMEOUT = Duration.ofSeconds(5);
 
   @Test
-  void rejectsMismatchedAndBlankHandshakesAndDropsForeignReportsAndSyncFrames() throws Exception {
+  void rejectsMismatchedAndBlankHandshakesAndIsolatesTenants() throws Exception {
     try (
       ZetaE2ECluster tenantA = ZetaE2ECluster.builder().workers(1).apps(1).appName("tenant-a").start();
       ZetaE2ECluster tenantB = ZetaE2ECluster.builder().workers(1).apps(1).appName("tenant-b").start()
@@ -68,61 +67,16 @@ class MultiTenantIsolationE2ETest {
       assertHandshakeRejected(workerA.serverName(), "tenant-a", "", Status.Code.INVALID_ARGUMENT, true);
       assertThat(workerA.server().sessions().size()).isEqualTo(1);
 
-      ReportMessage foreignReport = new ReportMessage(
-        1L,
-        "tenant-b",
-        TimeSource.currentTimeMillis(),
-        workerA.epoch(),
-        new String[] { "foreign:key" },
-        new long[] { 500L },
-        1
-      );
-      workerA.consumer().onFrame(WireCodec.encodeReport(foreignReport));
+      appB.zeta().tag("foreign:key", 50L);
+      Await.until(() -> tenantB.worker(0).registry().isHot("foreign:key"), AWAIT_TIMEOUT);
       assertThat(workerA.registry().isHot("foreign:key")).isFalse();
 
       appA.zeta().put("shared:key", "val-a");
       appB.zeta().put("shared:key", "val-b");
-      WireFrame foreignSync = WireCodec.encodeSync(
-        "tenant-b",
-        "rogue-b",
-        55L,
-        SyncType.INVALIDATE,
-        1L,
-        appA.stampClock().nextStamp() + 100L,
-        "shared:key"
-      );
-      sendUplinkFrame(workerA.serverName(), "tenant-a", "relay-probe", foreignSync);
-      appA.syncListener().onFrame(foreignSync);
-      Await.until(() -> appA.syncListener().foreignAppDrops() >= 1L, AWAIT_TIMEOUT);
-      assertThat((Object) appA.zeta().peek("shared:key")).isEqualTo("val-a");
 
       appA.zeta().invalidate("shared:key");
       Await.until(() -> appA.zeta().peek("shared:key") == null, AWAIT_TIMEOUT);
       assertThat((Object) appB.zeta().peek("shared:key")).isEqualTo("val-b");
-    }
-  }
-
-  private static void sendUplinkFrame(
-    String serverName,
-    String tenant,
-    String instanceId,
-    WireFrame frame
-  ) throws InterruptedException {
-    ManagedChannel channel = inProcessChannel(serverName, tenant, instanceId);
-    try {
-      CountDownLatch done = new CountDownLatch(1);
-      AtomicReference<Throwable> failure = new AtomicReference<>();
-      StreamObserver<WireFrame> req = ClientCalls.asyncClientStreamingCall(
-        channel.newCall(TransportMethods.UPLINK, CallOptions.DEFAULT),
-        terminalObserver(failure, done)
-      );
-      req.onNext(frame);
-      req.onCompleted();
-      assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
-      assertThat(failure.get()).isNull();
-    } finally {
-      channel.shutdownNow();
-      channel.awaitTermination(2, TimeUnit.SECONDS);
     }
   }
 
@@ -146,7 +100,7 @@ class MultiTenantIsolationE2ETest {
       } else {
         ClientCalls.asyncServerStreamingCall(
           channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-          TransportMethods.Empty.INSTANCE,
+          WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
           terminalObserver(failure, done)
         );
       }
@@ -162,7 +116,11 @@ class MultiTenantIsolationE2ETest {
   private static ManagedChannel inProcessChannel(String serverName, String tenant, String instanceId) {
     return InProcessChannelBuilder.forName(serverName)
       .directExecutor()
-      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(tenant, instanceId)))
+      .intercept(
+        MetadataUtils.newAttachHeadersInterceptor(
+          TransportMethods.handshakeHeaders(tenant, ZetaAppProperties.DEFAULT_GROUP, instanceId)
+        )
+      )
       .build();
   }
 

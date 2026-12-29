@@ -159,12 +159,12 @@ class WorkerListenerSnapshotTest {
 
     listener.onSnapshot(
       WireCodec.encodeHotSnapshot(
-        new HotSnapshot(1L, NODE, EPOCH, 9L, 0, false, List.of(new HotSnapshot.Entry("fresh", 3L)), APP)
+        new HotSnapshot(1L, NODE, EPOCH, 9L, 0, false, List.of(new HotSnapshot.Entry("fresh", 3L)))
       )
     );
     listener.onSnapshot(
       WireCodec.encodeHotSnapshot(
-        new HotSnapshot(1L, NODE, EPOCH, 10L, 1, true, List.of(new HotSnapshot.Entry("later", 4L)), APP)
+        new HotSnapshot(1L, NODE, EPOCH, 10L, 1, true, List.of(new HotSnapshot.Entry("later", 4L)))
       )
     );
 
@@ -185,7 +185,7 @@ class WorkerListenerSnapshotTest {
     parked.setJitter(Duration.ofMillis(300));
     listener = newListener(parked);
 
-    listener.onFrame(WireCodec.encodeDecision("queued", DecisionKind.HOT, 3L, EPOCH, 1L, NODE, APP));
+    listener.onFrame(WireCodec.encodeDecision("queued", DecisionKind.HOT, 3L, EPOCH, 1L, NODE));
     listener.onSnapshot(frame(1L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
 
     await(() -> events.contains("cool:queued"));
@@ -277,7 +277,7 @@ class WorkerListenerSnapshotTest {
     // The current incarnation's chunk 0 parks "ghost" and records epoch 2.
     listener.onSnapshot(frame(1L, 2L, 0, false, new HotSnapshot.Entry("ghost", 3L)));
     // A frame of the previous incarnation arrives late, from the overlapping connection.
-    listener.onFrame(WireCodec.encodeDecision("stale", DecisionKind.HOT, 1L, 1L, 1L, NODE, APP));
+    listener.onFrame(WireCodec.encodeDecision("stale", DecisionKind.HOT, 1L, 1L, 1L, NODE));
     // The current incarnation's complete set no longer lists the parked key.
     listener.onSnapshot(frame(2L, 2L, 0, true, new HotSnapshot.Entry("fresh", 3L)));
 
@@ -288,16 +288,7 @@ class WorkerListenerSnapshotTest {
 
   private WorkerListener newListener(DecisionProperties properties) {
     // A non-empty listener list makes the notification branch run alongside the handler.
-    return new WorkerListener(
-      properties,
-      scheduler,
-      heat,
-      handler,
-      List.of(new HeatListener() {}),
-      contexts,
-      null,
-      APP
-    );
+    return new WorkerListener(properties, scheduler, heat, handler, List.of(new HeatListener() {}), contexts, null);
   }
 
   /**
@@ -306,7 +297,7 @@ class WorkerListenerSnapshotTest {
    * empty, and the snapshot then treats the epoch as a first contact by design.
    */
   private void seededLease(String key) {
-    listener.onFrame(WireCodec.encodeDecision(key, DecisionKind.HOT, 1L, EPOCH, 1L, NODE, APP));
+    listener.onFrame(WireCodec.encodeDecision(key, DecisionKind.HOT, 1L, EPOCH, 1L, NODE));
     await(() -> heat.isClusterHot(key) && events.contains("hot:" + key));
     events.clear();
   }
@@ -323,7 +314,7 @@ class WorkerListenerSnapshotTest {
     HotSnapshot.Entry... entries
   ) {
     return WireCodec.encodeHotSnapshot(
-      new HotSnapshot(snapshotId, NODE, epoch, 9L, chunkIndex, last, List.of(entries), APP)
+      new HotSnapshot(snapshotId, NODE, epoch, 9L, chunkIndex, last, List.of(entries))
     );
   }
 

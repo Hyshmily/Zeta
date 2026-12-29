@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.worker.config;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.TransportProperties;
-import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.util.FileWatcher;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleReloader;
@@ -93,29 +92,6 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
   private @Nullable FileWatcher watcher;
 
   private volatile boolean running;
-
-  public WorkerConfigReloader(
-    @Nullable Path rulesPath,
-    WindowGeometry window,
-    RuleResolver ruleResolver,
-    GrpcWorkerServer grpcWorkerServer,
-    List<String> initialAuthTokens,
-    List<String> initialClientIdentities
-  ) {
-    this(
-      rulesPath,
-      window,
-      ruleResolver,
-      new WorkerProperties.RuleDefaults(),
-      List.of(),
-      grpcWorkerServer::updateAuthTokens,
-      initialAuthTokens,
-      grpcWorkerServer::updateAllowedClientIdentities,
-      initialClientIdentities,
-      false,
-      null
-    );
-  }
 
   public WorkerConfigReloader(
     @Nullable Path rulesPath,

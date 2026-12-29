@@ -22,6 +22,9 @@ fullnameOverride: ""
 # Single-tenant application name matching every App's zeta.app-name; keep "default" when configuring `tenants`.
 # 单租户模式下的应用名，须与所有 App 的 zeta.app-name 一致；使用 `tenants` 多租户模式时保持 "default"。
 appName: default
+# Worker pool group matching every App's zeta.group (orthogonal to appName tenant isolation).
+# Worker 池分组名，须与所有接入 App 的 zeta.group 一致（与 appName 租户隔离正交）。
+group: default
 # Wait duration after broadcasting the draining heartbeat before closing gRPC streams on graceful shutdown.
 # 优雅停机广播 draining 心跳后、正式关闭 gRPC 流之前的引流等待时长。
 shutdownDrainDelay: 3s

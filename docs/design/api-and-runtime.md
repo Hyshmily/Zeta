@@ -1183,7 +1183,6 @@ its caller applied. Owner: `ProxySupport`, `PlanResolver.PlanTable.of`,
 `ZetaCacheInterceptor.resolveProxyPlan`.
 
 **Wire framing and tenant isolation are separate, single-owner types.** `WireCodec` owns all binary
-frame encoding/decoding and bounds checks, while `AppIsolationFilter` in `transport/` owns the
-shared foreign-app predicate, drop counter, and DEBUG log line used by both `SyncReceiver` and
-`WorkerListener`. Keeping tenant isolation in one helper prevents the two listeners' foreign-app
-checks from diverging. Owner: `WireCodec`, `AppIsolationFilter`.
+frame encoding/decoding and bounds checks, while `TenantGate` in `transport-grpc` authenticates the
+tenant (`x-zeta-app-name-bin`) and pool group (`x-zeta-group-bin`) once at stream start; `v9` frames
+carry no `appName` and `common` has no per-frame isolation filter. Owner: `WireCodec`, `TenantGate`.

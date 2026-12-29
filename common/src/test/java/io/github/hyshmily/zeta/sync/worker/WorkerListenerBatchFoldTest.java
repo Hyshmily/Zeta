@@ -48,7 +48,6 @@ class WorkerListenerBatchFoldTest {
 
   private static final String KEY = "users:u-1";
   private static final String NODE = "worker-1";
-  private static final String APP = "app";
 
   private static WorkerDecision decision(long version, boolean hot) {
     return decision(version, hot, 1L);
@@ -105,8 +104,7 @@ class WorkerListenerBatchFoldTest {
       handler,
       observers,
       contexts,
-      null,
-      APP
+      null
     );
   }
 
@@ -120,8 +118,7 @@ class WorkerListenerBatchFoldTest {
           stamp.version(),
           stamp.epoch(),
           1L,
-          stamp.nodeId(),
-          APP
+          stamp.nodeId()
         )
       );
     }

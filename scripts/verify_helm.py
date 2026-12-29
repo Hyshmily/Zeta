@@ -64,6 +64,8 @@ rules:
             "kind: NetworkPolicy",
             "volumeClaimTemplates:",
             'value: "order-service"',
+            "ZETA_GROUP",
+            'value: "default"',
         ),
         forbidden_fragments=("kind: ServiceMonitor",),
         required_app_keys=("zeta:", "worker:", "defaults:", "rules:", "hot-orders"),
@@ -87,7 +89,8 @@ pdb:
     ),
     Scenario(
         name="multi-tenant",
-        values_yaml="""auth:
+        values_yaml="""group: payments
+auth:
   existingSecret: zeta-auth
 tls:
   enabled: true
@@ -118,6 +121,8 @@ tenants:
         required_fragments=(
             "kind: StatefulSet",
             "kind: ConfigMap",
+            "ZETA_GROUP",
+            'value: "payments"',
             "ZETA_TRANSPORT_AUTH_TOKENS_0",
             "ZETA_TRANSPORT_TLS_ENABLED",
             "ZETA_TRANSPORT_TLS_TRUST_CERT",

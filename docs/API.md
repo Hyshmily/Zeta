@@ -199,6 +199,7 @@ Declare per-pattern TTL baselines, background loaders, circuit-breaker shards, a
 | `r.prewarm(trigger)` / `r.keepWarm(trigger)` / `r.warm(trigger)` | —                                         | `HeatTrigger`: `OFF` (default), `LOCAL`, `CLUSTER`, `ANY`.                                                                                                                                                                                                      |
 | `r.disableWarm()`                                                | —                                         | Explicitly sets both triggers to `OFF` (vetoes inherited active triggers).                                                                                                                                                                                      |
 | `registry.fallbackLoader(loader)` / `fallbackBatchLoader(batch)` | Verbatim business key(s)                  | Deployment-wide fallback for keys unmatched by any pattern; at most one of each.                                                                                                                                                                                |
+| `registry.subscribe(String...)`                                  | —                                         | Declares explicit literal downlink subscription prefixes (e.g. `"orders:"`) or bare `"*"` for wildcard; embedded `'*'` (e.g. `"orders:*"`) is rejected. Opts custom listeners/policies into narrow push scope.                                                  |
 
 ```java
 @Configuration
@@ -244,10 +245,15 @@ public class WarmConfiguration {
 
       // Dynamic multi-tenant fallback (batch fallback auto-adapts for single-key calls too)
       registry.fallbackBatchLoader(fallbackSource::loadBatch);
+
+      // Optional explicit downlink push scope (literal prefixes or bare "*"; never "orders:*")
+      registry.subscribe("users:", "orders:", "catalog:", "tenants:", "home_banner");
     };
   }
 }
 ```
+
+**Prefix-targeted downlink push (`SubscriptionMode`)**: In cluster mode, every App sends its `PrefixSubscription` on the `DOWNLINK` request (and additive updates on `UPLINK` when widening) so Workers push key-scoped `HOT`/`COOL` decisions, `HOT` snapshots, and sync frames only to matching sessions (plus `WILDCARD` sessions). Control the policy via `zeta.cluster.subscription-mode` (`AUTO` default, `STRICT`, `ALL`) and `zeta.cluster.subscriptions` (see [CONFIG §1](CONFIG.md#1-deployment-activation-and-tenant-identity)): `AUTO` narrows to declared/explicit prefixes when bounded and escalates durably to `"*"` on any uncovered write, invalidation, or `REPORT_ONLY`/tide key (or starts as `"*"` when custom listeners/policies, fallback loaders, or unbounded annotations exist without explicit subscriptions; see [EXTENSIONS §2](EXTENSIONS.md#2-event-listeners-heatlistener-synclistener-zetaerrorlistener)); `STRICT` delivers only declared/explicit prefixes and warns once on uncovered writes without escalating; `ALL` always subscribes `"*"`.
 
 **Gotchas**:
 

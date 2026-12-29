@@ -31,9 +31,9 @@ import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Tag;
@@ -41,10 +41,7 @@ import org.junit.jupiter.api.Tag;
 /**
  * Fuzz harness for {@link WireCodec} raw decoding and structured round-trip invariants.
  *
- * <p>Raw and structured targets are separate {@link FuzzTest} methods so LibFuzzer guided coverage
- * is not diluted by synthetic generator branches. Malformed frames may throw only the documented
- * boundary exceptions: {@link IllegalArgumentException} for structural/length/trailing-byte
- * violations and {@link IndexOutOfBoundsException} for truncated payloads. Any other failure or
+ * <p>Malformed frames may throw only {@link IllegalArgumentException}. Any other failure or
  * invariant mismatch aborts the run.
  */
 @Tag("fuzz")
@@ -57,10 +54,8 @@ class WireCodecFuzzTest {
   private static final SyncType[] SYNC_TYPES = SyncType.values();
   private static final DecisionKind[] DECISION_KINDS = DecisionKind.values();
   private static final WorkerState[] WORKER_STATES = WorkerState.values();
-  private static final Predicate<@Nullable String> ACCEPT_ALL = app -> true;
-  private static final Predicate<@Nullable String> REJECT_ALL = app -> false;
-  private static final WireCodec.ReportGate ACCEPT_REPORT = (app, ts, epoch, size) -> true;
-  private static final WireCodec.ReportGate REJECT_REPORT = (app, ts, epoch, size) -> false;
+  private static final WireCodec.ReportGate ACCEPT_REPORT = (ts, epoch, size) -> true;
+  private static final WireCodec.ReportGate REJECT_REPORT = (ts, epoch, size) -> false;
 
   @FuzzTest(maxDuration = "15s")
   void fuzzRawWireCodec(FuzzedDataProvider data) {
@@ -85,9 +80,10 @@ class WireCodecFuzzTest {
     tryDecodeHeartbeat(frame);
     tryDecodeHotSnapshot(frame);
     tryDecodeSync(frame);
+    tryDecodeSubscribe(frame);
     tryDecodeFrameBatch(frame);
     tryPeekSyncRoute(frame);
-    tryPredicateShortCircuits(frame);
+    assertRejectsCleanly(() -> WireCodec.decodeReport(frame, REJECT_REPORT));
   }
 
   private static void assertDecisionKind(@Nullable DecisionKind kind, byte code) {
@@ -104,7 +100,6 @@ class WireCodecFuzzTest {
     try {
       ReportMessage report = WireCodec.decodeReport(frame, ACCEPT_REPORT);
       if (report != null) {
-        assertThat(report.appName()).isNotNull();
         assertThat(report.size()).isBetween(0, ReportMessage.MAX_ENTRIES);
         assertThat(report.keys()).hasSize(report.size());
         assertThat(report.counts()).hasSize(report.size());
@@ -112,70 +107,59 @@ class WireCodecFuzzTest {
         assertReportEquals(decodedAgain, report);
       }
       assertThat(WireCodec.decodeReport(frame, REJECT_REPORT)).isNull();
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void tryDecodeDecision(WireFrame frame) {
     try {
-      WorkerDecision decision = WireCodec.decodeDecision(frame, ACCEPT_ALL);
-      if (decision != null) {
-        assertThat(decision.key()).isNotBlank();
-        assertThat(decision.stamp().epoch()).isNotNegative();
-        assertThat(decision.stamp().version()).isPositive();
-        WireFrame encoded = WireCodec.encodeDecision(
-          decision.key(),
-          decision.stamp().kind(),
-          decision.stamp().version(),
-          decision.stamp().epoch(),
-          decision.traceId(),
-          decision.stamp().nodeId(),
-          null
-        );
-        assertThat(WireCodec.decodeDecision(encoded, ACCEPT_ALL)).isEqualTo(decision);
-      }
-      assertThat(WireCodec.decodeDecision(frame, REJECT_ALL)).isNull();
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
+      WorkerDecision decision = WireCodec.decodeDecision(frame);
+      assertThat(decision.key()).isNotBlank();
+      assertThat(decision.stamp().epoch()).isNotNegative();
+      assertThat(decision.stamp().version()).isPositive();
+      WireFrame encoded = WireCodec.encodeDecision(
+        decision.key(),
+        decision.stamp().kind(),
+        decision.stamp().version(),
+        decision.stamp().epoch(),
+        decision.traceId(),
+        decision.stamp().nodeId()
+      );
+      assertThat(WireCodec.decodeDecision(encoded)).isEqualTo(decision);
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void tryDecodeHeartbeat(WireFrame frame) {
     try {
       WorkerHeartbeatMessage message = WireCodec.decodeHeartbeat(frame);
-      if (message != null) {
-        assertThat(message.epoch()).isNotNegative();
-        assertThat(message.workerId()).isNotBlank();
-        assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(message))).isEqualTo(message);
-      }
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
+      assertThat(message.epoch()).isNotNegative();
+      assertThat(message.workerId()).isNotBlank();
+      assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(message))).isEqualTo(message);
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void tryDecodeHotSnapshot(WireFrame frame) {
     try {
-      HotSnapshot snapshot = WireCodec.decodeHotSnapshot(frame, ACCEPT_ALL);
-      if (snapshot != null) {
-        assertThat(snapshot.epoch()).isNotNegative();
-        assertThat(snapshot.workerId()).isNotBlank();
-        assertThat(snapshot.chunkIndex()).isNotNegative();
-        assertThat(snapshot.fenceVersion()).isNotNegative();
-        assertThat(snapshot.entries()).hasSizeLessThanOrEqualTo(ReportMessage.MAX_ENTRIES);
-        assertThat(snapshot.entries()).allSatisfy(entry -> {
-          assertThat(entry.key()).isNotBlank();
-          assertThat(entry.version()).isPositive();
-        });
-        assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(snapshot), ACCEPT_ALL)).isEqualTo(snapshot);
-      }
-      assertThat(WireCodec.decodeHotSnapshot(frame, REJECT_ALL)).isNull();
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
+      HotSnapshot snapshot = WireCodec.decodeHotSnapshot(frame);
+      assertThat(snapshot.epoch()).isNotNegative();
+      assertThat(snapshot.workerId()).isNotBlank();
+      assertThat(snapshot.chunkIndex()).isNotNegative();
+      assertThat(snapshot.fenceVersion()).isNotNegative();
+      assertThat(snapshot.entries()).hasSizeLessThanOrEqualTo(ReportMessage.MAX_ENTRIES);
+      assertThat(snapshot.entries()).allSatisfy(entry -> {
+        assertThat(entry.key()).isNotBlank();
+        assertThat(entry.version()).isPositive();
+      });
+      assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(snapshot))).isEqualTo(snapshot);
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void tryDecodeSync(WireFrame frame) {
     try {
-      WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, "fuzz-self");
+      WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, "fuzz-self");
       if (decoded instanceof WireCodec.SingleSync single) {
         assertSyncEvent(single.event());
-        WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
         if (single.originInstance() != null) {
           WireFrame reencoded = WireCodec.encodeSync(
-            route.appName(),
             single.originInstance(),
             single.originNodeId(),
             single.event().type(),
@@ -183,8 +167,8 @@ class WireCodecFuzzTest {
             single.event().version(),
             single.event().key()
           );
-          assertThat(WireCodec.decodeSync(reencoded, ACCEPT_ALL, "fuzz-self")).isEqualTo(single);
-          assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, single.originInstance())).isNull();
+          assertThat(WireCodec.decodeSync(reencoded, "fuzz-self")).isEqualTo(single);
+          assertThat(WireCodec.decodeSync(frame, single.originInstance())).isNull();
         }
       } else if (decoded instanceof WireCodec.BatchSync batch) {
         assertThat(batch.entries()).isNotEmpty().hasSizeLessThanOrEqualTo(SyncEntry.MAX_BATCH_ENTRIES);
@@ -197,7 +181,6 @@ class WireCodecFuzzTest {
           max = Math.max(max, event.version());
         }
         assertThat(batch.maxVersion()).isEqualTo(max);
-        WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
         if (batch.originInstance() != null) {
           List<SyncEntry> entries = batch
             .entries()
@@ -205,19 +188,26 @@ class WireCodecFuzzTest {
             .map(event -> new SyncEntry(Objects.requireNonNull(event.key()), event.version()))
             .toList();
           WireFrame reencoded = WireCodec.encodeSyncBatch(
-            route.appName(),
             batch.originInstance(),
             batch.originNodeId(),
             batchType,
             batch.entries().get(0).traceId(),
             entries
           );
-          assertThat(WireCodec.decodeSync(reencoded, ACCEPT_ALL, "fuzz-self")).isEqualTo(batch);
-          assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, batch.originInstance())).isNull();
+          assertThat(WireCodec.decodeSync(reencoded, "fuzz-self")).isEqualTo(batch);
+          assertThat(WireCodec.decodeSync(frame, batch.originInstance())).isNull();
         }
       }
-      assertThat(WireCodec.decodeSync(frame, REJECT_ALL, "fuzz-self")).isNull();
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
+    } catch (IllegalArgumentException ignored) {}
+  }
+
+  private static void tryDecodeSubscribe(WireFrame frame) {
+    try {
+      WireCodec.SubscribeMessage message = WireCodec.decodeSubscribe(frame);
+      assertThat(message.subscription().prefixes()).hasSizeLessThanOrEqualTo(WireCodec.MAX_SUBSCRIBE_PREFIXES);
+      WireFrame reencoded = WireCodec.encodeSubscribe(message.subscription(), message.additive());
+      assertThat(WireCodec.decodeSubscribe(reencoded)).isEqualTo(message);
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void assertSyncEvent(SyncEvent event) {
@@ -234,7 +224,9 @@ class WireCodecFuzzTest {
       List<WireFrame> inner = new ArrayList<>();
       WireCodec.decodeFrameBatch(frame, inner::add);
       assertThat(inner).isNotEmpty().hasSizeLessThanOrEqualTo(WireCodec.MAX_BATCH_FRAMES);
-      assertThat(inner).allSatisfy(item -> assertThat(item.tag()).isNotEqualTo(WireFrame.TAG_BATCH));
+      assertThat(inner).allSatisfy(item ->
+        assertThat(item.tag()).isNotIn(WireFrame.TAG_BATCH, WireFrame.TAG_SUBSCRIBE)
+      );
       WireFrame reencoded = WireCodec.encodeFrameBatch(inner.toArray(WireFrame[]::new), inner.size());
       List<WireFrame> decodedAgain = new ArrayList<>();
       WireCodec.decodeFrameBatch(reencoded, decodedAgain::add);
@@ -242,33 +234,25 @@ class WireCodecFuzzTest {
       for (int i = 0; i < inner.size(); i++) {
         assertThat(decodedAgain.get(i).bytes()).isEqualTo(inner.get(i).bytes());
       }
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void tryPeekSyncRoute(WireFrame frame) {
     try {
-      WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame);
-      assertThat(route).isNotNull();
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {}
-  }
-
-  /**
-   * Predicates short-circuit before entry decoding: a frame whose header parsed must answer
-   * {@code null} without touching malformed trailing entries, and trailing bytes must not be
-   * reported as entry-decode failures once the tenant rejects the frame.
-   */
-  private static void tryPredicateShortCircuits(WireFrame frame) {
-    assertRejectsCleanly(() -> WireCodec.decodeReport(frame, REJECT_REPORT));
-    assertRejectsCleanly(() -> WireCodec.decodeDecision(frame, REJECT_ALL));
-    assertRejectsCleanly(() -> WireCodec.decodeHotSnapshot(frame, REJECT_ALL));
+      WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame, "fuzz-peer");
+      assertThat(route.kind()).isNotNull();
+      if (route.kind() == WireCodec.RouteKind.ALL) {
+        assertThat(route.target()).isNull();
+      } else {
+        assertThat(route.target()).isNotBlank();
+      }
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void assertRejectsCleanly(Supplier<@Nullable Object> decode) {
     try {
       assertThat(decode.get()).isNull();
-    } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {
-      // Header validation or truncation rejected the frame before the predicate ran.
-    }
+    } catch (IllegalArgumentException ignored) {}
   }
 
   private static void assertReportEquals(@Nullable ReportMessage actual, ReportMessage expected) {
@@ -276,7 +260,6 @@ class WireCodecFuzzTest {
     ReportMessage nonNull = Objects.requireNonNull(actual);
     assertThat(nonNull.id()).isEqualTo(expected.id());
     assertThat(nonNull.size()).isEqualTo(expected.size());
-    assertThat(nonNull.appName()).isEqualTo(expected.appName());
     assertThat(nonNull.timestamp()).isEqualTo(expected.timestamp());
     assertThat(nonNull.targetEpoch()).isEqualTo(expected.targetEpoch());
     assertThat(nonNull.keys()).containsExactly(expected.keys());
@@ -290,6 +273,7 @@ class WireCodecFuzzTest {
     roundTripHotSnapshot(cursor);
     roundTripSingleSync(cursor);
     roundTripSyncBatch(cursor);
+    roundTripSubscribe(cursor);
     roundTripFrameBatch(cursor);
   }
 
@@ -297,7 +281,6 @@ class WireCodecFuzzTest {
     long id = cursor.nextLong();
     long timestamp = cursor.nextLong();
     long targetEpoch = cursor.nextLong();
-    String appName = normalize(cursor.nextText(MAX_TEXT_CHARS));
     int size = cursor.nextInt(MAX_REPORT_ENTRIES + 1);
     String[] keys = new String[size];
     long[] counts = new long[size];
@@ -305,15 +288,13 @@ class WireCodecFuzzTest {
       keys[i] = normalize(cursor.nextKey(MAX_TEXT_CHARS));
       counts[i] = cursor.nextLong();
     }
-    ReportMessage original = new ReportMessage(id, appName, timestamp, targetEpoch, keys, counts, size);
+    ReportMessage original = new ReportMessage(id, timestamp, targetEpoch, keys, counts, size);
 
     WireFrame encoded = WireCodec.encodeReport(original);
     ReportMessage decoded = WireCodec.decodeReport(encoded, ACCEPT_REPORT);
     assertReportEquals(decoded, original);
 
-    // The tenant gate short-circuits before entry decoding even when trailing bytes are malformed.
-    byte[] trailing = new byte[encoded.bytes().length + 1];
-    System.arraycopy(encoded.bytes(), 0, trailing, 0, encoded.bytes().length);
+    byte[] trailing = Arrays.copyOf(encoded.bytes(), encoded.bytes().length + 1);
     trailing[trailing.length - 1] = 1;
     WireFrame trailingFrame = new WireFrame(trailing);
     assertThat(WireCodec.decodeReport(trailingFrame, REJECT_REPORT)).isNull();
@@ -328,11 +309,10 @@ class WireCodecFuzzTest {
     long epoch = cursor.nextNonNegativeLong();
     String key = normalize(cursor.nextKey(MAX_TEXT_CHARS));
     String nodeId = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
-    String appName = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
     DecisionKind kind = DECISION_KINDS[cursor.nextInt(DECISION_KINDS.length)];
-    WireFrame frame = WireCodec.encodeDecision(key, kind, version, epoch, id, nodeId, appName);
+    WireFrame frame = WireCodec.encodeDecision(key, kind, version, epoch, id, nodeId);
 
-    WorkerDecision decoded = WireCodec.decodeDecision(frame, ACCEPT_ALL);
+    WorkerDecision decoded = WireCodec.decodeDecision(frame);
 
     assertThat(decoded).isEqualTo(new WorkerDecision(key, new DecisionStamp(version, nodeId, epoch, kind), id));
   }
@@ -341,17 +321,17 @@ class WireCodecFuzzTest {
     long id = cursor.nextLong();
     long epoch = cursor.nextNonNegativeLong();
     String workerId = normalize(cursor.nextKey(MAX_TEXT_CHARS));
-    String appName = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
     WorkerState state = WORKER_STATES[cursor.nextInt(WORKER_STATES.length)];
-    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, appName, state);
+    WorkerHeartbeatMessage original = new WorkerHeartbeatMessage(id, workerId, epoch, state);
 
     WireFrame encoded = WireCodec.encodeHeartbeat(original);
     assertThat(WireCodec.decodeHeartbeat(encoded)).isEqualTo(original);
 
-    // Unknown trailing state codes must always be rejected.
     byte[] badState = encoded.bytes().clone();
     badState[badState.length - 1] = (byte) (3 + cursor.nextInt(253));
-    assertThat(WireCodec.decodeHeartbeat(new WireFrame(badState))).isNull();
+    assertThatThrownBy(() -> WireCodec.decodeHeartbeat(new WireFrame(badState))).isInstanceOf(
+      IllegalArgumentException.class
+    );
   }
 
   private static void roundTripHotSnapshot(Cursor cursor) {
@@ -361,24 +341,14 @@ class WireCodecFuzzTest {
     int chunkIndex = cursor.nextInt(10_000);
     boolean lastChunk = cursor.nextBoolean();
     String workerId = normalize(cursor.nextKey(MAX_TEXT_CHARS));
-    String appName = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
     int size = cursor.nextInt(MAX_SNAPSHOT_ENTRIES + 1);
     List<HotSnapshot.Entry> entries = new ArrayList<>(size);
     for (int i = 0; i < size; i++) {
       entries.add(new HotSnapshot.Entry(normalize(cursor.nextKey(MAX_TEXT_CHARS)), cursor.nextPositiveLong()));
     }
-    HotSnapshot original = new HotSnapshot(
-      snapshotId,
-      workerId,
-      epoch,
-      fenceVersion,
-      chunkIndex,
-      lastChunk,
-      entries,
-      appName
-    );
+    HotSnapshot original = new HotSnapshot(snapshotId, workerId, epoch, fenceVersion, chunkIndex, lastChunk, entries);
 
-    assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original), ACCEPT_ALL)).isEqualTo(original);
+    assertThat(WireCodec.decodeHotSnapshot(WireCodec.encodeHotSnapshot(original))).isEqualTo(original);
   }
 
   private static void roundTripSingleSync(Cursor cursor) {
@@ -386,23 +356,27 @@ class WireCodecFuzzTest {
     long version = cursor.nextPositiveLong();
     long originNodeId = cursor.nextLong();
     String origin = normalize(cursor.nextText(MAX_TEXT_CHARS));
-    String appName = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
     SyncType type = SYNC_TYPES[cursor.nextInt(SYNC_TYPES.length)];
     String key = type == SyncType.INVALIDATE_ALL ? null : normalize(cursor.nextKey(MAX_TEXT_CHARS));
-    WireFrame frame = WireCodec.encodeSync(appName, origin, originNodeId, type, id, version, key);
+    WireFrame frame = WireCodec.encodeSync(origin, originNodeId, type, id, version, key);
 
-    assertThat(WireCodec.peekSyncRoute(frame)).isEqualTo(new WireCodec.SyncRoute(appName, origin));
-    assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, origin + "-self")).isEqualTo(
+    WireCodec.RouteKind expectedKind =
+      type == SyncType.INVALIDATE_ALL
+        ? WireCodec.RouteKind.ALL
+        : type == SyncType.INVALIDATE_PREFIX
+          ? WireCodec.RouteKind.PREFIX
+          : WireCodec.RouteKind.KEY;
+    assertThat(WireCodec.peekSyncRoute(frame, origin)).isEqualTo(new WireCodec.SyncRoute(origin, expectedKind, key));
+    assertThat(WireCodec.decodeSync(frame, origin + "-self")).isEqualTo(
       new WireCodec.SingleSync(origin, originNodeId, new SyncEvent(key, type, version, id))
     );
-    assertThat(WireCodec.decodeSync(frame, ACCEPT_ALL, origin)).isNull();
+    assertThat(WireCodec.decodeSync(frame, origin)).isNull();
   }
 
   private static void roundTripSyncBatch(Cursor cursor) {
     long id = cursor.nextLong();
     long originNodeId = cursor.nextLong();
     String origin = normalize(cursor.nextText(MAX_TEXT_CHARS));
-    String appName = normalizeNullable(cursor.nextNullableText(MAX_TEXT_CHARS));
     int size = 1 + cursor.nextInt(MAX_BATCH_ENTRIES);
     List<SyncEntry> entries = new ArrayList<>(size);
     long maxVersion = 0L;
@@ -412,10 +386,18 @@ class WireCodecFuzzTest {
       maxVersion = Math.max(maxVersion, version);
     }
     SyncType batchType = cursor.nextBoolean() ? SyncType.REFRESH : SyncType.INVALIDATE;
-    WireFrame frame = WireCodec.encodeSyncBatch(appName, origin, originNodeId, batchType, id, entries);
+    WireFrame frame = WireCodec.encodeSyncBatch(origin, originNodeId, batchType, id, entries);
 
-    assertThat(WireCodec.peekSyncRoute(frame)).isEqualTo(new WireCodec.SyncRoute(appName, origin));
-    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, ACCEPT_ALL, origin + "-self");
+    WireCodec.SyncRoute route = WireCodec.peekSyncRoute(frame, origin);
+    assertThat(route.originInstance()).isEqualTo(origin);
+    if (route.kind() == WireCodec.RouteKind.PREFIX) {
+      String prefix = Objects.requireNonNull(route.target());
+      assertThat(entries).allSatisfy(entry -> assertThat(entry.key()).startsWith(prefix));
+    } else {
+      assertThat(route.kind()).isEqualTo(WireCodec.RouteKind.ALL);
+    }
+
+    WireCodec.DecodedSync decoded = WireCodec.decodeSync(frame, origin + "-self");
     assertThat(decoded).isInstanceOf(WireCodec.BatchSync.class);
     WireCodec.BatchSync batch = (WireCodec.BatchSync) Objects.requireNonNull(decoded);
     assertThat(batch.originInstance()).isEqualTo(origin);
@@ -429,13 +411,31 @@ class WireCodecFuzzTest {
     );
   }
 
+  private static void roundTripSubscribe(Cursor cursor) {
+    boolean wildcard = cursor.nextBoolean();
+    boolean additive = cursor.nextBoolean();
+    PrefixSubscription sub;
+    if (wildcard) {
+      sub = PrefixSubscription.WILDCARD;
+    } else {
+      int count = cursor.nextInt(8);
+      String[] prefixes = new String[count];
+      for (int i = 0; i < count; i++) {
+        prefixes[i] = normalize(cursor.nextKey(MAX_TEXT_CHARS));
+      }
+      sub = count == 0 ? PrefixSubscription.NONE : PrefixSubscription.ofLiterals(prefixes);
+    }
+    WireFrame frame = WireCodec.encodeSubscribe(sub, additive);
+    assertThat(WireCodec.decodeSubscribe(frame)).isEqualTo(new WireCodec.SubscribeMessage(sub, additive));
+  }
+
   private static void roundTripFrameBatch(Cursor cursor) {
     int count = 1 + cursor.nextInt(4);
     WireFrame[] frames = new WireFrame[count];
     for (int i = 0; i < count; i++) {
       String workerId = normalize(cursor.nextKey(MAX_TEXT_CHARS));
       frames[i] = WireCodec.encodeHeartbeat(
-        new WorkerHeartbeatMessage(cursor.nextLong(), workerId, cursor.nextNonNegativeLong(), null)
+        new WorkerHeartbeatMessage(cursor.nextLong(), workerId, cursor.nextNonNegativeLong())
       );
     }
     WireFrame bundle = WireCodec.encodeFrameBatch(frames, count);
@@ -447,7 +447,6 @@ class WireCodecFuzzTest {
     }
   }
 
-  /** Matches {@link ByteWriter}'s lossy replacement of unpaired surrogates with {@code '?'}. */
   private static String normalize(String value) {
     StringBuilder out = null;
     int length = value.length();
@@ -479,10 +478,6 @@ class WireCodecFuzzTest {
     return value == null ? null : normalize(value);
   }
 
-  /**
-   * Deterministic reader over raw fuzz bytes so structured round-trips reuse the exact bytes
-   * without consuming bytes from the front or end of raw binary seeds.
-   */
   private static final class Cursor {
 
     private int pos;
@@ -540,7 +535,6 @@ class WireCodecFuzzTest {
       for (int i = 0; i < length; i++) {
         int pick = Byte.toUnsignedInt(nextByte());
         if (pick < 0x20) {
-          // NUL and the other C0 control characters.
           out.append((char) pick);
         } else if (pick < 0x50) {
           out.append((char) (0x20 + (pick - 0x20)));
@@ -551,10 +545,8 @@ class WireCodecFuzzTest {
         } else if (pick < 0xE0) {
           out.appendCodePoint(0x1F600 + (pick - 0xB0));
         } else if (pick < 0xF0) {
-          // Deliberately emit an unpaired high surrogate.
           out.append((char) (0xD800 + (pick - 0xE0)));
         } else if (pick < 0xF8) {
-          // Deliberately emit an unpaired low surrogate.
           out.append((char) (0xDC00 + (pick - 0xF0)));
         } else {
           out.append('\n');

@@ -121,36 +121,41 @@ incarnation. That is also why `ReportMessage.targetEpoch` is still checked on th
 
 ### Framing, backpressure and session lifecycle
 
-**A frame is one pre-encoded array whose first byte is its plane tag.** The plane that owns a
-message encodes it in one pass — `[tag][appName][fields…]`, fixed-width big-endian numbers, varint
-lengths, UTF-8 strings — and the transport moves the array without reading anything but the tag. No
-protobuf, no compiler, no JSON and no header vocabulary; three Jackson `ObjectMapper`s and the
-escaping of `\u0000` cache keys are gone with the JSON bodies. One array is also what makes a
-broadcast cheap: the Worker encodes a decision once and `SessionRegistry` offers that same instance
-to every session of the tenant, with no per-session copy, re-encode or head-plus-payload merge. The
-downlink handshake is the one message the transport reads instead of forwarding: `Hello` carries the
-tenant and the instance id — together the session key — and nothing else, because a handshake field
-neither side reads is a second contract nobody checks. The uplink names the same two values in its
-call metadata rather than in a message, because it has no session to name and its gate has to run
-before the first frame is granted (see [Discovery, reconnects and wire bounds](#discovery-reconnects-and-wire-bounds)). The
-gRPC service name carries a `v8` segment, so a mixed-version peer fails with `UNIMPLEMENTED` instead
-of feeding its frames to a decoder that reads a different layout, or to an endpoint that expects the
-uplink handshake. The segmentation is deliberate: v8 added `TAG_BATCH` on the downlink, and an old
-App that does not know tag 6 would silently drop a batched burst instead of reconnecting, so the
-service name moved with the batch feature. Owner: `WireFrame`, `WireCodec`, `TransportMethods`,
+**A frame is one pre-encoded array whose first byte is its plane tag (`v9`).** The plane that owns a
+message encodes it in one pass — `[tag][fields…]`, fixed-width big-endian numbers, varint lengths,
+UTF-8 strings — and the transport routes it without decoding full payloads. No protobuf, no
+compiler, no JSON and no header vocabulary; three Jackson `ObjectMapper`s and the escaping of
+`\u0000` cache keys are gone with the JSON bodies. Both streams authenticate tenant, pool group, and
+instance identity once at `startCall` via call metadata (`x-zeta-app-name-bin`, `x-zeta-group-bin`,
+`x-zeta-instance-id-bin`, and optional `x-zeta-auth`), so `v9` carries no per-frame `appName`. The
+`DOWNLINK` RPC signature is `SERVER_STREAMING<WireFrame, WireFrame>`: its request carries
+`WireFrame(TAG_SUBSCRIBE = 7)` (`flags`: bit 0 `WILDCARD`, bit 1 `ADDITIVE`; bits 2..7 must be `0`;
+max `4_096` prefixes; `TransportMethods.Empty` is removed), giving the Worker the App's exact
+subscription before `openIfAccepting` and `TAG_HOT_SNAPSHOT` (eliminating the connect-time snapshot
+race and extra round-trip). `UPLINK` (`CLIENT_STREAMING<WireFrame, Ack>`) carries `TAG_REPORT (1)`,
+`TAG_SYNC (2)`, and live additive `TAG_SUBSCRIBE (7)`. `TransportMethods.SERVICE` carries a `v9`
+segment (`io.github.hyshmily.zeta.transport.v9.Transport`), so mixed-version peers fail fast with
+`UNIMPLEMENTED` instead of mis-decoding frames. Owner: `WireFrame`, `WireCodec`, `TransportMethods`,
 `SessionRegistry`.
 
 **A batch is a fully validated frame, never nested and never half-decoded.** `TAG_BATCH = 6`
-wraps up to `MAX_BATCH_FRAMES = 128` non-batch frames with layout
-`[TAG_BATCH][count:varint]([len:varint][frameBytes])*count`. `WireCodec.decodeFrameBatch`
-validates the whole bundle before invoking its consumer for any inner frame — packing each entry's
-validated offset and length into a single `long[]` span array rather than two parallel `int[]`
-arrays — checking tag, count bounds, each entry's positive length and bounds, the non-nesting rule
-(`TAG_BATCH` inside `TAG_BATCH` is refused), and exact payload consumption (no trailing bytes). A
-malformed bundle therefore yields no partial delivery. `ByteReader.readVarInt` and `readVarLong`
-inline the common single-byte non-negative fast path (`first >= 0`) ahead of the multi-byte loop.
-`frame-batch.hex` is the golden vector for the encoding. Owner: `WireFrame`, `WireCodec`,
-`ByteReader`.
+(`TAG_COUNT = 8` with `TAG_SUBSCRIBE = 7`) wraps up to `MAX_BATCH_FRAMES = 128` non-batch,
+non-subscribe frames with layout `[TAG_BATCH][count:varint]([len:varint][frameBytes])*count`.
+`encodeFrameBatch` and `decodeFrameBatch` forbid both `TAG_BATCH` and `TAG_SUBSCRIBE`.
+`WireCodec.decodeFrameBatch` validates the whole bundle before invoking its consumer for any inner
+frame — packing each entry's validated offset and length into a single `long[]` span array rather
+than two parallel `int[]` arrays — checking tag, count bounds, each entry's positive length and
+bounds, the non-nesting rule, and exact payload consumption (no trailing bytes). All `WireCodec`
+decoders throw `IllegalArgumentException` on structural, tag, flag, count, truncation, or
+trailing-byte corruption (semantic filters such as `ReportGate` returning `false` or self-origin
+`decodeSync` return `null`; `decodeHotSnapshot` and `decodeBatch` skip individual invalid entries
+while still throwing on frame-structure errors). Both `GrpcAppLinks.onFrame` and
+`DownlinkDispatcher.accept` catch `IllegalArgumentException` around `WireCodec.decodeHeartbeat` so
+one corrupt heartbeat inside a `TAG_BATCH` cannot abort valid frames behind it.
+`ByteReader.readVarInt` and `readVarLong` inline the common single-byte non-negative fast path
+(`first >= 0`) ahead of the multi-byte loop. `frame-batch.hex` is the golden vector for the
+encoding. Owner: `WireFrame`, `WireCodec`, `ByteReader`, `GrpcAppLinks`,
+`ZetaGrpcTransportAutoConfiguration`.
 
 **Measured layout (`WireFrame`).** Windows 11 (`10.0.29728`, `AMD64`), JDK `21.0.11+9-LTS-211` (HotSpot 64-bit, mixed mode, sharing; default VM flags aside from explicit oops mode), JOL 0.17 `ObjectLayoutAudit` over `benchmark/target/benchmarks.jar`:
 
@@ -215,32 +220,226 @@ healthy connection that received no decision. Closing a displaced session also r
 `registryLock`: its gRPC cancel callback re-enters the registry, and a callback under the index lock
 is a lock-order inversion against the open that holds it while publishing. Owner: `SessionRegistry`.
 
-**The fan-out walks a published array per shard.** `broadcast` is the Worker's hottest path.
-In the inline registry it iterates one `Session[]`; in sharded mode each `FanoutShard` publishes
-its own `Session[]` under `registryLock` only when a session opens or closes, and the shard's
-single drainer walks that array. Neither path allocates a view object, iterator or empty bin per
-frame, and `size()` reads the cached counter instead of walking shards. A `ConcurrentHashMap` view
-cost an iterator per frame and could not be swept safely at shutdown — a bin whose head was still a
-`compute` reservation was skipped, which is why `open` had to complete such a session itself. The
-array removes both: the index is only ever read as a snapshot, and the close path swaps in a shorter
-one. Owner: `SessionRegistry`, `SessionRegistry.FanoutShard`.
+**The fan-out routes through a published, immutable snapshot.** `SessionRegistry` groups sessions
+by canonical `PrefixSubscription` into `SubscriptionBucket`s and publishes an immutable
+`RoutingSnapshot` (wildcard bucket, compressed Radix prefix trie with bucket lists, all-bucket
+array, and stats) under `registryLock` on every open, close, or subscription move; readers
+(`sendKey`, `sendPrefix`, `hasSubscriberFor`) walk that snapshot without taking the registry lock.
+Each `Session` is pinned to a permanent `DeliveryShard` (`hash(instanceId) & (S - 1)`) whose single
+drainer walks per-shard session slices, so no per-frame view object, iterator, or empty bin is
+allocated. Registration publishes the session into `sessionsByInstance` only after its bucket and
+the routing snapshot are in place, so a reader that sees the session also sees its subscription.
+Owner: `SessionRegistry`, `SessionRegistry.RoutingSnapshot`, `SessionRegistry.DeliveryShard`.
 
-**Sharded asynchronous fan-out bounds a stalled shard, not the whole broadcast.** `SessionRegistry`
-keeps a no-arg constructor over the flat index for deterministic unit tests, and adds a sharded
-mode used by `GrpcWorkerServer`: sessions hash by `Hashes.mix64(instanceId)` into a power-of-two
-shard count (`2^k`, capped at 16 and scaled from available processors). Every shard owns an
-independent bounded control queue (`SHARD_CONTROL_CAPACITY = 4096` frames), sync queue
-(`SHARD_SYNC_CAPACITY = 4096`, `SHARD_SYNC_BYTE_CAPACITY = 16 MiB`) and a single drainer token.
-A burst of consecutive broadcast frames is encoded once per shard into one shared `TAG_BATCH`
-frame (at most `FANOUT_BATCH_FRAMES = 32` inner frames and `maxBatchBytes`, capped at 64 KiB by
-`GrpcWorkerServer`), while a low-QPS single frame keeps its original encoding with no batch
-wrapper. Targeted sends, excluded-instance sends and already-batched frames are not nested into a
-new bundle. A sync batch still passes through `Session.offer(frame, true)` so `syncPending` keeps
-enforcing the per-session byte budget. `SessionRegistry.drainPending(timeoutMs)` waits for shard
-queues to drain via `FanoutShard.awaitPending(deadline)`, which `GrpcWorkerServer.close()` calls (1000 ms budget) before completing
-downlink streams, so COOL decisions queued just before shutdown still reach connected peers; the
-redundant `Session.drain` branch was removed. Owner: `SessionRegistry`, `SessionRegistry.FanoutShard`,
-`GrpcWorkerServer`.
+**Two-stage `SubscriptionBucket -> DeliveryShard` pipeline, Radix Prefix Trie, and `batch-linger` micro-batcher.**
+`SessionRegistry` uses one unified architecture (zero-arg `new SessionRegistry()` uses `S = 1`,
+`batchLingerMillis = 0`, inline fan-out, and `lingerScheduler = null`, keeping unit and Lincheck
+tests thread-free and deterministic; `GrpcWorkerServer` uses `S = highestOneBit(clamp(cores, 2, 16))`).
+
+- **Immutable `RoutingSnapshot` (lock-free, zero-alloc reads):** Rebuilt under `registryLock` on
+  open, close, or `TAG_SUBSCRIBE` update. Holds `SubscriptionBucket[] allBuckets` (dense
+  `bucketId`), `@Nullable SubscriptionBucket wildcardBucket`, and a compressed `RadixNode prefixTrie`
+  mapping each subscribed prefix to matching `SubscriptionBucket[]`. `sendKey` visits
+  `wildcardBucket` plus ancestor nodes along `key` with zero deduplication needed (every bucket's
+  `PrefixSubscription` is sorted and prefix-free, so no bucket appears on two ancestors of one key).
+  `sendPrefix` handles two-way overlap for `INVALIDATE_PREFIX` and LCP-routed sync batches —
+  including mid-edge matches (query `"orders:"` hitting edge `"orders:v1:"` collects the whole
+  `"orders:v1:"` subtree) — deduplicating buckets with a stack `long seenMask` when
+  `allBuckets.length <= 64` (`BitSet` fallback above 64).
+- **`SubscriptionBucket` linger micro-batching (1 encode per bucket):** One bucket exists per
+  canonical `PrefixSubscription`, holding `Session[][] sessionsByShard` (length `S`), `totalSessions`,
+  small lazy-sized `controlQueue` (`cap = 4_096`, init `4`), `syncQueue` (`cap = 4_096`, `16 MiB`,
+  init `4`), and `int immediateControlCount`. State machine (`@GuardedBy("this")`): `IDLE`,
+  `LINGERING` (monotonic `lingerGen`), and `DRAINING`. `TAG_DECISION` and `TAG_SYNC` linger up to
+  `zeta.transport.batch-linger` (default `2ms`, valid `[0ms, 100ms]`, Worker-only) unless queue
+  reaches `32` frames or `64 KiB` (`maxBatchBytes`), eliminating the `0ms`-drain `AvgBatch ≈ 1.0–2.9`
+  starvation measured in the P0 baseline below. `TAG_HEARTBEAT`, `TAG_HOT_SNAPSHOT`, direct
+  single-session sends, and `batchLingerMillis == 0` expedite immediately (`lingerGen++`). Stale
+  linger timers check `lingerArmed && gen == lingerGen` and exit without `Future.cancel()`
+  contention. `GrpcWorkerServer.start()` creates the single daemon `zeta-grpc-linger` scheduler
+  (`setRemoveOnCancelPolicy(true)`) only when `batchLingerMillis > 0`, tears it down on start failure,
+  and calls `shutdownNow()` in `close()` after `closeAll()`.
+- **Permanent `DeliveryShard`s & strict lock order:** Every `Session` is pinned to
+  `shardIndex = (int) (Hashes.mix64(instanceId) & shardMask)` for its full lifetime (invariant
+  across `moveSession`). Lock order is strictly `registryLock -> bucketLock (at most 1) ->
+shardLock`; `sessionLock` (`synchronized (session)`) is never acquired inside any of them.
+  `SubscriptionBucket.drainOneBatch()` pops `[F1..Fk]`, encodes `TAG_BATCH` **once**, and enqueues
+  `ShardDispatch(out, sessionsByShard[s], s == exShard ? exclude : null, weight, sync)` into each
+  non-empty `DeliveryShard[s]` while holding `bucketLock`, then wakes shards outside locks. Direct
+  single-session `SessionTarget.send(frame)` (`HotSnapshot` chunks) bypasses `SubscriptionBucket`
+  straight into `shards[session.shardIndex]`'s control queue, preventing chunk splitting across
+  `moveSession` and `fromBucket` eviction races. Mixed-origin sync batches with
+  `totalSessions > 4` (`EXACT_EXCLUDE_THRESHOLD`) encode one shared `TAG_BATCH` with
+  `exclude = null` (dropping self-origin in `WireCodec.decodeSync`); `<= 4` dispatch per-frame for
+  exact wire exclusion.
+- **Atomic `moveSession` carryover:** Under `registryLock`, lock `fromBucket`, remove `session` and
+  rebuild `sessionsByShard[s]`, extract remaining queued frames (filtering
+  `exclude != session.instanceId()`) into `shards[s]` as `ShardDispatch.direct(..., session)`, and
+  evict + `closeQueue()` if `fromBucket` is empty; then lock `toBucket` and add `session`, rebuild
+  `RoutingSnapshot`, unlock, and wake `shards[s]`. Result: every `session.offer()` is serialized by
+  one `DeliveryShard[s]` with strict FIFO `(pre-move) < (carryover) < (post-move)`. Drops at bucket
+  enqueue, shard enqueue, or `session.offer` all charge `dropped.addAndGet((long) weight * missed)`.
+- **`Session.drain(budget)` backlog coalescing:** When draining a recovering session's backlog,
+  coalesces up to `32` consecutive non-`TAG_BATCH` batchable frames (within `maxBatchBytes`) into one
+  `TAG_BATCH`, allocating the scratch `WireFrame[]` buffer locally only when `queue.size() > 1` so
+  idle sessions retain the P0 `~13.3 KiB/conn` heap footprint. `drainPending(timeoutMs)` expedites
+  every lingering bucket, awaits snapshotted buckets, then awaits all `DeliveryShard`s up to
+  `deadline`, restoring interrupt state so graceful shutdown strands zero frames.
+  Owner: `SessionRegistry`, `GrpcWorkerServer`, `TransportProperties`, `TransportTuning`.
+
+#### Measured P0 Baseline & Downlink Bottleneck Attribution (Rule 15)
+
+Pre-P1 single-Worker real-socket fan-out baseline (`WorkerFanoutStressHarness`, `0ms` drain
+linger, no prefix filtering, `P=10` uniform prefix subscribers, `Waste% = 90.0%` cluster-wide):
+
+- **Environment:** `Intel(R) Core(TM) Ultra 9 285H` (16 cores / 16 logical), `31.4 GiB` RAM,
+  Windows 11 `10.0.29728 (amd64)`, `OpenJDK 64-Bit Server VM 26+35-2893` (`JAVA_HOME=D:\Java\jdk-26`),
+  Maven `3.9.14`; Worker `-Xmx1g -XX:+UseG1GC`, Client `-Xmx2g -XX:+UseG1GC`,
+  `maxFrame=8388608B`, `outboundCap=256`, `syncQueueBytes=1048576B`, `flowControlWindow=262144B`,
+  `keepAlive=30000ms`, `warmup=1000ms`, `duration=2000ms`, `tailWait=1000ms`, `idle=2000ms`,
+  `clientPrefetch=4096`.
+- **Reproduce:**
+  `java -cp benchmark/target/benchmarks.jar io.github.hyshmily.zeta.benchmark.WorkerFanoutStressHarness --suite all --worker-xmx 1g --client-xmx 2g --gc G1GC --warmup-ms 1000 --duration-ms 2000 --tail-wait-ms 1000 --idle-ms 2000 --idle-n 100,500,1000,2000 --decision-n 50,200,500,1000,2000 --decision-m 100,500,1000,5000,10000 --sync-n 200,500,1000,2000 --sync-m 500,1000,5000,10000`
+
+_Idle connection scaling (`M = 0`):_
+
+|    N | Connect ms | Live | Heap Used (MiB) | Heap Comm (MiB) | Threads | CPU Cores |
+| ---: | ---------: | ---: | --------------: | --------------: | ------: | --------: |
+|  100 |        732 |  100 |            12.8 |            20.0 |      73 |      0.02 |
+|  500 |        260 |  500 |            20.3 |            63.0 |      73 |      0.00 |
+| 1000 |        312 | 1000 |            32.3 |            63.0 |      73 |      0.01 |
+| 2000 |        635 | 2000 |            37.5 |            63.0 |      73 |      0.00 |
+
+_(Connection count is not the bottleneck: 2,000 idle streams hold `~13.3 KiB/conn` marginal heap and `0.00` cores.)_
+
+_Active decision broadcast matrix (`HOT/COOL` 50/50, 1 emitter, selected saturation/collapse sweep):_
+
+|    N | Target M | Deliv/s | Deliv% | Outer/s | AvgBatch |     Drop | Lat p50/p99 (us) | W-CPU (fanout/drain/netty) | W-Alloc MiB/s |
+| ---: | -------: | ------: | -----: | ------: | -------: | -------: | ---------------: | -------------------------- | ------------: |
+|   50 |     1000 |   49975 | 100.0% |   40506 |     1.23 |        0 |          295/721 | 2.72 (0.34/0.00/2.31)      |          36.8 |
+|   50 |     5000 |  249875 | 100.0% |  188703 |     1.32 |        0 |         246/1442 | 9.61 (1.21/0.00/7.96)      |         170.3 |
+|  200 |     1000 |  199900 | 100.0% |  139291 |     1.44 |        0 |         721/1966 | 7.01 (0.65/0.00/6.30)      |         122.7 |
+|  200 |     5000 |  999401 |  99.9% |  215910 |     4.63 |        0 |       1180/62915 | 9.81 (0.69/0.00/8.09)      |         191.8 |
+|  500 |      500 |  249767 |  99.9% |  219073 |     1.14 |        0 |       1966/18874 | 9.12 (0.50/0.00/8.59)      |         191.0 |
+|  500 |     1000 |  499270 |  99.9% |  248902 |     2.01 |        0 |       1966/23069 | 9.38 (0.37/0.00/8.97)      |         216.2 |
+|  500 |     5000 | 2493514 |  99.7% |  563231 |     4.43 |        0 |       2884/27263 | 8.95 (0.58/0.00/7.97)      |         447.9 |
+|  500 |    10000 | 4910101 |  98.2% |  697802 |     7.04 |    13324 |      5767/218104 | 8.35 (0.61/0.13/7.10)      |         544.9 |
+| 1000 |      500 |  498385 |  99.7% |  302589 |     1.65 |        0 |       4719/46137 | 8.53 (0.43/0.00/8.08)      |         255.9 |
+| 1000 |     5000 | 4971616 |  99.4% |  495072 |    10.04 |        0 |      5767/150995 | 8.46 (0.45/0.05/7.77)      |         397.3 |
+| 1000 |    10000 | 6872544 |  68.7% | 1319092 |     5.21 |  4746631 |    184549/436208 | 8.39 (0.55/0.72/6.13)      |        1002.1 |
+| 2000 |      100 |  199249 |  99.6% |  193698 |     1.03 |        0 |       7864/54526 | 8.29 (0.50/0.00/7.78)      |         168.7 |
+| 2000 |     5000 | 6891461 |  68.9% | 1183783 |     5.82 |  4341629 |   301990/1006633 | 8.43 (0.47/0.63/6.16)      |         907.6 |
+| 2000 |    10000 | 8613052 |  43.1% | 1197299 |     7.19 | 21018495 |   503316/1006633 | 8.96 (0.54/0.83/6.29)      |         890.3 |
+
+_Key ablations (`sync` exclude spread, slow consumers, prefix skew):_
+
+| Case                                 |    N |    M | Deliv/s | Deliv% | Outer/s | AvgBatch |  Drop | Lat p50/p99 (us) | W-CPU (fanout/drain/netty) | W-Alloc MiB/s |
+| ------------------------------------ | ---: | ---: | ------: | -----: | ------: | -------: | ----: | ---------------: | -------------------------- | ------------: |
+| `sync(ex=null, e=1)`                 | 1000 | 5000 | 4850668 |  97.0% |  575932 |     8.42 |    11 |     15729/251658 | 8.12 (0.61/0.02/5.84)      |         446.1 |
+| `sync(ex=1, e=1)`                    | 1000 | 5000 | 4845124 |  96.9% |  964279 |     5.02 | 79191 |     11534/369099 | 8.75 (1.10/0.06/7.09)      |         726.0 |
+| `sync(ex=1000, e=1)`                 | 1000 | 5000 | 4838305 |  96.8% |  768593 |     6.30 | 17608 |      7864/301990 | 8.81 (0.59/0.09/7.81)      |         595.5 |
+| `sync(ex=1000, e=4)`                 | 1000 | 5000 | 4961029 |  99.2% |  656051 |     7.56 |     0 |      5767/125829 | 8.68 (0.62/0.02/7.99)      |         519.4 |
+| `slow=0` (decision)                  |  500 | 2000 |  998266 |  99.8% |  208204 |     4.79 |     0 |       2359/37749 | 8.39 (0.49/0.00/7.50)      |         179.1 |
+| `slow=5` (HTTP/2 window closed on 5) |  500 | 2000 |  988586 |  98.9% |  199038 |     4.97 |   453 |       2884/23069 | 8.47 (0.57/0.00/7.15)      |         173.1 |
+| `skew=uniform` (`P=10`)              |  500 | 5000 | 2494287 |  99.8% |  268780 |     9.28 |     0 |      4719/125829 | 8.09 (0.71/0.01/5.81)      |         221.8 |
+| `skew=hotprefix50` (`P=10`)          |  500 | 5000 | 2494423 |  99.8% |  407970 |     6.11 |  1604 |      2359/150995 | 9.22 (0.59/0.01/8.29)      |         334.5 |
+
+- **JFR root-cause at saturation knee (`N=500, M=2000`, 5s profile; `998,903 ev/s`, `Outer/s=218,213`, `AvgBatch=4.58`, `W-CPU=9.00 cores`, `netty=7.98`, `fanout=0.49`, `W-Alloc=187.2 MiB/s`):** `NettyServerStream$Sink.writeFrame` (`13.00%`), `LockSupport.unpark` (`6.60%`), `SessionRegistry$Session.write` (`6.40%`), `ConcurrentLinkedQueue.offer` (`4.40%`), `WEPollSelectorImpl.wakeup` (`3.60%`). All frame + `TAG_BATCH` encoding (`ByteWriter.<init>`) is only `1.76%` of allocation.
+- **Knees:** CPU/latency saturation (`~8.4–9.8` core wall, `p99` jumps from `<5ms` to `19–63ms`) hits at `N=50 @ M≈3–4k`, `N=200 @ M≈1–2k`, `N=500/1000 @ M≈300–500`, `N=2000 @ M<100`; drop collapse hits at `N=500 @ M=10k`, `N=1000 @ M=5k–10k`, `N=2000 @ M=5k`. Doubling `AvgBatch` (`N=1000, M=5000` `AvgBatch=10.04` vs `N=500, M=5000` `AvgBatch=4.43`) delivered 2× events with less CPU (`8.46` vs `8.95`) and less allocation (`397.3` vs `447.9 MiB/s`), confirming linger micro-batching plus prefix routing as the dominant levers.
+
+#### Measured Post-P1 Verification (Rule 15)
+
+Measured with the same harness, machine, and JDK as the P0 baseline above (`--warmup-ms 1000
+--duration-ms 2000 --tail-wait-ms 1000 --prefixes 10 --worker-xmx 1g --client-xmx 2g --gc G1GC`):
+
+- **Wildcard** (`--subscriptions wildcard --batch-linger-ms 2`):
+  `java -cp benchmark/target/benchmarks.jar io.github.hyshmily.zeta.benchmark.WorkerFanoutStressHarness --suite decision --subscriptions wildcard --batch-linger-ms 2 --prefixes 10 --decision-n 500,1000,2000 --decision-m 100,300,500,1000,5000`
+- **P=10 prefix-scoped** (`--subscriptions prefix --batch-linger-ms 2`, each App subscribes to
+  `svc{i % 10}:` and the Worker emits through `sendKey`, the production `WorkerBroadcaster` path):
+  same command with `--subscriptions prefix` and `--decision-m 100,300,500,1000,5000,10000`.
+  `Deliv%` is relative to `N * M`: the `~10%` rows mean every targeted subscriber received the
+  frame (`Waste% = 0.0%`, versus `90.0%` for wildcard).
+
+_Wildcard post-P1 decision broadcast (`batchLinger = 2ms`, HOT/COOL 50/50, 1 emitter):_
+
+|    N |    M |   Deliv/s | Deliv% | Outer/s | AvgBatch | Drop | Lat p50/p99 (us) | W-CPU cores (fanout/drain/netty) | W-Alloc MiB/s |
+| ---: | ---: | --------: | -----: | ------: | -------: | ---: | ---------------: | -------------------------------- | ------------: |
+|  500 |  100 |    49,975 | 100.0% |  49,975 |     1.00 |    0 |        4719/6816 | 2.33 (0.19/0.00/2.01)            |          43.6 |
+|  500 |  300 |   149,663 |  99.8% |  81,232 |     1.84 |    0 |        4719/6816 | 3.56 (0.18/0.00/3.30)            |          71.0 |
+|  500 |  500 |   249,706 |  99.9% |  93,103 |     2.68 |    0 |        4719/9437 | 3.86 (0.29/0.00/3.44)            |          81.1 |
+|  500 | 1000 |   498,458 |  99.7% |  88,656 |     5.62 |    0 |        3932/6816 | 3.82 (0.29/0.00/3.42)            |          77.5 |
+|  500 | 5000 | 2,494,852 |  99.8% | 135,453 |    18.42 |    0 |        3408/6816 | 5.74 (0.31/0.00/4.77)            |         118.9 |
+| 1000 |  100 |   100,000 | 100.0% | 100,000 |     1.00 |    0 |        5767/9437 | 5.23 (0.52/0.00/4.67)            |          87.0 |
+| 1000 |  300 |   298,495 |  99.5% | 144,500 |     2.07 |    0 |       5767/11534 | 7.72 (0.49/0.00/7.17)            |         125.7 |
+| 1000 |  500 |   498,201 |  99.6% | 144,094 |     3.46 |    0 |       6816/18874 | 7.41 (0.51/0.00/6.43)            |         125.0 |
+| 1000 | 1000 |   996,564 |  99.7% | 165,755 |     6.01 |    0 |       5767/15729 | 7.96 (0.47/0.00/7.43)            |         143.8 |
+| 1000 | 5000 | 4,966,139 |  99.3% | 208,901 |    23.77 |    0 |       6816/27263 | 7.82 (0.47/0.00/6.83)            |         181.5 |
+| 2000 |  100 |   198,750 |  99.4% | 182,798 |     1.09 |    0 |      13631/46137 | 6.64 (0.35/0.00/6.24)            |         157.4 |
+| 2000 |  300 |   592,717 |  98.8% | 232,620 |     2.55 |    0 |      18874/75497 | 6.82 (0.40/0.00/6.36)            |         191.6 |
+| 2000 |  500 |   983,972 |  98.4% | 224,346 |     4.39 |    0 |      23069/75497 | 4.51 (0.35/0.00/4.07)            |         181.8 |
+| 2000 | 1000 | 1,959,134 |  98.0% | 230,989 |     8.48 |    0 |      18874/75497 | 5.87 (0.34/0.00/5.47)            |         191.7 |
+| 2000 | 5000 | 9,573,986 |  95.7% | 374,226 |    25.58 |    0 |     23069/109052 | 5.68 (0.60/0.05/4.70)            |         297.3 |
+
+_P=10 prefix-scoped post-P1 decision broadcast (`batchLinger = 2ms`, HOT/COOL 50/50, 1 emitter):_
+
+|    N |     M |   Deliv/s | Deliv% | Outer/s | AvgBatch | Drop | Lat p50/p99 (us) | W-CPU cores (fanout/drain/netty) | W-Alloc MiB/s |
+| ---: | ----: | --------: | -----: | ------: | -------: | ---: | ---------------: | -------------------------------- | ------------: |
+|  500 |   100 |     5,000 |  10.0% |   5,000 |     1.00 |    0 |        3408/4719 | 0.58 (0.05/0.00/0.35)            |           4.7 |
+|  500 |   300 |    14,993 |  10.0% |  14,668 |     1.02 |    0 |        2884/4719 | 1.12 (0.21/0.00/0.84)            |          13.3 |
+|  500 |   500 |    24,963 |  10.0% |  22,964 |     1.09 |    0 |        2884/3932 | 1.83 (0.22/0.00/1.41)            |          20.8 |
+|  500 |  1000 |    49,950 |  10.0% |  40,180 |     1.24 |    0 |        2884/3932 | 2.93 (0.36/0.00/2.51)            |          36.2 |
+|  500 |  5000 |   249,675 |  10.0% |  97,976 |     2.55 |    0 |        2884/4719 | 5.55 (0.58/0.00/4.45)            |          87.9 |
+|  500 | 10000 |   499,150 |  10.0% | 119,715 |     4.17 |    0 |        2884/5767 | 7.32 (0.69/0.00/6.24)            |         107.9 |
+| 1000 |   100 |     9,920 |   9.9% |   9,073 |     1.09 |    0 |      15729/18874 | 0.87 (0.12/0.00/0.73)            |           8.1 |
+| 1000 |   300 |    29,736 |   9.9% |  19,423 |     1.53 |    0 |      15729/18874 | 1.90 (0.13/0.00/1.70)            |          17.2 |
+| 1000 |   500 |    49,627 |   9.9% |  25,933 |     1.91 |    0 |      15729/18874 | 2.11 (0.12/0.00/1.93)            |          23.0 |
+| 1000 |  1000 |    98,918 |   9.9% |  36,365 |     2.72 |    0 |      15729/23069 | 1.55 (0.15/0.00/1.37)            |          32.2 |
+| 1000 |  5000 |   497,450 |   9.9% |  71,150 |     6.99 |    0 |      11534/18874 | 4.57 (0.20/0.00/3.65)            |          63.3 |
+| 1000 | 10000 |   996,289 |  10.0% |  66,026 |    15.09 |    0 |      11534/18874 | 3.64 (0.13/0.00/2.78)            |          59.9 |
+| 2000 |   100 |    19,890 |   9.9% |  18,191 |     1.09 |    0 |      15729/18874 | 1.46 (0.18/0.00/1.23)            |          16.0 |
+| 2000 |   300 |    59,581 |   9.9% |  40,319 |     1.48 |    0 |      18874/23069 | 1.77 (0.17/0.00/1.58)            |          35.3 |
+| 2000 |   500 |    99,180 |   9.9% |  51,777 |     1.92 |    0 |      18874/23069 | 2.21 (0.12/0.00/2.01)            |          45.4 |
+| 2000 |  1000 |   198,147 |   9.9% |  66,724 |     2.97 |    0 |      18874/23069 | 2.40 (0.05/0.00/2.30)            |          58.5 |
+| 2000 |  5000 |   990,255 |   9.9% | 128,836 |     7.69 |    0 |      13631/27263 | 6.34 (0.26/0.00/5.45)            |         113.3 |
+| 2000 | 10000 | 1,985,800 |   9.9% | 130,400 |    15.23 |    0 |      15729/31457 | 6.14 (0.22/0.00/5.07)            |         115.8 |
+
+- **What changed versus P0:** at the `N=1000, M=5000` workload, `Outer/s` fell from `495,072` to
+  `208,901`, `AvgBatch` rose from `10.04` to `23.77`, `Drop` fell to `0` (P0 had `27,881` tail
+  frames) and `W-Alloc` halved from `397.3` to `181.5 MiB/s`; `N=500, M=500` dropped from `9.12`
+  cores and `19 ms` p99 to `3.86` cores and `9.4 ms` p99 at the same `N, M`. With real `P=10`
+  prefix subscriptions, `N=1000, M=10000` now delivers `996k` intended events/s at `3.64` cores and
+  `0` drops (P0 wildcard needed `8.39` cores for `6.87M` deliveries with `4,746,631` drops).
+- **Linger sweep (`0ms` / `1ms` / `2ms` / `5ms`), decision broadcast, `N=1000`, p99 in microseconds:**
+
+  | Linger | Mode        |     M |   Deliv/s | AvgBatch | Drop | p99 (us) | W-CPU cores | W-Alloc MiB/s |
+  | -----: | ----------- | ----: | --------: | -------: | ---: | -------: | ----------: | ------------: |
+  |    0ms | wildcard    |   300 |   298,653 |     1.37 |    0 |    37749 |        5.45 |         186.4 |
+  |    0ms | wildcard    |   500 |   498,149 |     1.84 |    0 |    23069 |        5.08 |         225.1 |
+  |    0ms | wildcard    |  5000 | 4,924,034 |     5.56 | 5792 |   251658 |        5.16 |         660.7 |
+  |    1ms | wildcard    |   300 |   298,793 |     1.78 |    0 |    37749 |        4.87 |         149.6 |
+  |    1ms | wildcard    |   500 |   498,095 |     3.08 |    0 |    37749 |        7.46 |         145.6 |
+  |    1ms | wildcard    |  5000 | 4,965,374 |    23.15 |    0 |   109052 |        7.84 |         185.1 |
+  |    2ms | wildcard    |   300 |   299,333 |     1.77 |    0 |    18874 |        8.01 |         146.9 |
+  |    2ms | wildcard    |   500 |   498,479 |     3.13 |    0 |    18874 |        7.89 |         138.6 |
+  |    2ms | wildcard    |  5000 | 4,971,897 |    23.78 |    0 |   109052 |        8.08 |         181.9 |
+  |    5ms | wildcard    |   300 |   299,211 |     2.81 |    0 |    31457 |        5.83 |          95.3 |
+  |    5ms | wildcard    |   500 |   498,572 |     4.20 |    0 |    37749 |        6.68 |         106.3 |
+  |    5ms | wildcard    |  5000 | 4,986,711 |    30.06 |    0 |    37749 |        7.59 |         150.6 |
+  |    0ms | prefix P=10 |  5000 |   494,954 |     2.02 |    0 |    62915 |        8.08 |         206.2 |
+  |    0ms | prefix P=10 | 10000 |   992,582 |     3.74 |    0 |    92275 |        7.60 |         222.4 |
+  |    1ms | prefix P=10 |  5000 |   498,807 |     3.22 |    0 |    37749 |        8.03 |         135.9 |
+  |    1ms | prefix P=10 | 10000 |   996,869 |     5.32 |    0 |    27263 |        8.39 |         165.0 |
+  |    2ms | prefix P=10 |  5000 |   497,967 |     3.52 |    0 |    31457 |        7.65 |         124.3 |
+  |    2ms | prefix P=10 | 10000 |   996,606 |     6.57 |    0 |    23069 |        7.41 |         134.3 |
+  |    5ms | prefix P=10 |  5000 |   498,304 |     4.49 |    0 |    13631 |        6.94 |          98.4 |
+  |    5ms | prefix P=10 | 10000 |   996,300 |     8.12 |    0 |    13631 |        6.85 |         109.6 |
+
+  `0ms` loses coalescing (`AvgBatch 5.56`, `5,792` drops and `660.7 MiB/s` allocation at
+  `N=1000, M=5000`); `1ms` captures most of the batching with an occasional drop at 5000; `2ms`
+  matches `1ms` throughput/alloc with lower p99 on the wildcard knees and `0` drops; `5ms` trims a
+  further ~7-10% CPU/alloc in the prefix runs but raises the wildcard p99 from `18.9ms` to `37.7ms`
+  at `N=1000, M=500`. The `2ms` default is confirmed: it keeps the coalescing win without the
+  latency floor of `5ms`.
 
 **Fan-out and App pools are sized for concurrent drains.** `GrpcWorkerServer.DRAIN_THREADS_MAX`
 rose from 4 to 16 and the Worker owns a dedicated `zeta-grpc-fanout` pool (shut down in `close()`
@@ -250,12 +449,12 @@ ceiling from 4 to 8. `TransportProperties` corrects its `max-frame-size` validat
 Owner: `GrpcWorkerServer`, `ZetaGrpcTransportAutoConfiguration`, `TransportProperties`,
 `GrpcTransport`.
 
-**The fan-out takes no tenant argument.** Both directions refuse a foreign tenant at the handshake —
-the uplink in its metadata, the downlink in `Hello` — and the endpoint serves exactly one, so a
-per-frame tenant comparison could only ever answer "yes"; it compared the tenant on every broadcast
-and returned zero for a mismatch that no session could have caused. `broadcast(frame)` and
-`broadcast(frame, excludeInstanceId)` fan out directly, and the tenant check lives at the two
-handshakes, which is the one place that can actually fail. Owner: `GrpcWorkerServer.broadcast`.
+**The fan-out takes no tenant argument.** `TenantGate` refuses a foreign tenant or pool group at
+`startCall` on both streams via call metadata (`x-zeta-app-name-bin`, `x-zeta-group-bin`), so a
+per-frame tenant comparison could only ever answer "yes". `FrameSender` exposes routing-aware
+methods (`send`, `sendKey`, `sendPrefix`, `sendAll`, `hasSubscriberFor`), and the tenant and group
+checks live solely at `TenantGate.interceptCall`. Owner: `GrpcWorkerServer`, `TenantGate`,
+`FrameSender`.
 
 **A shutdown refuses sessions under the index lock, then completes them — and ends the uplinks
 too.** `GrpcWorkerServer.close()` stops accepting new streams before it completes the live
@@ -265,7 +464,7 @@ that completed the sessions first and only then stopped the server left a sessio
 between that nobody completed: `awaitTermination` ran its full five seconds on every shutdown and
 then killed the server. Registration also counts through `Session.markRegistered()` (and refusal through
 `Session.suppressClose()`) while `registryLock` stays held through publication and
-`opened.incrementAndGet()`, encapsulating each `Session` and `FanoutShard` monitor on its owning
+`opened.incrementAndGet()`, encapsulating each `Session`, `SubscriptionBucket`, and `DeliveryShard` monitor on its owning
 class so a cancel that lands before the publish is counted as neither opened nor
 closed, and cannot leave a closed session in the index with no live stream behind it. Completing the
 downlinks is not enough on its own: a peer closes its uplink when it observes the downlink ending,
@@ -301,14 +500,15 @@ directly from the `String` into the destination buffer with a one- or two-byte l
 long ASCII key no longer pays a full `utf8Length` scan before encoding. Owner: `WireCodec`,
 `ByteWriter`.
 
-**The Worker relays a sync frame without decoding routing fields into strings.** `GrpcWorkerServer`'s
-`TAG_SYNC` handler checks the tenant with `WireCodec.matchesSyncTenant(frame, expectedTenantField)`,
-comparing the pre-encoded tenant bytes directly against the wire header, and resolves the origin
-with `WireCodec.syncOriginInstance(...)`: an ASCII `PEER_INSTANCE_ID` from the call metadata is
-matched byte-for-byte without allocation, falling back to a decoder only for a non-ASCII id or a
-mismatch. The frame is then broadcast unchanged. The previous shape decoded the app name and origin
-strings on every relayed sync frame, which allocated two objects per frame on the Worker's hottest
-forwarding path. Owner: `WorkerAutoConfiguration`, `WireCodec`.
+**The Worker relays a sync frame via `WireCodec.peekSyncRoute` without decoding batch entries.**
+`WorkerAutoConfiguration`'s `TAG_SYNC` handler calls `WireCodec.peekSyncRoute(frame, peerInstanceId)`
+directly against `runtime.sessions()` (skipping a redundant tenant map lookup per frame): it checks
+`originInstance` zero-alloc for ASCII metadata ids, validates batch entry `count` up front (so a
+truncated `SYNC_BATCH` fails before fan-out instead of failing inside every App's decoder), and
+returns `SyncRoute(originInstance, RouteKind { ALL, KEY, PREFIX }, target)` so the Worker routes
+single-key updates via `sendKey`, `INVALIDATE_PREFIX` and LCP-tagged batches via `sendPrefix`, and
+`INVALIDATE_ALL` / null-LCP batches via `sendAll` without decoding individual batch entries or
+`appName`. Owner: `WorkerAutoConfiguration`, `WireCodec`.
 
 **start() is idempotent, and a failed bind leaves nothing behind.** A second `start()` on the same
 endpoint overwrote `server` and leaked the first server with both of its pools; a bind that threw
@@ -565,12 +765,13 @@ The attempt is capped at five seconds, which puts a dead address into `TRANSIENT
 the retry calls `resetConnectBackoff()` and re-resolves — within one backoff period. Owner:
 `GrpcTransport`.
 
-**The tenant gate runs before a count can size an allocation.** Every frame carries the sender's
-application name, nullable so an unlabelled sender stays decodable, and the decoder applies the
-receiver's isolation filter immediately after reading it. A foreign report or sync batch is therefore
-dropped before `new String[size]` and `new long[size]` exist: a misconfigured App that points at this
-Worker cannot make it allocate a batch it is about to discard. Owner: `WireCodec`,
-`AppIsolationFilter`.
+**`TenantGate` authenticates tenant, pool group, and instance identity before any allocation.**
+Wire `v9` drops per-frame `appName` and `AppIsolationFilter`. `TenantGate.interceptCall` validates
+`x-zeta-app-name-bin`, `x-zeta-group-bin`, and `x-zeta-instance-id-bin` (plus optional `x-zeta-auth`
+and mTLS client identities) at `startCall`, binding `PEER_APP_NAME`, `PEER_GROUP`, and
+`PEER_INSTANCE_ID` into gRPC `Context` before prefetch or session registration. Foreign tenants or
+groups fail closed with `PERMISSION_DENIED` before allocating a single frame buffer or report array.
+Owner: `GrpcWorkerServer.TenantGate`, `TransportMethods`.
 
 **Decoding is unchecked past the declared fields, with two exceptions.** A truncated frame runs past
 the array end and the JVM's own bound fails the decode; the transport's single guard drops that
@@ -629,12 +830,31 @@ single byte of payload — one 20-byte frame was an OOM. A trailing-byte frame w
 into a plausible message instead of rejected. Owner: `WireCodec`, `ByteReader`, `ReportMessage`,
 `DefaultKeyReporter.enqueueShards`.
 
-**A sender that declares no tenant is foreign.** The gate drops every frame whose application name
-is not the local one, including a blank or absent name, and reports it as `<unlabelled>`. The
-failure this closes: an unlabelled peer bypassed isolation entirely — the one hole a tenant gate
-exists to close — so a rolling deployment that omitted the header fed another tenant's keys into
-this Worker's detection. `zeta.app-name` is mandatory for a cluster; an instance that declares
-none still disables its own gate. Owner: `AppIsolationFilter`.
+**Worker pool `zeta.group` enforces fail-closed physical isolation.** `zeta.group` (default
+`"default"`, regex `^[A-Za-z0-9_-]+$`, on shared `ZetaAppProperties`) partitions physical Worker
+pools orthogonally to `zeta.app-name` tenant isolation. Without a handshake pool check, a
+misconfigured DNS name, static address, or custom `WorkerDiscovery` pointing an App at another pool
+silently mixes load or splits a key's counts across disjoint Worker rings. Every `UPLINK` and
+`DOWNLINK` call carries `x-zeta-group-bin`; `TenantGate.interceptCall` rejects mismatches with
+`PERMISSION_DENIED` (`"this Worker serves group '<expected>', not '<actual>'"`) and missing/blank
+headers with `INVALID_ARGUMENT` before prefetch or session open. `DiscoveryClientWorkerDiscovery`
+supports `?group=<name>&group-meta=<key>` (default `zeta.group`; `"default"` matches missing/blank
+or `"default"` while non-default requires exact match, `.trim()`-validated, rejecting blank/duplicate
+params or conflict with `zeta.group`). Owner: `ZetaAppProperties`, `TransportMethods`,
+`GrpcWorkerServer.TenantGate`, `DiscoveryClientWorkerDiscovery`.
+
+**Durable `TAG_SUBSCRIBE` escalation via `ClientResponseObserver`.** A one-shot send-and-forget
+escalation on `UPLINK` silently returns `false` when `!uplink.isReady()` or `!isChannelReady()`,
+leaving an `AUTO`-mode App reporting `escalated=true` while the Worker keeps it permanently narrow
+until disconnect. `GrpcTransport` switches `uplinkObserver` to `ClientResponseObserver<WireFrame,
+Ack>`, registering `reqStream.setOnReadyHandler(() -> syncSubscription(current))` in `beforeStart`.
+Under `uplinkLock`, `GrpcTransport` tracks `syncedSub` (initially sent in the `DOWNLINK` request)
+and `downlinkConfirmed` (set on the first downlink frame of the current generation).
+`syncSubscription()` — invoked from `GrpcAppLinks.updateSubscription`, first downlink frame, and
+`onReadyHandler` — sends `encodeSubscribe(desired, true)` iff `!closed && downlinkConfirmed &&
+!desired.equals(syncedSub) && uplink != null && uplink.isReady() && isChannelReady()`, advancing
+`syncedSub = desired`; otherwise it leaves state dirty for automatic retry on `onReady` or full
+replacement on reconnect `DOWNLINK`. Owner: `GrpcTransport`, `GrpcAppLinks`, `SubscriptionTracker`.
 
 **The Worker's stream endpoint starts last and stops behind a readiness drain phase.**
 `WorkerGracefulShutdown` (`SmartLifecycle` at `Integer.MAX_VALUE`) stops first, publishing
@@ -814,8 +1034,9 @@ trailing 1-byte state field (`[tag][appName][messageId][epoch][workerId][state]`
 `switch` (`ACTIVE = 0x00`, `DRAINING = 0x01`, `WARMING = 0x02`, never `.ordinal()`);
 `decodeHeartbeat` rejects any other byte (`bad-heartbeat-unknown-flags.hex` uses `0x03`, positive
 fixtures `heartbeat.hex`, `heartbeat-draining.hex`, `heartbeat-warming.hex`), preserving
-`TransportMethods.SERVICE` at `v8` so 2.0.0 Apps safely drop `0x02` and bind on the first `0x00`
-heartbeat. `ClusterHealth.onHeartbeat` enforces strictly monotonic `WorkerState`
+`TransportMethods.SERVICE` at `v9` (superseding `v8` when `TAG_SUBSCRIBE` and per-frame `appName`
+removal landed), while keeping explicit wire codes `ACTIVE = 0x00`, `DRAINING = 0x01`, `WARMING = 0x02`
+so `decodeHeartbeat` rejects unknown state bytes. `ClusterHealth.onHeartbeat` enforces strictly monotonic `WorkerState`
 (`WARMING(0) < ACTIVE(1) < DRAINING(2)`) within the same epoch, closing the 2.0.0 race where a
 queued periodic `ACTIVE` heartbeat could land after `WorkerGracefulShutdown`'s `DRAINING` heartbeat
 and flip the Worker back to routable. Previous shape: a 1-bit `HEARTBEAT_FLAG_DRAINING = 1` flag
@@ -854,13 +1075,20 @@ tokens)`, `updateAllowedClientIdentities(tenant, identities)`), with zero cross-
 credential bleed. Failure prevented: cross-tenant decision
 leakage, mismatched auth tokens or client identities across tenants, and redundant per-tenant
 port/process proliferation.
-Owner: `GrpcWorkerServer`, `TransportMethods`.
+`GrpcWorkerServer` uses a unified `Config` object (replacing ten constructors), generates the
+greeting heartbeat lazily inside `openIfAccepting` (avoiding `armWarmup()` on refused streams),
+requires non-null `PEER_INSTANCE_ID`, and enforces `PEER_GROUP` (`x-zeta-group-bin`).
+`GrpcAppLinks.replayFrames` routes buffered early-greeting heartbeats through `deliverHeartbeat`
+(avoiding double decode), and `GrpcTransport.send(WireFrame)` fast-rejects when `!isChannelReady()`.
+`WorkerAutoConfiguration` routes `TAG_SYNC` directly via `runtime.sessions()`. Owner:
+`GrpcWorkerServer`, `GrpcAppLinks`, `GrpcTransport`, `TransportMethods`.
 
 **Spring Cloud `discovery://` bridge and isolated event wiring.** Environments running Eureka,
 Nacos, or Consul through Spring Cloud need dynamic Worker resolution without forcing
 `spring-cloud-commons` onto non-Cloud users. `DiscoveryClientWorkerDiscovery` parses
-`discovery://<serviceId>[?port-meta=<key>&default-port=<port>]` (default metadata key
-`zeta.grpc.port`, default port `9090`), returns sorted deduplicated endpoints, and preserves live
+`discovery://<serviceId>[?port-meta=<key>&default-port=<port>&group=<name>&group-meta=<key>]`
+(default metadata key `zeta.grpc.port`, default port `9090`, optional pool-group constraint from a
+literal `group` or an instance metadata key `group-meta`), returns sorted deduplicated endpoints, and preserves live
 streams on transient registry errors. `ZetaGrpcTransportAutoConfiguration.SpringCloudDiscoveryConfiguration`
 isolates `DiscoveryClient`, `HeartbeatEvent`, and `InstanceRegisteredEvent` listeners behind
 `@ConditionalOnClass(name = "org.springframework.cloud.client.discovery.DiscoveryClient")` so the
@@ -894,13 +1122,9 @@ count live entries under one clock sample. `ZetaMicrometerAutoConfiguration` bin
 broker the topic exchange and the `heartbeat.*` binding were global, so every App received every
 Worker's heartbeat and put a foreign Worker into its ring. The stream scopes it structurally: the
 Worker's shared frame channel (`WorkerAutoConfiguration.GrpcWorkerTransportConfiguration.frameSender`)
-broadcasts a heartbeat frame only to the sessions registered under one `app-name`, and a session is
-registered by the `Hello` handshake. The frame still carries the sender's `zeta.app-name` alongside
-the epoch, so a record names its tenant; the heartbeat arm
-(`ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher`) records it for the health view and the ring. The
-Worker's tenant is validated non-blank at startup (`zeta.app-name`), so every heartbeat it sends
-names one; the frame field stays nullable because the decoder must still accept a peer that declares
-none. Owner: `WorkerHeartbeatProducer`,
+broadcasts a heartbeat frame only to the sessions registered under one `app-name` and `group`,
+authenticated at `startCall` via `x-zeta-app-name-bin` and `x-zeta-group-bin` (replacing the `Hello`
+handshake and per-frame `appName`). Owner: `WorkerHeartbeatProducer`,
 `ZetaGrpcTransportAutoConfiguration`.
 
 **Health is one third of observed Workers.** Healthy when at least `ceil(observedWorkers/3)`
@@ -1022,17 +1246,12 @@ configuration, not only the report one: a shared config that leaves sync or the 
 enabled must not fail a Worker's startup with a missing `Cache`/`EntryLifecycle` bean. Owner:
 `WorkerAutoConfiguration`, `ZetaClusterAutoConfiguration`.
 
-**A heartbeat from another tenant is not evidence about this one.** The downlink dispatcher runs a
-heartbeat through the same `AppIsolationFilter` the sync and decision listeners use and records only
-a frame belonging to this tenant; an unstamped heartbeat is foreign for the same reason an
-unlabelled frame is, because it cannot be proven to belong to this tenant, and accepting it let a
-peer that omits the header put itself in the health view. The failure this closes: a Worker
-dedicated to another tenant broadcasts on the same streams, and this App's health view — and
-therefore its ring — counted a Worker that serves none of its keys, so a cluster of one usable
-Worker looked healthy while keys routed to the other. The two gates disagreed before: the frame
-gate rejected an unlabelled sender while the heartbeat arm accepted it, so one unlabelled Worker
-entered the ring and had every decision and sync frame it sent discarded. Owner:
-`ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher`, `AppIsolationFilter`.
+**Tenant and pool isolation is enforced once at `startCall`, not per heartbeat frame.** Every
+`UPLINK` and `DOWNLINK` stream carries `x-zeta-app-name-bin` and `x-zeta-group-bin`, verified by
+`GrpcWorkerServer.TenantGate` before prefetch or session open. Neither heartbeats nor data frames
+carry a redundant per-frame `appName`, eliminating `AppIsolationFilter` checks and `foreignAppDrops`
+while keeping foreign tenants and pools out of this App's health view and hash ring. Owner:
+`GrpcWorkerServer.TenantGate`, `ZetaGrpcTransportAutoConfiguration.DownlinkDispatcher`.
 
 ## Reporting
 
@@ -1205,8 +1424,8 @@ shard at that budget as well as at `MAX_ENTRIES`. The entry cap bounds nothing a
 this closes: one long-keyed shard became a frame over the peer's inbound limit, the transport
 dropped the whole frame silently, and every key in it lost its window — with only one WARN per
 process to say so. Owner: `ReportMessage`, `DefaultKeyReporter.frameSize`. The budget check itself had to be **before**
-adding an entry's bytes and had to include the frame header (tag, app name, fixed 24-byte head and
-size varint): the old loop appended the oversized key first and only then broke, so 500 normal keys
+adding an entry's bytes and had to include the fixed frame header (`headerBytes = 30L` with no
+`appName` in `v9`): the old loop appended the oversized key first and only then broke, so 500 normal keys
 were packed behind one oversized key and the whole frame was rejected — 500 innocent keys lost their
 window because of one. A single entry's worst case is `3 * chars + 14` (5-byte length prefix plus a
 9-byte positive varlong), not `+13`. Owner: `DefaultKeyReporter.frameSize`,

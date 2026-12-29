@@ -63,10 +63,14 @@ public class TransportProperties {
   /** Default per-stream HTTP/2 flow-control window in bytes. */
   public static final int DEFAULT_FLOW_CONTROL_WINDOW = 256 * 1024;
 
+  /** Default Worker downlink micro-batch linger duration. */
+  public static final Duration DEFAULT_BATCH_LINGER = Duration.ofMillis(2);
+
   /** gRPC metadata header carrying the shared cluster auth token. */
   public static final String AUTH_HEADER = "x-zeta-auth";
 
   private static final long MIN_FRAME_BYTES = 1024L;
+  private static final long MAX_BATCH_LINGER_MS = 100L;
   private static final long MIN_KEEP_ALIVE_MS = 10_000L;
   private static final long MIN_KEEP_ALIVE_TIMEOUT_MS = 10L;
   private static final long DEFAULT_MAX_FRAME_BYTES = 8L * 1024L * 1024L;
@@ -91,6 +95,10 @@ public class TransportProperties {
   /** Refresh interval for dynamic Worker discovery resolvers. */
   @NotNull
   private Duration discoveryRefresh = Duration.ofSeconds(30);
+
+  /** Worker downlink linger window for batching decisions and sync frames; {@code 0ms} disables lingering. */
+  @NotNull
+  private Duration batchLinger = DEFAULT_BATCH_LINGER;
 
   /**
    * Optional ordered shared bearer tokens accepted in {@value #AUTH_HEADER}; clients send the first
@@ -123,6 +131,11 @@ public class TransportProperties {
   /** Returns the configured discovery refresh cadence in milliseconds. */
   public long discoveryRefreshMillis() {
     return discoveryRefresh != null ? discoveryRefresh.toMillis() : 30_000L;
+  }
+
+  /** Returns the configured Worker downlink batch linger duration in milliseconds. */
+  public long batchLingerMillis() {
+    return batchLinger != null ? batchLinger.toMillis() : DEFAULT_BATCH_LINGER.toMillis();
   }
 
   /** Returns the first trimmed auth token, or {@code null} when none is configured. */
@@ -278,6 +291,16 @@ public class TransportProperties {
     } catch (ArithmeticException e) {
       return false;
     }
+  }
+
+  /** Validates that {@link #batchLinger} lies in {@code [0ms, 100ms]}. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.transport.batch-linger must be between 0ms and 100ms")
+  public boolean isBatchLingerValid() {
+    if (batchLinger == null || batchLinger.isNegative()) {
+      return false;
+    }
+    return batchLinger.compareTo(Duration.ofMillis(MAX_BATCH_LINGER_MS)) <= 0;
   }
 
   /** Validates that {@link #authTokens} is non-null and contains no {@code null} or blank entries. */

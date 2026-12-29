@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
-import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.util.function.Consumer;
@@ -33,17 +32,15 @@ public final class AppDownlinkRouter implements Consumer<WireFrame> {
 
   private static final Logger log = LoggerFactory.getLogger(AppDownlinkRouter.class);
 
-  private final AppIsolationFilter isolation;
   private final ConsistentHashRing ring;
   private final HealthView healthView;
   private volatile @Nullable SyncReceiver syncListener;
   private volatile @Nullable WorkerListener workerListener;
   private volatile boolean accepting = true;
 
-  public AppDownlinkRouter(HealthView healthView, ConsistentHashRing ring, @Nullable String appName) {
+  public AppDownlinkRouter(HealthView healthView, ConsistentHashRing ring) {
     this.ring = ring;
     this.healthView = healthView;
-    this.isolation = new AppIsolationFilter(appName);
   }
 
   /** Attaches the resolved App listeners before links start. */
@@ -61,11 +58,6 @@ public final class AppDownlinkRouter implements Consumer<WireFrame> {
   public void onWorkerRemoved(String nodeId) {
     healthView.removeRecord(nodeId);
     ring.rebuildIfPossible(healthView);
-  }
-
-  /** Returns the cumulative count of foreign heartbeat frames dropped by this router. */
-  public long foreignHeartbeatDrops() {
-    return isolation.drops();
   }
 
   @Override
@@ -94,9 +86,6 @@ public final class AppDownlinkRouter implements Consumer<WireFrame> {
       }
       case WireFrame.TAG_HEARTBEAT -> {
         WorkerHeartbeatMessage heartbeat = WireCodec.decodeHeartbeat(frame);
-        if (heartbeat == null || isolation.dropIfForeign(heartbeat.appName(), log, "worker heartbeat")) {
-          return;
-        }
         healthView.onHeartbeat(heartbeat);
         ring.rebuildIfPossible(healthView);
       }

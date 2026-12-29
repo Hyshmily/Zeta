@@ -20,7 +20,6 @@ import io.github.hyshmily.zeta.sync.SyncEvent;
 import io.github.hyshmily.zeta.sync.SyncPolicy;
 import io.github.hyshmily.zeta.sync.dispatcher.KeyDispatcher;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
-import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
@@ -33,7 +32,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.random.RandomGenerator;
 import lombok.extern.slf4j.Slf4j;
@@ -43,7 +41,7 @@ import org.jspecify.annotations.Nullable;
  * Inbound receiver for peer cache synchronization messages (INVALIDATE, REFRESH and the clear
  * family).
  *
- * <p>Messages are filtered for app isolation and self-origin rules while being decoded, merged into
+ * <p>Messages are filtered for self-origin rules while being decoded, merged into
  * the node-local {@link StampClock}, and dispatched to a per-key FIFO {@link KeyDispatcher} (with a
  * dedicated shared channel for clear sweeps). Accepted mutations run asynchronously through
  * {@link SyncContext} and {@link SyncPolicy}; refused submissions fall back inline to
@@ -75,11 +73,9 @@ public class SyncReceiver {
   private final SyncPolicy policy;
   private final SyncContext context;
   private final NodeIdentity identity;
-  private final AppIsolationFilter isolation;
   private final @Nullable StampClock stampClock;
   private final Supplier<RandomGenerator> randomSource;
   private final KeyDispatcher<SyncEvent> dispatcher;
-  private final Predicate<@Nullable String> syncTenant;
 
   private final LongAdder nodeIdCollisions = new LongAdder();
   private final LongAdder syncDispatchRejections = new LongAdder();
@@ -101,7 +97,6 @@ public class SyncReceiver {
    * @param scheduler  scheduler driving ordered dispatch cycles and start-jitter parks
    * @param policy     strategy governing how decoded sync messages are applied
    * @param context    framework-owned guarded write path for sync mutations
-   * @param appName    application name for tenant isolation; {@code null}/blank disables it
    * @param stampClock node-local data-stamp clock, or {@code null} to skip stamp observation
    * @param identity   this instance's identity for self-filtering and node-id collision diagnostics
    */
@@ -110,11 +105,10 @@ public class SyncReceiver {
     ScheduledExecutorService scheduler,
     SyncPolicy policy,
     SyncContext context,
-    @Nullable String appName,
     @Nullable StampClock stampClock,
     NodeIdentity identity
   ) {
-    this(properties, scheduler, policy, context, appName, stampClock, identity, ThreadLocalRandom::current);
+    this(properties, scheduler, policy, context, stampClock, identity, ThreadLocalRandom::current);
   }
 
   /**
@@ -124,7 +118,6 @@ public class SyncReceiver {
    * @param scheduler    scheduler driving ordered dispatch cycles and start-jitter parks
    * @param policy       strategy governing how decoded sync messages are applied
    * @param context      framework-owned guarded write path for sync mutations
-   * @param appName      application name for tenant isolation; {@code null}/blank disables it
    * @param stampClock   node-local data-stamp clock, or {@code null} to skip stamp observation
    * @param identity     this instance's identity for self-filtering and collision diagnostics
    * @param randomSource supplier of PRNG sources used when healing a node-id collision
@@ -134,12 +127,11 @@ public class SyncReceiver {
     ScheduledExecutorService scheduler,
     SyncPolicy policy,
     SyncContext context,
-    @Nullable String appName,
     @Nullable StampClock stampClock,
     NodeIdentity identity,
     Supplier<RandomGenerator> randomSource
   ) {
-    this(properties, scheduler, policy, context, appName, stampClock, identity, randomSource, null);
+    this(properties, scheduler, policy, context, stampClock, identity, randomSource, null);
   }
 
   public SyncReceiver(
@@ -147,22 +139,11 @@ public class SyncReceiver {
     ScheduledExecutorService scheduler,
     SyncPolicy policy,
     SyncContext context,
-    @Nullable String appName,
     @Nullable StampClock stampClock,
     NodeIdentity identity,
     @Nullable ZetaErrorListener errorListener
   ) {
-    this(
-      properties,
-      scheduler,
-      policy,
-      context,
-      appName,
-      stampClock,
-      identity,
-      ThreadLocalRandom::current,
-      errorListener
-    );
+    this(properties, scheduler, policy, context, stampClock, identity, ThreadLocalRandom::current, errorListener);
   }
 
   public SyncReceiver(
@@ -170,7 +151,6 @@ public class SyncReceiver {
     ScheduledExecutorService scheduler,
     SyncPolicy policy,
     SyncContext context,
-    @Nullable String appName,
     @Nullable StampClock stampClock,
     NodeIdentity identity,
     Supplier<RandomGenerator> randomSource,
@@ -181,8 +161,6 @@ public class SyncReceiver {
     this.identity = identity;
     this.stampClock = stampClock;
     this.randomSource = Objects.requireNonNull(randomSource, "randomSource");
-    this.isolation = new AppIsolationFilter(appName);
-    this.syncTenant = isolation.acceptor(log, "sync message");
     this.dispatcher = new KeyDispatcher<>(
       scheduler,
       "cache-sync",
@@ -206,7 +184,7 @@ public class SyncReceiver {
   /**
    * Entry point for one inbound peer sync frame.
    *
-   * <p>The decoder applies the tenant gate and drops every echo of this instance's own fan-out
+   * <p>The authenticated stream drops every echo of this instance's own fan-out
    * before the operation is read; the decoded operation then reaches the node-id collision probe
    * and the ordered dispatcher. The transport owns acknowledgement, and an unusable frame is
    * dropped rather than thrown: one bad frame must not close a stream that carries every other
@@ -220,8 +198,8 @@ public class SyncReceiver {
     }
     WireCodec.DecodedSync decoded;
     try {
-      decoded = WireCodec.decodeSync(frame, syncTenant, identity.instanceId());
-    } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+      decoded = WireCodec.decodeSync(frame, identity.instanceId());
+    } catch (IllegalArgumentException e) {
       log.debug("Dropping malformed sync frame: {}", e.toString());
       return;
     }
@@ -240,16 +218,6 @@ public class SyncReceiver {
       }
       submit(event, frame.size());
     }
-  }
-
-  /** Returns the cumulative count of foreign-application sync messages dropped since startup. */
-  public long foreignAppDrops() {
-    return isolation.drops();
-  }
-
-  /** Returns the most recently dropped foreign sender app name, or {@code null} if none. */
-  public @Nullable String lastForeignApp() {
-    return isolation.lastForeignApp();
   }
 
   /** Returns the cumulative count of peer messages sharing this instance's 10-bit node id. */

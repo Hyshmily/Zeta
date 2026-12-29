@@ -103,7 +103,7 @@ class StampOrderingSpecTest {
       ZetaFixture target = mesh.node(0);
       target.rawCache().put("k", entry("old", 0L));
 
-      target.syncListener().onFrame(WireCodec.encodeSync("test-app", "node-1", 1L, SyncType.REFRESH, 1L, 7L, "k"));
+      target.syncListener().onFrame(WireCodec.encodeSync("node-1", 1L, SyncType.REFRESH, 1L, 7L, "k"));
       target.drainTasks();
 
       CacheEntry updated = target.rawCache().getIfPresent("k");
@@ -124,7 +124,7 @@ class StampOrderingSpecTest {
       ZetaFixture target = mesh.node(0);
       target.rawCache().put("k", entry("old", 10L));
 
-      target.syncListener().onFrame(WireCodec.encodeSync("test-app", "node-1", 1L, SyncType.REFRESH, 1L, 5L, "k"));
+      target.syncListener().onFrame(WireCodec.encodeSync("node-1", 1L, SyncType.REFRESH, 1L, 5L, "k"));
       target.drainTasks();
 
       CacheEntry kept = target.rawCache().getIfPresent("k");
@@ -132,7 +132,7 @@ class StampOrderingSpecTest {
       assertThat(kept.value()).isEqualTo("old");
       assertThat(kept.dataVersion()).isEqualTo(10L);
 
-      target.syncListener().onFrame(WireCodec.encodeSync("test-app", "node-1", 1L, SyncType.REFRESH, 2L, 15L, "k"));
+      target.syncListener().onFrame(WireCodec.encodeSync("node-1", 1L, SyncType.REFRESH, 2L, 15L, "k"));
       target.drainTasks();
 
       CacheEntry updated = target.rawCache().getIfPresent("k");
@@ -251,9 +251,7 @@ class StampOrderingSpecTest {
       assertThat(fixture.rawCache().getIfPresent("k").value()).isEqualTo("newer");
       assertThat(fixture.rawCache().getIfPresent("k").dataVersion()).isEqualTo(100L);
 
-      fixture
-        .syncListener()
-        .onFrame(WireCodec.encodeSync("test-app", "node-1", 1L, SyncType.INVALIDATE, 1L, 100L, "dead"));
+      fixture.syncListener().onFrame(WireCodec.encodeSync("node-1", 1L, SyncType.INVALIDATE, 1L, 100L, "dead"));
       fixture.drainTasks();
       clock.sequence.set(10L);
       fixture.cache().put("dead", "resurrected", 0L, 0L, false, false);

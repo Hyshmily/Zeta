@@ -59,21 +59,21 @@ class ClusterResilienceSimTest {
       ZetaFixture node = mesh.node(0);
       ClusterHealth health = node.clusterHealth();
 
-      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w0", 1L, "test-app"));
-      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, "test-app"));
-      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w2", 1L, "test-app"));
-      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w3", 1L, "test-app"));
+      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w0", 1L));
+      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L));
+      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w2", 1L));
+      health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w3", 1L));
       node.ring().rebuildIfPossible(health);
       assertThat(health.isClusterHealthy()).isTrue();
 
       node.heavyKeeper().addDirect("res:k1", 20L);
-      mesh.routeDecision(0, WireCodec.encodeDecision("res:k1", DecisionKind.HOT, 10L, 1L, 1L, "w1", "test-app"));
+      mesh.routeDecision(0, WireCodec.encodeDecision("res:k1", DecisionKind.HOT, 10L, 1L, 1L, "w1"));
       mesh.deliverAll();
       assertThat(node.heatView().isClusterHot("res:k1")).isTrue();
       assertThat(node.heatView().isLocalHot("res:k1")).isTrue();
 
       clock.advance(Duration.ofSeconds(3));
-      health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w0", 1L, "test-app"));
+      health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w0", 1L));
       clock.advance(Duration.ofSeconds(3));
 
       // 1 of 4 observed Workers alive (< ceil(4/3) = 2): cluster degrades, dead Worker's lease ends, local heat survives.
@@ -81,12 +81,12 @@ class ClusterResilienceSimTest {
       assertThat(node.heatView().isClusterHot("res:k1")).isFalse();
       assertThat(node.heatView().isLocalHot("res:k1")).isTrue();
 
-      health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w0", 1L, "test-app"));
-      health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w1", 1L, "test-app"));
+      health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w0", 1L));
+      health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w1", 1L));
       node.ring().rebuildIfPossible(health);
       assertThat(health.isClusterHealthy()).isTrue();
 
-      mesh.routeDecision(0, WireCodec.encodeDecision("res:k1", DecisionKind.HOT, 11L, 1L, 2L, "w1", "test-app"));
+      mesh.routeDecision(0, WireCodec.encodeDecision("res:k1", DecisionKind.HOT, 11L, 1L, 2L, "w1"));
       mesh.deliverAll();
       assertThat(node.heatView().isClusterHot("res:k1")).isTrue();
     }
@@ -101,8 +101,8 @@ class ClusterResilienceSimTest {
       registry.open("slow-app", slow, null, 4, 128, drain);
       registry.open("fast-app", fast, null, 16, 16 * 1024, drain);
 
-      WireFrame bigSync = WireCodec.encodeSync("app", "origin", 1L, SyncType.INVALIDATE, 1L, 10L, "x".repeat(80));
-      WireFrame hotControl = WireCodec.encodeDecision("hot:prio", DecisionKind.HOT, 1L, 1L, 1L, "w0", "app");
+      WireFrame bigSync = WireCodec.encodeSync("origin", 1L, SyncType.INVALIDATE, 1L, 10L, "x".repeat(80));
+      WireFrame hotControl = WireCodec.encodeDecision("hot:prio", DecisionKind.HOT, 1L, 1L, 1L, "w0");
 
       for (int i = 0; i < 6; i++) {
         registry.broadcast(bigSync);
@@ -142,14 +142,14 @@ class ClusterResilienceSimTest {
     ClusterHealth healthB = new ClusterHealth(10_000L, 0L, false, 0L, 0);
 
     for (String worker : workers) {
-      healthA.onHeartbeat(new WorkerHeartbeatMessage(1L, worker, 1L, "app"));
+      healthA.onHeartbeat(new WorkerHeartbeatMessage(1L, worker, 1L));
     }
     List<String> shuffled = new ArrayList<>(workers);
     for (int i = shuffled.size() - 1; i > 0; i--) {
       Collections.swap(shuffled, i, random.nextInt(i + 1));
     }
     for (String worker : shuffled) {
-      healthB.onHeartbeat(new WorkerHeartbeatMessage(1L, worker, 1L, "app"));
+      healthB.onHeartbeat(new WorkerHeartbeatMessage(1L, worker, 1L));
     }
 
     ringA.rebuildIfPossible(healthA);

@@ -69,6 +69,20 @@ public final class HandshakeFaultInterceptor implements ClientInterceptor {
     return new HandshakeFaultInterceptor(headers -> headers.discardAll(TransportMethods.APP_NAME));
   }
 
+  /** Strips {@link TransportMethods#GROUP} while leaving all other headers untouched. */
+  public static HandshakeFaultInterceptor missingGroup() {
+    return new HandshakeFaultInterceptor(headers -> headers.discardAll(TransportMethods.GROUP));
+  }
+
+  /** Replaces {@link TransportMethods#GROUP} with {@code group} while preserving other headers. */
+  public static HandshakeFaultInterceptor wrongGroup(String group) {
+    Objects.requireNonNull(group, "group must not be null");
+    return new HandshakeFaultInterceptor(headers -> {
+      headers.discardAll(TransportMethods.GROUP);
+      headers.put(TransportMethods.GROUP, group);
+    });
+  }
+
   /** Strips {@link TransportMethods#INSTANCE_ID} while leaving all other headers untouched. */
   public static HandshakeFaultInterceptor missingInstanceId() {
     return new HandshakeFaultInterceptor(headers -> headers.discardAll(TransportMethods.INSTANCE_ID));

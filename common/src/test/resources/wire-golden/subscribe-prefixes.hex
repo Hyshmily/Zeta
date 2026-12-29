@@ -1,0 +1,5 @@
+# WireCodec golden vector: subscribe-prefixes (positive, v9)
+# tag: 7 (TAG_SUBSCRIBE), flags: 0x00, count: 2, prefixes: ["orders:", "users:"]
+
+07 00 02 07 6F 72 64 65 72 73 3A 06 75 73 65 72
+73 3A

@@ -458,4 +458,102 @@ class SnapshotStoreAndReplayerTest {
       assertThat(h.sink().hotKeys).isEmpty();
     }
   }
+
+  @Test
+  void staggeredStartupReplaysMatchingKeysNowAndPendingKeysWhenSubscribersArrive(VirtualClock clock) {
+    SimpleMeterRegistry meters = new SimpleMeterRegistry();
+    try {
+      WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(meters, "orders");
+      SlidingWindowDetector detector = new SlidingWindowDetector(WINDOW, 10_000L, 0);
+      RuleResolver rules = new RuleResolver(RuleSet.of(List.of(), DEFAULT), 16, metrics, WINDOW, null);
+      HotKeyRegistry registry = new HotKeyRegistry(
+        16,
+        metrics,
+        new AtomicLong(),
+        detector::windowSumAt,
+        new CoolingWheels(1)
+      );
+      RecordingSink sink = new RecordingSink();
+      Path file = SnapshotStore.snapshotFile(tempDir, "worker-stagger", "orders");
+      SnapshotStore store = new SnapshotStore(
+        "orders",
+        "worker-stagger",
+        7L,
+        WINDOW,
+        registry,
+        detector,
+        metrics,
+        file,
+        true,
+        16
+      );
+      ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
+      Set<String> activePrefixes = new java.util.HashSet<>(Set.of("orders:"));
+      HotspotReplayer replayer = new HotspotReplayer(
+        "worker-stagger",
+        "orders",
+        rules,
+        registry,
+        sink,
+        metrics,
+        scheduler,
+        store,
+        () -> 1,
+        key -> activePrefixes.stream().anyMatch(key::startsWith),
+        () -> true,
+        16,
+        new SnapshotSettings(true, tempDir.toString(), "", 0L, false, true, 16, 60_000L, 50, 60_000L)
+      );
+      store.saveImported(
+        new HotspotSnapshot(
+          1,
+          "orders",
+          "worker-stagger",
+          1L,
+          clock.wallMillis(),
+          1_000L,
+          List.of(
+            new HotspotSnapshot.Entry("orders:1", 100L, 100L, "defaults", 10L),
+            new HotspotSnapshot.Entry("users:2", 90L, 90L, "defaults", 10L)
+          )
+        )
+      );
+
+      assertThat(replayer.triggerStartupReplayIfReady()).isTrue();
+      scheduler.advanceMillis(100L);
+      assertThat(sink.hotKeys).containsExactly("orders:1");
+
+      // Manual replay skips unsubscribed keys and records UNSUBSCRIBED without promoting.
+      HotspotReplayer.StartResult manual = replayer.startReplay(
+        new HotspotSnapshot(
+          1,
+          "orders",
+          "worker-stagger",
+          1L,
+          clock.wallMillis(),
+          1_000L,
+          List.of(new HotspotSnapshot.Entry("billing:3", 80L, 80L, "defaults", 10L))
+        ),
+        HotspotReplayer.ReplayOptions.DEFAULTS
+      );
+      assertThat(manual.started()).isFalse();
+      assertThat(manual.unsubscribed()).isEqualTo(1);
+      assertThat(
+        meters
+          .get(WorkerDetectionMetrics.METRIC_REPLAY_SKIPPED)
+          .tag("reason", WorkerDetectionMetrics.ReplaySkipReason.UNSUBSCRIBED.tag())
+          .functionCounter()
+          .count()
+      ).isEqualTo(1.0d);
+
+      // Once users: connects, pending startup key replays immediately.
+      activePrefixes.add("users:");
+      assertThat(replayer.triggerStartupReplayIfReady()).isTrue();
+      scheduler.advanceMillis(100L);
+      assertThat(sink.hotKeys).containsExactly("orders:1", "users:2");
+      replayer.cancel();
+    } finally {
+      meters.close();
+    }
+  }
 }

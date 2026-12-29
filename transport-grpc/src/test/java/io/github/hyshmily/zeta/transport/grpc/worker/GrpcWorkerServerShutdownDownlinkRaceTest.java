@@ -17,9 +17,12 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import io.grpc.CallOptions;
@@ -52,7 +55,8 @@ class GrpcWorkerServerShutdownDownlinkRaceTest {
     30_000L,
     10_000L,
     true,
-    22_500L
+    22_500L,
+    0L
   );
 
   @Test
@@ -83,7 +87,9 @@ class GrpcWorkerServerShutdownDownlinkRaceTest {
             ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
               .directExecutor()
               .intercept(
-                MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-" + i))
+                MetadataUtils.newAttachHeadersInterceptor(
+                  TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-" + i)
+                )
               )
               .build();
             channels.add(channel);
@@ -97,7 +103,7 @@ class GrpcWorkerServerShutdownDownlinkRaceTest {
                 try {
                   ClientCalls.asyncServerStreamingCall(
                     channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-                    TransportMethods.Empty.INSTANCE,
+                    WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
                     observer(failure, done)
                   );
                 } catch (NullPointerException grpcShutdownRace) {
@@ -136,14 +142,18 @@ class GrpcWorkerServerShutdownDownlinkRaceTest {
           // A downlink opened strictly after close() must be rejected with UNAVAILABLE.
           ManagedChannel late = InProcessChannelBuilder.forName(serverName)
             .directExecutor()
-            .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "late")))
+            .intercept(
+              MetadataUtils.newAttachHeadersInterceptor(
+                TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "late")
+              )
+            )
             .build();
           channels.add(late);
           CountDownLatch lateDone = new CountDownLatch(1);
           AtomicReference<Throwable> lateError = new AtomicReference<>();
           ClientCalls.asyncServerStreamingCall(
             late.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-            TransportMethods.Empty.INSTANCE,
+            WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
             observer(lateError, lateDone)
           );
           assertThat(lateDone.await(5, TimeUnit.SECONDS)).isTrue();

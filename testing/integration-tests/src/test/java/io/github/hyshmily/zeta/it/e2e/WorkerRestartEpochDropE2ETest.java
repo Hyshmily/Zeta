@@ -74,9 +74,7 @@ class WorkerRestartEpochDropE2ETest {
 
       app
         .workerListener()
-        .onFrame(
-          WireCodec.encodeDecision("hot:stale", DecisionKind.HOT, 999L, epoch1, 1L, "worker-0", cluster.appName())
-        );
+        .onFrame(WireCodec.encodeDecision("hot:stale", DecisionKind.HOT, 999L, epoch1, 1L, "worker-0"));
       app.zeta().tag("hot:k2", 12L);
       Await.until(() -> restarted.registry().isHot("hot:k2"), AWAIT_TIMEOUT);
       Await.until(() -> app.zeta().detector().isClusterHot("hot:k2"), AWAIT_TIMEOUT);

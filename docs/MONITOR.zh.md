@@ -74,6 +74,7 @@ curl -s "$APP/actuator/zeta?key=users:42" | jq
 ```jsonc
 {
   "appName": "order-service",
+  "group": "default",
   "instanceId": "order-service-1",
   "nodeId": 412,
   "local": {
@@ -102,7 +103,12 @@ curl -s "$APP/actuator/zeta?key=users:42" | jq
     "ringNodes": ["worker-0", "worker-1", "worker-2"],
     "leases": 5,
     "coolDispatchRejections": 0,
-    "foreignAppDrops": 0,
+    "subscription": {
+      "mode": "AUTO",
+      "wildcard": true,
+      "prefixes": [],
+      "escalated": false,
+    },
   },
 }
 ```
@@ -111,10 +117,10 @@ curl -s "$APP/actuator/zeta?key=users:42" | jq
 
 | 字段分组  | 关键字段                                                                                                                                                                                   | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 身份信息  | `appName`、`instanceId`、`nodeId`                                                                                                                                                          | 租户名、进程实例 ID 与 10 位时间戳节点 ID。                                                                                                                                                                                                                                                                                                                                                                                           |
+| 身份信息  | `appName`、`group`、`instanceId`、`nodeId`                                                                                                                                                 | 租户名、Worker 池分组名、进程实例 ID 与 10 位时间戳节点 ID。                                                                                                                                                                                                                                                                                                                                                                          |
 | `local`   | `cacheSize`、`cacheHits`、`cacheMisses`、`cacheHitRate`、`weightedSize`、`maximumWeight`、`topKSize`、`topKCount`、`topKeys`、`policyRules`、`keepWarmArmed`、`circuitBreakerOpenShards`   | `weightedSize` 与 `maximumWeight` 仅在 [`ZetaCacheCustomizer`](EXTENSIONS.zh.md#5-定制-l1-caffeinezetacachecustomizer-与-zetacachebuilder) 配置了 `maximumWeight` 时出现；`topKeys` 上限 100 条（`{key, count}`）；`topKCount` 为衰减后的追踪访问量（非单调累加）；`cacheHits`、`cacheMisses`、`cacheHitRate` 与 `cacheSize` 取自 `HotKeyCache` 请求级统计（与 `zeta.stats()` 一致，仅在缺少 `HotKeyCache` 时回退至 Caffeine 统计）。 |
 | `report`  | `enabled`、`queueDepth`、`dropped`、`publishFailed`、`pendingKeys`                                                                                                                         | 上报派发器启动后出现 `queueDepth`、`dropped` 与 `publishFailed`；`pendingKeys` 来自 `AccessCounter`。                                                                                                                                                                                                                                                                                                                                 |
-| `cluster` | `health`、`aliveWorkers`、`warmingWorkers`、`drainingWorkers`、`msSinceLastAnyHeartbeat`、`ringNodes`、`warmingNodes`、`leases`、`coolDispatchRejections`、`foreignAppDrops`               | `msSinceLastAnyHeartbeat` 在收到首帧心跳前为 `-1`；`ringNodes` 列出 `ACTIVE ∪ WARMING`，`warmingNodes` 列出预热子集；`foreignAppDrops` 汇总同步与决策两个平面。                                                                                                                                                                                                                                                                       |
+| `cluster` | `health`、`aliveWorkers`、`warmingWorkers`、`drainingWorkers`、`msSinceLastAnyHeartbeat`、`ringNodes`、`warmingNodes`、`leases`、`coolDispatchRejections`、`subscription`                  | `msSinceLastAnyHeartbeat` 在收到首帧心跳前为 `-1`；`ringNodes` 列出 `ACTIVE ∪ WARMING`，`warmingNodes` 列出预热子集；`subscription`（`{mode, wildcard, prefixes, escalated}`；开启 `zeta.monitor.redact-keys=true` 时脱敏 `prefixes`）仅在任一集群平面激活时出现。                                                                                                                                                                    |
 | `?key=`   | `key`、`resident`、`fresh`、`stale`、`remainingHardMs`、`remainingSoftMs`、`dataVersion`、`localHot`、`clusterHot`、`clusterLease`、`keepWarmArmed`、`policy`、`ringOwner`、`warmingOwner` | `clusterLease` 为 `{nodeId, epoch, version}` 或 `null`；`warmingOwner` 为 `ringOwner` 顺时针之前的预热目标或 `null`；`policy` 为 `{matchedPattern, prewarm, prewarmSource, keepWarm, keepWarmSource, hasLoader, hasBatchLoader, warmEnabled, shard}`（模板模式中 `matchedPattern` 返回规范化骨架，如 `"catalog:{0}:{1}"`）或 `null`；`zeta.monitor.redact-keys=true` 时脱敏回显，空白 `key` 返回 HTTP `400`。                         |
 
 ---
@@ -148,6 +154,7 @@ curl -s -X POST -H "Content-Type: application/json" \
 {
   "identity": {
     "appName": "order-service",
+    "group": "default",
     "nodeId": "zeta-worker-0",
     "epoch": 1766621991000,
   },
@@ -155,6 +162,9 @@ curl -s -X POST -H "Content-Type: application/json" \
     "active": 4,
     "opened": 6,
     "dropped": 0,
+    "buckets": 1,
+    "wildcardSessions": 4,
+    "prefixSessions": 0,
   },
   "detection": {
     "window": "1000ms/8",
@@ -206,8 +216,8 @@ curl -s -X POST -H "Content-Type: application/json" \
 | 字段                           | 诊断意义                                                                                                                                                                                                                                                                                                                                                                                              |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `lifecycle`                    | 每租户生命周期 `{state, warmupDurationMs, warmupRemainingMs}`（多租户汇总根节点输出跨租户最小 ordinal 的聚合 `state`）。                                                                                                                                                                                                                                                                              |
-| `identity`                     | Worker `nodeId`、当前单调 `epoch` 与 `appName`（多租户汇总信封未传 `?app=` 时顶层 `identity` 省略 `appName`，各租户摘要位于 `tenants.<app>` 下）。                                                                                                                                                                                                                                                    |
-| `sessions`                     | 活跃下行 App 会话数、累计建立会话数与丢弃帧数。                                                                                                                                                                                                                                                                                                                                                       |
+| `identity`                     | Worker `nodeId`、当前单调 `epoch`、`group`（池分组名，单租户与多租户信封均包含）与 `appName`（多租户汇总信封未传 `?app=` 时顶层 `identity` 省略 `appName`，各租户摘要位于 `tenants.<app>` 下）。                                                                                                                                                                                                      |
+| `sessions`                     | 租户活跃下行 App 会话数、累计建立会话数、丢弃帧数、`buckets`（活跃 `SubscriptionBucket` 数）、`wildcardSessions` 与 `prefixSessions`。                                                                                                                                                                                                                                                                |
 | `detection.rulesHash`          | 规则指纹；热更新或 ConfigMap 滚动后用于核对各副本是否一致。                                                                                                                                                                                                                                                                                                                                           |
 | `detection.rulesReloads`       | 启动以来因规则指纹变化而生效的热更新累计次数。                                                                                                                                                                                                                                                                                                                                                        |
 | `detection.rulesFile`          | 当前监听的 YAML 规则文件路径；未配置时为 `null`。                                                                                                                                                                                                                                                                                                                                                     |
@@ -252,7 +262,6 @@ curl -s -X POST -H "Content-Type: application/json" \
 | `zeta.decision.cool.rejected`         | FunctionCounter | —                           | decisions | 有序分发器拒收并内联撤销的 `COOL` 决策数。                                                                       |
 | `zeta.decision.epoch.regress.skipped` | FunctionCounter | —                           | decisions | 因同 `nodeId` 的 Epoch 回退而跳过的决策数。                                                                      |
 | `zeta.sync.refresh.dropped`           | FunctionCounter | —                           | messages  | 因缓冲或执行器压力丢弃的出站 `REFRESH` 同步刷新提示数。                                                          |
-| `zeta.isolation.foreign.dropped`      | FunctionCounter | `plane=sync\|decision`      | messages  | 因 `appName` 不匹配丢弃的入站消息数。                                                                            |
 | `zeta.reporter.queue.depth`           | Gauge           | —                           | batches   | 待发送上报批次数（启动前为 `Double.NaN`）。                                                                      |
 | `zeta.reporter.dropped`               | FunctionCounter | —                           | batches   | 派发前丢弃的上报批次数（饱和、停机或健康门限拦截）。                                                             |
 | `zeta.reporter.publish.failed`        | FunctionCounter | —                           | batches   | `ReportSink.publish(...)` 返回 `false` 的上报批次数。                                                            |

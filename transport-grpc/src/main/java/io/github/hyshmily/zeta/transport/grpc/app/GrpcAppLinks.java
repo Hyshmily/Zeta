@@ -22,6 +22,7 @@ import io.github.hyshmily.zeta.transport.WorkerDiscovery;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.ReloadableTls;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.CollectionSizing;
@@ -30,8 +31,24 @@ import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.executor.ZetaThreadFactory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -43,46 +60,18 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.boot.ssl.SslBundles;
 
 /**
- * The App's connections to every Worker, dialed by the discovered endpoint and addressed by the
- * node id the routing ring routes on.
- *
- * <p>A connection's node id is never configured: the Worker greets every new downlink session
- * with a heartbeat carrying its authoritative id, and the link binds that connection to the id
- * before the heartbeat reaches the health view. The routing map and the ring therefore learn a
- * Worker from the same frame, and a misconfigured id cannot silently route reports to a connection
- * nobody looks up. A connection that reports a new id replaces its old binding and evicts the old
- * id from health; a second connection claiming an id that is already bound is refused with one
- * WARN.
- *
- * <p>{@link #transport(String)} looks up a Worker in the live map, so a stream opened or closed by
- * a refresh is visible to the next send without any re-wiring. Discovery runs on a fixed cadence and
- * diffs by endpoint — a new endpoint gets a stream, a removed endpoint loses its stream promptly
- * instead of waiting for a heartbeat timeout, and a transient empty or failed resolution keeps every
- * live stream untouched. The sync sink instead reads {@link #snapshot()}, an immutable array
- * republished only when the connection set changed, because a rotation across a live view can visit
- * one Worker twice and skip another.
- *
- * <p><b>Connecting is a separate step from creating.</b> {@link #create} only builds the link
- * container; {@link #start()} opens the first streams. The App configuration creates the bean before
- * the cluster planes exist and starts it after every singleton is ready, so the downlink dispatcher
- * can cache its listeners before the first frame arrives. A restart may start the links only once;
- * closing a never-started link is a no-op over an empty map.
- *
- * <p><b>Closing a retired link never blocks the discovery thread.</b> {@link #refresh()} detaches
- * the old transport and hands it to {@link GrpcTransport#beginClose()}; a delayed task forces the
- * channel down after the grace period, so one slow shutdown cannot freeze another Worker's
- * reconnect timer on the shared scheduler.
+ * The App's connections to every discovered Worker in its configured pool group, bound by each
+ * connection's authoritative greeting heartbeat and updated when the active subscription widens.
  */
 @Internal
 @Slf4j
 public final class GrpcAppLinks implements AutoCloseable {
 
-  /** First retry delay while the topology is still empty; doubles up to the configured cadence. */
+  private static final long RETIRE_GRACE_SECONDS = GrpcTransport.SHUTDOWN_GRACE_SECONDS;
   private static final long COLD_START_MS = 1_000L;
 
-  private static final long RETIRE_GRACE_SECONDS = GrpcTransport.SHUTDOWN_GRACE_SECONDS;
-
   private final AtomicReference<@Nullable AutoCloseable> discoverySubscription = new AtomicReference<>();
+  private final AtomicReference<@Nullable PrefixSubscription> widenedSubscription = new AtomicReference<>();
   private final BiFunction<WorkerEndpoint, Consumer<WireFrame>, GrpcTransport> transportFactory;
   private final ConcurrentMap<String, GrpcTransport> byNodeId = new ConcurrentHashMap<>();
   private final @Nullable Consumer<WorkerHeartbeatMessage> heartbeatConsumer;
@@ -101,46 +90,36 @@ public final class GrpcAppLinks implements AutoCloseable {
   private final boolean ownsScheduler;
   private final long refreshMillis;
 
-  /**
-   * Transports already detached from the live links but not yet forced down, so {@link #close()}
-   * can reclaim them: a retired channel that no refresh ever revisits must still be shut down with
-   * the links. A retired transport is never re-registered, so this set and
-   * {@link #connections} stay disjoint.
-   */
   @GuardedBy("refreshLock")
   private final Set<GrpcTransport> retiring = new HashSet<>();
 
-  /** Live connections keyed by the endpoint they were dialed at. */
   @GuardedBy("refreshLock")
   private final Map<WorkerEndpoint, Link> connections = new HashMap<>();
 
-  /** Node id each live endpoint is currently bound to, learned from its greeting heartbeat. */
   @GuardedBy("refreshLock")
   private final Map<WorkerEndpoint, String> boundNodeIds = new HashMap<>();
 
-  /** Endpoints that already logged a node-id collision, so a noisy heartbeat logs once. */
   @GuardedBy("refreshLock")
   private final Set<WorkerEndpoint> collisionWarned = new HashSet<>();
 
-  /** Node ids from greetings delivered synchronously inside {@code connect()}, before transport publication. */
   @GuardedBy("refreshLock")
   private final Map<Link, String> pendingWorkerIds = new HashMap<>();
 
-  /** Frames delivered synchronously inside {@code connect()} after an accepted early greeting. */
   @GuardedBy("refreshLock")
-  private final Map<Link, List<WireFrame>> pendingFrames = new HashMap<>();
+  private final Map<Link, List<BufferedFrame>> pendingFrames = new HashMap<>();
 
-  /** The connections as of the last refresh that changed them; replaced, never mutated. */
   private volatile GrpcTransport[] snapshot = new GrpcTransport[0];
 
   /**
-   * Builds a link container with dynamic auth token lookup, optional TLS/mTLS credentials, and a
-   * pre-decoded heartbeat consumer so heartbeats are decoded once per frame.
+   * Builds a production link container with dynamic auth tokens, optional TLS/mTLS, pool group
+   * handshake metadata, and live subscription propagation.
    */
   static GrpcAppLinks create(
     String appName,
+    String group,
     NodeIdentity identity,
     WorkerDiscovery discovery,
+    Supplier<PrefixSubscription> subscriptionSupplier,
     Consumer<WireFrame> downlink,
     Consumer<WorkerHeartbeatMessage> heartbeatConsumer,
     TransportTuning tuning,
@@ -152,8 +131,10 @@ public final class GrpcAppLinks implements AutoCloseable {
   ) {
     return new GrpcAppLinks(
       appName,
+      group,
       identity,
       discovery,
+      subscriptionSupplier,
       downlink,
       heartbeatConsumer,
       tuning,
@@ -168,25 +149,13 @@ public final class GrpcAppLinks implements AutoCloseable {
     );
   }
 
-  /**
-   * Builds a link container with a transport factory and caller-owned executors.
-   *
-   * @param appName          the tenant key sent in call metadata
-   * @param identity         this instance's identity, sent in call metadata
-   * @param discovery        where the Worker endpoints come from
-   * @param downlink         receives every frame the Workers push
-   * @param tuning           the resolved stream tuning, shared by every link
-   * @param refreshMillis    the discovery cadence in milliseconds; {@code 0} resolves once
-   * @param onNodeRemoved    invoked outside the refresh lock for each removed Worker id, or {@code null}
-   * @param transportFactory creates one transport per endpoint, or {@code null} for {@link GrpcTransport#connect}
-   * @param scheduler        caller-owned scheduler, or {@code null} to create and own one
-   * @param callExecutor     caller-owned callback executor, or {@code null} to create and own one
-   * @return a link container that has not connected yet
-   */
+  /** Builds a link container with a custom transport factory and optional caller-owned executors. */
   static GrpcAppLinks create(
     String appName,
+    String group,
     NodeIdentity identity,
     WorkerDiscovery discovery,
+    Supplier<PrefixSubscription> subscriptionSupplier,
     Consumer<WireFrame> downlink,
     TransportTuning tuning,
     long refreshMillis,
@@ -197,8 +166,10 @@ public final class GrpcAppLinks implements AutoCloseable {
   ) {
     return new GrpcAppLinks(
       appName,
+      group,
       identity,
       discovery,
+      subscriptionSupplier,
       downlink,
       null,
       tuning,
@@ -213,11 +184,12 @@ public final class GrpcAppLinks implements AutoCloseable {
     );
   }
 
-  /** Operational collaborators are non-null; optional seams default to production implementations. */
   private GrpcAppLinks(
     String appName,
+    String group,
     NodeIdentity identity,
     WorkerDiscovery discovery,
+    Supplier<PrefixSubscription> subscriptionSupplier,
     Consumer<WireFrame> downlink,
     @Nullable Consumer<WorkerHeartbeatMessage> heartbeatConsumer,
     TransportTuning tuning,
@@ -266,12 +238,17 @@ public final class GrpcAppLinks implements AutoCloseable {
     this.transportFactory =
       transportFactory != null
         ? transportFactory
-        : (endpoint, listener) ->
-            GrpcTransport.connect(
+        : (endpoint, listener) -> {
+            PrefixSubscription supplied = subscriptionSupplier.get();
+            PrefixSubscription widened = widenedSubscription.get();
+            PrefixSubscription effective = widened == null ? supplied : supplied.union(widened);
+            return GrpcTransport.connect(
               endpoint.host(),
               endpoint.port(),
               appName,
+              group,
               resolvedInstanceId,
+              effective,
               listener,
               tuning,
               linkScheduler,
@@ -279,11 +256,10 @@ public final class GrpcAppLinks implements AutoCloseable {
               authTokenSupplier,
               sharedTls
             );
+          };
   }
 
   private static ScheduledExecutorService createScheduler(long refreshMillis) {
-    // Two threads when DNS discovery is enabled: a JNDI lookup can block for seconds, and a single
-    // thread would freeze every Worker's reconnect timer for that long. A static list needs one.
     ScheduledThreadPoolExecutor scheduled = new ScheduledThreadPoolExecutor(
       refreshMillis > 0L ? 2 : 1,
       new ZetaThreadFactory("zeta-transport-scheduler")
@@ -292,13 +268,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     return scheduled;
   }
 
-  /**
-   * Opens the first streams and starts the periodic discovery, once.
-   *
-   * <p>A refresh failure closes whatever was already opened and propagates: the links bean is part
-   * of startup, so a broken discovery must fail the context instead of leaving half a topology
-   * behind. A later call, and a call after {@link #close()}, is ignored.
-   */
+  /** Opens the initial streams and starts periodic discovery once. */
   public void start() {
     if (closed.get() || !started.compareAndSet(false, true)) {
       return;
@@ -321,62 +291,51 @@ public final class GrpcAppLinks implements AutoCloseable {
       throw e;
     }
     if (refreshMillis > 0L) {
-      // A Worker-less topology is a cold start, not a steady state: the first retry comes at the
-      // cold-start cadence instead of a full refresh interval.
       scheduleRefresh(byNodeId.isEmpty() ? Math.min(refreshMillis, COLD_START_MS) : refreshMillis);
     }
   }
 
-  /**
-   * Returns the live connection bound to a Worker node id, or {@code null} when no stream currently
-   * claims that id.
-   *
-   * @param nodeId the target Worker's node id
-   * @return the live connection, or {@code null}
-   */
+  /** Durably widens every live and future Worker link's subscription. */
+  public void updateSubscription(PrefixSubscription subscription) {
+    Objects.requireNonNull(subscription, "subscription must not be null");
+    PrefixSubscription merged;
+    try {
+      merged = Objects.requireNonNull(
+        widenedSubscription.updateAndGet(existing -> existing == null ? subscription : existing.union(subscription))
+      );
+    } catch (IllegalArgumentException e) {
+      log.warn("Ignored subscription widening ({}): {}", e.getMessage());
+      return;
+    }
+    for (GrpcTransport transport : snapshot) {
+      transport.updateSubscription(merged);
+    }
+  }
+
+  /** Returns the live connection bound to {@code nodeId}, or {@code null} when absent. */
   public @Nullable GrpcTransport transport(String nodeId) {
     return byNodeId.get(nodeId);
   }
 
-  /**
-   * Returns the connections as of the last refresh that changed them, for the sync sink's rotation.
-   *
-   * <p>The array is immutable and never {@code null}; a refresh publishes a replacement instead of
-   * mutating it, so one rotation walks a fixed set of connections even while discovery adds or
-   * removes another Worker.
-   *
-   * @return the current connections, empty before the first stream is opened
-   */
+  /** Returns the immutable array of live connections published on the last topology change. */
   public GrpcTransport[] snapshot() {
     return snapshot;
   }
 
-  /**
-   * Re-reads the discovery and aligns the links to it.
-   *
-   * <p>The lookup runs before the lock: a resolver timeout must not delay {@link #close()}, which
-   * takes the same lock to detach the live transports.
-   *
-   * <p>A retired transport is detached and registered for reclamation under the lock, and closed
-   * outside it: even a graceful shutdown of one channel must not hold the lock that the next
-   * discovery refresh and every send consult. {@code beginClose()} is non-blocking; a delayed task
-   * forces the channel down if its streams do not finish within the grace period.
-   */
   void refresh() {
     boolean added = false;
+    List<GrpcTransport> addedTransports = null;
     List<String> removedNodes = new ArrayList<>();
-    List<WireFrame> replayedFrames = new ArrayList<>();
+    List<BufferedFrame> replayedFrames = new ArrayList<>();
     List<GrpcTransport> retired = new ArrayList<>();
     resolveLock.lock();
     try {
       if (closed.get()) {
         return;
       }
-      // Resolve before taking refreshLock: a slow lookup must not delay close(), which acquires
-      // refreshLock to detach live transports. resolveLock serializes refresh() diffs in order.
+      // Resolve before taking refreshLock so a slow lookup cannot delay close().
       List<WorkerEndpoint> resolved = discovery.resolve();
       if (resolved.isEmpty()) {
-        // An empty answer is a transient outage, not a scale-down to zero: keep every live stream.
         log.debug("Worker discovery returned no endpoints; keeping {} live connection(s)", snapshot.length);
         return;
       }
@@ -400,10 +359,7 @@ public final class GrpcAppLinks implements AutoCloseable {
             if (connections.containsKey(endpoint)) {
               continue;
             }
-
             Link link = new Link(endpoint);
-            // Published before connect so a greeting delivered during connect is matched to this
-            // connection; a failed connect removes it again before the lock is released.
             connections.put(endpoint, link);
             GrpcTransport transport;
             try {
@@ -416,22 +372,22 @@ public final class GrpcAppLinks implements AutoCloseable {
               collisionWarned.remove(endpoint);
               throw e;
             }
-
             link.transport = transport;
             String pendingWorkerId = pendingWorkerIds.remove(link);
-            List<WireFrame> frames = pendingFrames.remove(link);
+            List<BufferedFrame> frames = pendingFrames.remove(link);
             if (
               pendingWorkerId != null && tryBindLocked(link, transport, pendingWorkerId, removedNodes) && frames != null
             ) {
               replayedFrames.addAll(frames);
             }
-
+            if (addedTransports == null) {
+              addedTransports = new ArrayList<>(2);
+            }
+            addedTransports.add(transport);
             added = true;
             log.info("Opened stream to Worker at {}:{}", endpoint.host(), endpoint.port());
           }
         } finally {
-          // Registered before the lock is released, so close() — which takes the same lock to detach
-          // the live transports — either reclaims these or observes them here.
           if (!retired.isEmpty()) {
             retiring.addAll(retired);
           }
@@ -444,28 +400,26 @@ public final class GrpcAppLinks implements AutoCloseable {
       }
     } finally {
       resolveLock.unlock();
-      // Closing, health eviction, and early-greeting replay belong outside both locks.
+      if (addedTransports != null) {
+        // Re-read after publishSnapshot() so concurrent escalations cannot miss newly added links;
+        // runs in finally so links opened before a later connect failure still get the widening.
+        PrefixSubscription widened = widenedSubscription.get();
+        if (widened != null) {
+          for (GrpcTransport transport : addedTransports) {
+            transport.updateSubscription(widened);
+          }
+        }
+      }
       retire(retired);
       notifyRemoved(removedNodes);
       replayFrames(replayedFrames);
     }
   }
 
-  /**
-   * Binds one connection to the node id its heartbeat reported, replacing the connection's previous
-   * binding when the Worker restarted under a new id.
-   *
-   * <p>The eviction callback runs strictly outside {@link #refreshLock} so health listeners cannot
-   * deadlock against discovery refreshes or {@link #close()}.
-   *
-   * @param link     the connection that delivered the heartbeat
-   * @param frame    the greeting frame (buffered when delivered synchronously inside {@code connect()})
-   * @param workerId the id the heartbeat self-reports
-   * @return {@code true} when frames from this connection should be delivered now
-   */
-  private boolean bind(Link link, WireFrame frame, String workerId) {
+  private boolean bind(Link link, WireFrame frame, WorkerHeartbeatMessage heartbeat) {
     List<String> removedNodes = null;
     boolean accepted;
+    String workerId = heartbeat.workerId();
     refreshLock.lock();
     try {
       if (closed.get() || link.state == LinkState.RETIRED || connections.get(link.endpoint) != link) {
@@ -473,17 +427,14 @@ public final class GrpcAppLinks implements AutoCloseable {
       }
       GrpcTransport transport = link.transport;
       if (transport == null) {
-        // Greeting delivered synchronously inside connect(): check collisions immediately and defer
-        // registration and replay until connect() returns the transport.
         if (byNodeId.get(workerId) != null) {
           rejectCollisionLocked(link, workerId);
           return false;
         }
         pendingWorkerIds.put(link, workerId);
-        bufferPendingFrameLocked(link, frame);
+        bufferPendingFrameLocked(link, new BufferedFrame(frame, heartbeat));
         return false;
       }
-
       if (boundNodeIds.get(link.endpoint) != null) {
         removedNodes = new ArrayList<>(1);
       }
@@ -502,7 +453,6 @@ public final class GrpcAppLinks implements AutoCloseable {
     if (closed.get() || link.state == LinkState.RETIRED || connections.get(link.endpoint) != link) {
       return false;
     }
-
     String previous = boundNodeIds.get(link.endpoint);
     if (workerId.equals(previous)) {
       link.boundWorkerId = workerId;
@@ -510,7 +460,6 @@ public final class GrpcAppLinks implements AutoCloseable {
       collisionWarned.remove(link.endpoint);
       return true;
     }
-
     GrpcTransport existing = byNodeId.get(workerId);
     if (existing != null && existing != transport) {
       if (previous != null) {
@@ -522,11 +471,9 @@ public final class GrpcAppLinks implements AutoCloseable {
       rejectCollisionLocked(link, workerId);
       return false;
     }
-
     if (previous != null && byNodeId.remove(previous, transport)) {
       removedNodes.add(previous);
     }
-
     byNodeId.put(workerId, transport);
     boundNodeIds.put(link.endpoint, workerId);
     collisionWarned.remove(link.endpoint);
@@ -552,18 +499,11 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
   }
 
-  /**
-   * Unpacks {@link WireFrame#TAG_BATCH} bundles, binds the connection from a heartbeat with a single
-   * decode, and forwards every accepted frame to the downlink dispatcher. All frames from
-   * {@link LinkState#REJECTED} or {@link LinkState#RETIRED} links and non-heartbeat frames from
-   * {@link LinkState#UNBOUND} links are dropped.
-   */
   private void onFrame(Link link, WireFrame frame) {
     LinkState state = link.state;
     if (state == LinkState.RETIRED) {
       return;
     }
-
     byte tag = frame.tag();
     if (tag == WireFrame.TAG_BATCH) {
       try {
@@ -578,23 +518,29 @@ public final class GrpcAppLinks implements AutoCloseable {
       }
       return;
     }
-
     if (tag == WireFrame.TAG_HEARTBEAT) {
-      WorkerHeartbeatMessage heartbeat = WireCodec.decodeHeartbeat(frame);
-      if (heartbeat == null) {
+      WorkerHeartbeatMessage heartbeat;
+      try {
+        heartbeat = WireCodec.decodeHeartbeat(frame);
+      } catch (IllegalArgumentException e) {
+        log.debug(
+          "Dropped malformed TAG_HEARTBEAT frame from {}:{}: {}",
+          link.endpoint.host(),
+          link.endpoint.port(),
+          e.getMessage()
+        );
         return;
       }
       if (state == LinkState.BOUND && heartbeat.workerId().equals(link.boundWorkerId)) {
         deliverHeartbeat(frame, heartbeat);
         return;
       }
-      if (!bind(link, frame, heartbeat.workerId())) {
+      if (!bind(link, frame, heartbeat)) {
         return;
       }
       deliverHeartbeat(frame, heartbeat);
       return;
     }
-
     if (state != LinkState.BOUND) {
       if (link.transport == null) {
         refreshLock.lock();
@@ -605,7 +551,7 @@ public final class GrpcAppLinks implements AutoCloseable {
             link.state != LinkState.REJECTED &&
             pendingWorkerIds.containsKey(link)
           ) {
-            bufferPendingFrameLocked(link, frame);
+            bufferPendingFrameLocked(link, new BufferedFrame(frame, null));
           }
         } finally {
           refreshLock.unlock();
@@ -624,16 +570,6 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
   }
 
-  /**
-   * Runs one discovery refresh and schedules the next.
-   *
-   * <p>While the topology is empty the delay doubles from {@link #COLD_START_MS} up to the configured
-   * cadence: an App that starts before its first Worker pod exists reaches the cluster in seconds
-   * instead of spending a whole refresh interval with no connection at all, and a resolver that
-   * keeps returning nothing is asked more and more gently rather than every second.
-   *
-   * @param delayMs the delay this run was scheduled with
-   */
   private void refreshLoop(long delayMs) {
     try {
       refresh();
@@ -651,7 +587,6 @@ public final class GrpcAppLinks implements AutoCloseable {
     scheduleRefresh(nextDelay);
   }
 
-  /** Coalesces push notifications from discovery onto the transport scheduler. */
   private void triggerRefresh() {
     if (closed.get() || !refreshQueued.compareAndSet(false, true)) {
       return;
@@ -684,22 +619,20 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
   }
 
-  /** The scheduled handle is intentionally dropped: close() shuts the scheduler down. */
   @SuppressWarnings("FutureReturnValueIgnored")
   private void scheduleRefresh(long delayMs) {
     try {
       scheduler.schedule(() -> refreshLoop(delayMs), delayMs, TimeUnit.MILLISECONDS);
     } catch (RejectedExecutionException e) {
-      // A concurrent close shut the scheduler down; the maps and the executor are already gone.
+      // Concurrent close shut the scheduler down.
     }
   }
 
   @GuardedBy("refreshLock")
-  private void bufferPendingFrameLocked(Link link, WireFrame frame) {
-    pendingFrames.computeIfAbsent(link, ignored -> new ArrayList<>(2)).add(frame);
+  private void bufferPendingFrameLocked(Link link, BufferedFrame entry) {
+    pendingFrames.computeIfAbsent(link, ignored -> new ArrayList<>(2)).add(entry);
   }
 
-  /** Detaches one already-removed link under the refresh lock and records its bound node id for health eviction. */
   @GuardedBy("refreshLock")
   private void detach(WorkerEndpoint endpoint, Link link, List<GrpcTransport> retired, List<String> removedNodes) {
     link.boundWorkerId = null;
@@ -711,7 +644,6 @@ public final class GrpcAppLinks implements AutoCloseable {
     if (transport == null) {
       return;
     }
-
     String nodeId = boundNodeIds.remove(endpoint);
     if (nodeId != null) {
       if (byNodeId.remove(nodeId, transport)) {
@@ -724,7 +656,6 @@ public final class GrpcAppLinks implements AutoCloseable {
     retired.add(transport);
   }
 
-  /** Replaces the published connection array; called under the refresh lock. */
   @GuardedBy("refreshLock")
   private void publishSnapshot() {
     GrpcTransport[] live = new GrpcTransport[connections.size()];
@@ -751,12 +682,16 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
   }
 
-  private void replayFrames(List<WireFrame> frames) {
-    for (WireFrame frame : frames) {
+  private void replayFrames(List<BufferedFrame> frames) {
+    for (BufferedFrame entry : frames) {
       try {
-        downlink.accept(frame);
+        if (entry.heartbeat != null) {
+          deliverHeartbeat(entry.frame, entry.heartbeat);
+        } else {
+          downlink.accept(entry.frame);
+        }
       } catch (RuntimeException e) {
-        log.warn("Downlink listener failed for replayed frame tag {}", frame.tag(), e);
+        log.warn("Downlink listener failed for replayed frame tag {}", entry.frame.tag(), e);
       }
     }
   }
@@ -765,12 +700,6 @@ public final class GrpcAppLinks implements AutoCloseable {
     return transportFactory.apply(endpoint, frame -> onFrame(link, frame));
   }
 
-  /**
-   * Detaches and closes transports already removed from the live map, without blocking the caller.
-   * The delayed force-close handle is intentionally dropped: close() reclaims retired transports.
-   *
-   * @param retired transports already removed from the live map and registered for reclamation
-   */
   @SuppressWarnings("FutureReturnValueIgnored")
   private void retire(List<GrpcTransport> retired) {
     if (retired.isEmpty()) {
@@ -796,7 +725,6 @@ public final class GrpcAppLinks implements AutoCloseable {
     }
   }
 
-  /** Stops the scheduler and closes every connection under one shared grace period; idempotent. */
   @Override
   public void close() {
     if (!closed.compareAndSet(false, true)) {
@@ -819,8 +747,6 @@ public final class GrpcAppLinks implements AutoCloseable {
           toClose.add(transport);
         }
       }
-      // A transport retired by an earlier refresh is no longer in the live map; it is still this
-      // container's channel and must be shut down here rather than left to its delayed task.
       toClose.addAll(retiring);
       pendingWorkerIds.clear();
       pendingFrames.clear();
@@ -842,7 +768,6 @@ public final class GrpcAppLinks implements AutoCloseable {
       for (GrpcTransport transport : toClose) {
         interrupted |= transport.awaitClose(deadline);
       }
-
       if (ownsCallExecutor) {
         callExecutor.shutdown();
         try {
@@ -858,42 +783,26 @@ public final class GrpcAppLinks implements AutoCloseable {
       if (ownedTls != null) {
         ownedTls.close();
       }
-      // Restored only after every channel and the executor are down: setting it earlier makes the
-      // remaining blocking waits throw immediately and leaves channels to the delayed force-close.
       if (interrupted) {
         Thread.currentThread().interrupt();
       }
     }
   }
 
-  /** Lifecycle state of one dialed connection. */
+  private record BufferedFrame(WireFrame frame, @Nullable WorkerHeartbeatMessage heartbeat) {}
+
   private enum LinkState {
-    /** Dialed, awaiting the first valid greeting heartbeat. */
     UNBOUND,
-    /** Bound to a unique Worker node id in {@link #byNodeId}. */
     BOUND,
-    /** Rejected because its greeting heartbeat collided with another live connection's node id. */
     REJECTED,
-    /** Detached or closed; terminal and never cleared. */
     RETIRED,
   }
 
-  /** One dialed connection; its node id is learned from the greeting heartbeat on that stream. */
   private static final class Link {
 
     private final WorkerEndpoint endpoint;
-
-    /** Set once after connect() returns; read by callbacks on gRPC threads. */
     private volatile @Nullable GrpcTransport transport;
-
-    /** Bound Worker id cached for lock-free steady-state heartbeat checks. */
     private volatile @Nullable String boundWorkerId;
-
-    /**
-     * Current lifecycle state. Transitions from {@link LinkState#UNBOUND} to {@link LinkState#BOUND}
-     * or {@link LinkState#REJECTED} on a greeting heartbeat, and to {@link LinkState#RETIRED} on
-     * detach or close (never cleared).
-     */
     private volatile LinkState state = LinkState.UNBOUND;
 
     private Link(WorkerEndpoint endpoint) {

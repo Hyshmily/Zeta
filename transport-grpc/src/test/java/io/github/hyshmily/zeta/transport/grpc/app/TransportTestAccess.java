@@ -15,9 +15,11 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.app;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.transport.WorkerDiscovery;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.grpc.ManagedChannel;
@@ -38,7 +40,17 @@ public final class TransportTestAccess {
     @Nullable ScheduledExecutorService reconnector,
     int maxFrameBytes
   ) {
-    return GrpcTransport.forChannel(channel, listener, reconnector, maxFrameBytes);
+    return GrpcTransport.forChannel(channel, listener, PrefixSubscription.WILDCARD, reconnector, maxFrameBytes);
+  }
+
+  public static GrpcTransport forChannel(
+    ManagedChannel channel,
+    Consumer<WireFrame> listener,
+    PrefixSubscription initialSubscription,
+    @Nullable ScheduledExecutorService reconnector,
+    int maxFrameBytes
+  ) {
+    return GrpcTransport.forChannel(channel, listener, initialSubscription, reconnector, maxFrameBytes);
   }
 
   public static GrpcAppLinks createLinks(
@@ -55,8 +67,10 @@ public final class TransportTestAccess {
   ) {
     return GrpcAppLinks.create(
       appName,
+      ZetaAppProperties.DEFAULT_GROUP,
       identity,
       discovery,
+      () -> PrefixSubscription.WILDCARD,
       downlink,
       tuning,
       refreshMillis,

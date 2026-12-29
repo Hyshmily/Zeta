@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.transport.grpc.app;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.reporting.ReportMessage;
 import io.github.hyshmily.zeta.testkit.contract.ReportSinkContract;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
@@ -28,6 +29,7 @@ import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServerTestAccess;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.ConnectivityState;
@@ -50,7 +52,13 @@ class GrpcReportSinkTest implements ReportSinkContract {
   @Override
   public ReportSink createSink() {
     FakeManagedChannel channel = new FakeManagedChannel();
-    GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, new ManualScheduledExecutor(), MAX_FRAME);
+    GrpcTransport transport = GrpcTransport.forChannel(
+      channel,
+      frame -> {},
+      PrefixSubscription.WILDCARD,
+      new ManualScheduledExecutor(),
+      MAX_FRAME
+    );
     return new GrpcReportSink(id -> transport);
   }
 
@@ -75,17 +83,27 @@ class GrpcReportSinkTest implements ReportSinkContract {
   void readyTransportPassesTrueAndSendsDecodedReportOverInProcessChannel() throws Exception {
     String serverName = InProcessServerBuilder.generateName();
     BlockingQueue<WireFrame> received = new LinkedBlockingQueue<>();
-    TransportTuning tuning = new TransportTuning(MAX_FRAME, 16, 4096, 65_535, 30_000L, 10_000L, true, 22_500L);
+    TransportTuning tuning = new TransportTuning(MAX_FRAME, 16, 4096, 65_535, 30_000L, 10_000L, true, 22_500L, 0L);
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     try (GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, tuning, "order", null, null)) {
-      server.on(WireFrame.Tag.REPORT, received::add);
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> received.add(frame));
       server.start();
       ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
         .directExecutor()
         .maxInboundMessageSize(MAX_FRAME)
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+          )
+        )
         .build();
-      GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME);
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      );
       try {
         Await.until(transport::isConnected);
         GrpcReportSink sink = new GrpcReportSink(id -> "worker-0".equals(id) ? transport : null);
@@ -94,9 +112,8 @@ class GrpcReportSinkTest implements ReportSinkContract {
 
         WireFrame frame = received.poll(5, TimeUnit.SECONDS);
         assertThat(frame).isNotNull();
-        ReportMessage decoded = WireCodec.decodeReport(frame, (app, ts, epoch, size) -> true);
+        ReportMessage decoded = WireCodec.decodeReport(frame, (ts, epoch, size) -> true);
         assertThat(decoded).isNotNull();
-        assertThat(decoded.appName()).isEqualTo("order");
         assertThat(decoded.keys()).containsExactly("hot-key");
         assertThat(decoded.counts()).containsExactly(42L);
       } finally {
@@ -113,8 +130,16 @@ class GrpcReportSinkTest implements ReportSinkContract {
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     AtomicInteger lookups = new AtomicInteger();
     // Fails with NullPointerException only when WireCodec.encodeReport actually runs.
-    ReportMessage encodingProbe = new ReportMessage(1L, "order", 2L, 3L, new String[] { null }, new long[] { 1L }, 1);
-    try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME)) {
+    ReportMessage encodingProbe = new ReportMessage(1L, 2L, 3L, new String[] { null }, new long[] { 1L }, 1);
+    try (
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      )
+    ) {
       GrpcReportSink sink = new GrpcReportSink(id -> {
         lookups.incrementAndGet();
         return transport;
@@ -140,7 +165,15 @@ class GrpcReportSinkTest implements ReportSinkContract {
     FakeManagedChannel channel = new FakeManagedChannel();
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     AtomicInteger lookups = new AtomicInteger();
-    try (GrpcTransport transport = GrpcTransport.forChannel(channel, frame -> {}, scheduler, MAX_FRAME)) {
+    try (
+      GrpcTransport transport = GrpcTransport.forChannel(
+        channel,
+        frame -> {},
+        PrefixSubscription.WILDCARD,
+        scheduler,
+        MAX_FRAME
+      )
+    ) {
       GrpcReportSink sink = new GrpcReportSink(id -> {
         lookups.incrementAndGet();
         return transport;
@@ -157,6 +190,6 @@ class GrpcReportSinkTest implements ReportSinkContract {
   }
 
   private static ReportMessage report(String key, long count) {
-    return new ReportMessage(1L, "order", 2L, 3L, new String[] { key }, new long[] { count }, 1);
+    return new ReportMessage(1L, 2L, 3L, new String[] { key }, new long[] { count }, 1);
   }
 }

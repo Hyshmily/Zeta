@@ -49,7 +49,6 @@ import io.github.hyshmily.zeta.sync.SyncPolicy;
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncPublisher;
 import io.github.hyshmily.zeta.sync.local.SyncContext;
-import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
@@ -228,13 +227,13 @@ class ZetaMicrometerAutoConfigurationTest {
 
     NodeIdentity identity = NodeIdentity.resolve("metrics-node", 7);
     CacheSyncProperties syncProps = new CacheSyncProperties();
-    CacheSyncPublisher publisher = new CacheSyncPublisher(frame -> 0, syncProps, "orders", identity);
+    CacheSyncPublisher publisher = new CacheSyncPublisher(frame -> 0, syncProps, identity);
     BroadcastBuffer buffer = new BroadcastBuffer(scheduler, publisher, 50L, Runnable::run);
     buffer.record("k1", 10L, null);
     scheduler.advanceMillis(50L);
 
     ClusterHealth health = new ClusterHealth(10_000L);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L, "orders"));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L));
     ConsistentHashRing ring = new ConsistentHashRing(16);
     ring.rebuild(Set.of("worker-1"));
     DefaultKeyReporter reporter = new DefaultKeyReporter((worker, message) -> true, "orders", 16, 50, 1, ring, health);
@@ -280,15 +279,6 @@ class ZetaMicrometerAutoConfigurationTest {
       null,
       policies
     );
-    SyncReceiver syncListener = new SyncReceiver(
-      syncProps,
-      scheduler,
-      new SyncPolicy() {},
-      syncContext,
-      "orders",
-      clock,
-      identity
-    );
     WorkerListener workerListener = new WorkerListener(
       new DecisionProperties(),
       scheduler,
@@ -296,8 +286,7 @@ class ZetaMicrometerAutoConfigurationTest {
       new HeatPolicy() {},
       List.of(),
       HeatContextFactory.of(hotKeyCache, heatView, policies, keepWarm, lifecycle.ttlPolicy()),
-      null,
-      "orders"
+      null
     );
 
     long skipsBefore = VersionGuard.epochRegressSkips();
@@ -314,7 +303,6 @@ class ZetaMicrometerAutoConfigurationTest {
           providerOf(HealthView.class, health),
           providerOf(WorkerListener.class, workerListener),
           providerOf(BroadcastBuffer.class, buffer),
-          providerOf(SyncReceiver.class, syncListener),
           providerOf(KeyReporter.class, reporter),
           providerOf(AccessCounter.class, counter)
         )
@@ -335,8 +323,6 @@ class ZetaMicrometerAutoConfigurationTest {
       assertCounter("zeta.decision.cool.rejected", 0.0d);
       assertCounter("zeta.decision.epoch.regress.skipped", (double) skipsBefore);
       assertCounter("zeta.sync.refresh.dropped", 1.0d);
-      assertCounter("zeta.isolation.foreign.dropped", "plane", "decision", 0.0d);
-      assertCounter("zeta.isolation.foreign.dropped", "plane", "sync", 0.0d);
       assertGauge("zeta.reporter.queue.depth", 0.0d);
       assertCounter("zeta.reporter.dropped", 0.0d);
       assertCounter("zeta.reporter.dual.keys", 0.0d);
@@ -344,7 +330,7 @@ class ZetaMicrometerAutoConfigurationTest {
       assertGauge("zeta.reporter.pending.keys", 2.0d);
       assertCounter("zeta.reporter.queue.expired", "reason", "dead_worker", 0.0d);
       assertCounter("zeta.reporter.queue.expired", "reason", "stale", 0.0d);
-      assertThat(registry.getMeters()).hasSize(23);
+      assertThat(registry.getMeters()).hasSize(21);
       assertThat(registry.getMeters()).allSatisfy(meter -> {
         assertThat(meter.getId().getName()).doesNotEndWith(".total");
         assertThat(meter.getId().getDescription()).isNotBlank();
@@ -353,7 +339,6 @@ class ZetaMicrometerAutoConfigurationTest {
     } finally {
       reporter.stop();
       workerListener.destroy();
-      syncListener.destroy();
       keepWarm.destroy();
       buffer.destroy();
       counter.destroy();
@@ -376,7 +361,6 @@ class ZetaMicrometerAutoConfigurationTest {
         empty(HealthView.class),
         empty(WorkerListener.class),
         empty(BroadcastBuffer.class),
-        empty(SyncReceiver.class),
         empty(KeyReporter.class),
         empty(AccessCounter.class)
       )
@@ -403,7 +387,6 @@ class ZetaMicrometerAutoConfigurationTest {
         empty(HealthView.class),
         empty(WorkerListener.class),
         empty(BroadcastBuffer.class),
-        empty(SyncReceiver.class),
         providerOf(KeyReporter.class, unstarted),
         empty(AccessCounter.class)
       )
@@ -437,7 +420,6 @@ class ZetaMicrometerAutoConfigurationTest {
         empty(HealthView.class),
         empty(WorkerListener.class),
         providerOf(BroadcastBuffer.class, buffer),
-        empty(SyncReceiver.class),
         empty(KeyReporter.class),
         providerOf(AccessCounter.class, counter)
       )

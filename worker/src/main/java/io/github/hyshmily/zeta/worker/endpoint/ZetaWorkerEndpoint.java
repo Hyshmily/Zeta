@@ -589,6 +589,7 @@ public class ZetaWorkerEndpoint {
     Map<String, Object> identityView = new LinkedHashMap<>();
     identityView.put("nodeId", identity.nodeId());
     identityView.put("epoch", identity.epoch());
+    identityView.put("group", identity.group());
     info.put("identity", identityView);
     info.put("tenants", tenantViews);
     return info;
@@ -608,14 +609,19 @@ public class ZetaWorkerEndpoint {
     Map<String, Object> identityView = new LinkedHashMap<>();
     identityView.put("nodeId", identity.nodeId());
     identityView.put("epoch", identity.epoch());
+    identityView.put("group", identity.group());
     identityView.put("appName", tenant.appName());
     info.put("identity", identityView);
 
     SessionRegistry sessions = tenant.sessions();
+    SessionRegistry.SubscriptionStats stats = sessions.subscriptionStats();
     Map<String, Object> sessionView = new LinkedHashMap<>();
     sessionView.put("active", sessions.size());
     sessionView.put("opened", sessions.opened());
     sessionView.put("dropped", sessions.dropped());
+    sessionView.put("buckets", stats.buckets());
+    sessionView.put("wildcardSessions", stats.wildcardSessions());
+    sessionView.put("prefixSessions", stats.prefixSessions());
     info.put("sessions", sessionView);
 
     RuleResolver rules = tenant.rules();

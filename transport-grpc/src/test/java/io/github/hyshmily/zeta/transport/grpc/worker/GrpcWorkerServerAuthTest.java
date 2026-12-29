@@ -18,6 +18,7 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.TransportProperties;
@@ -47,7 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
-/** In-process tests for Worker {@code auth-token} validation and caller-owned executor retention on bind failure. */
+/** In-process tests for Worker {@code auth-token}, {@code group}, and executor retention on bind failure. */
 @ZetaIntegrationTest
 class GrpcWorkerServerAuthTest {
 
@@ -59,28 +60,53 @@ class GrpcWorkerServerAuthTest {
     30_000L,
     10_000L,
     true,
-    7_500L
+    7_500L,
+    0L
   );
 
   @Test
   void rejectsMissingOrWrongAuthTokenWithUnauthenticatedAndAcceptsMatchingToken() throws Exception {
     String serverName = InProcessServerBuilder.generateName();
     try (
-      GrpcWorkerServer server = new GrpcWorkerServer(
+      GrpcWorkerServer server = GrpcWorkerServerTestAccess.create(
         TUNING,
+        ZetaAppProperties.DEFAULT_GROUP,
         "order",
+        List.of("s3cr3t-token"),
         () -> InProcessServerBuilder.forName(serverName),
         null,
-        null,
-        List.of("s3cr3t-token")
+        null
       )
     ) {
-      server.on(WireFrame.Tag.REPORT, frame -> {});
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {});
       server.start();
 
-      assertThat(probeAuth(serverName, null)).isEqualTo(Status.Code.UNAUTHENTICATED);
-      assertThat(probeAuth(serverName, "wrong-token")).isEqualTo(Status.Code.UNAUTHENTICATED);
-      assertThat(probeAuth(serverName, "s3cr3t-token")).isEqualTo(Status.Code.OK);
+      assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, null)).isEqualTo(Status.Code.UNAUTHENTICATED);
+      assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "wrong-token")).isEqualTo(
+        Status.Code.UNAUTHENTICATED
+      );
+      assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "s3cr3t-token")).isEqualTo(Status.Code.OK);
+    }
+  }
+
+  @Test
+  void rejectsMismatchedOrBlankGroupBeforeStreamOpen() throws Exception {
+    String serverName = InProcessServerBuilder.generateName();
+    try (
+      GrpcWorkerServer server = GrpcWorkerServerTestAccess.create(
+        TUNING,
+        "payments",
+        "order",
+        List.of(),
+        () -> InProcessServerBuilder.forName(serverName),
+        null,
+        null
+      )
+    ) {
+      server.start();
+      assertThat(probeAuth(serverName, "default", null)).isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(probeAuth(serverName, " ", null)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(probeAuth(serverName, "payments", null)).isEqualTo(Status.Code.OK);
     }
   }
 
@@ -88,31 +114,33 @@ class GrpcWorkerServerAuthTest {
   void supportsDualActiveTokensAndLiveRotationWithoutDisconnectingExistingStream() throws Exception {
     String serverName = InProcessServerBuilder.generateName();
     try (
-      GrpcWorkerServer server = new GrpcWorkerServer(
+      GrpcWorkerServer server = GrpcWorkerServerTestAccess.create(
         TUNING,
+        ZetaAppProperties.DEFAULT_GROUP,
         "order",
+        List.of("token-a", "token-b"),
         () -> InProcessServerBuilder.forName(serverName),
         null,
-        null,
-        List.of("token-a", "token-b")
+        null
       )
     ) {
       AtomicInteger received = new AtomicInteger();
-      server.on(WireFrame.Tag.REPORT, frame -> received.incrementAndGet());
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> received.incrementAndGet());
       server.start();
 
-      assertThat(server.verifyAuthToken("token-a")).isTrue();
-      assertThat(server.verifyAuthToken("token-b")).isTrue();
-      assertThat(server.verifyAuthToken("token-c")).isFalse();
-      assertThat(server.verifyAuthToken(null)).isFalse();
-      assertThat(probeAuth(serverName, "token-a")).isEqualTo(Status.Code.OK);
-      assertThat(probeAuth(serverName, "token-b")).isEqualTo(Status.Code.OK);
-      assertThat(probeAuth(serverName, "token-c")).isEqualTo(Status.Code.UNAUTHENTICATED);
+      assertThat(server.verifyAuthToken("order", "token-a")).isTrue();
+      assertThat(server.verifyAuthToken("order", "token-b")).isTrue();
+      assertThat(server.verifyAuthToken("order", "token-c")).isFalse();
+      assertThat(server.verifyAuthToken("order", null)).isFalse();
+      assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "token-a")).isEqualTo(Status.Code.OK);
+      assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "token-b")).isEqualTo(Status.Code.OK);
+      assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "token-c")).isEqualTo(
+        Status.Code.UNAUTHENTICATED
+      );
 
-      // Keep an uplink established under token-a open across live rotation.
       ManagedChannel liveChannel = InProcessChannelBuilder.forName(serverName)
         .directExecutor()
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(authHeaders("token-a")))
+        .intercept(MetadataUtils.newAttachHeadersInterceptor(authHeaders(ZetaAppProperties.DEFAULT_GROUP, "token-a")))
         .build();
       try {
         CountDownLatch done = new CountDownLatch(1);
@@ -139,10 +167,12 @@ class GrpcWorkerServerAuthTest {
         uplink.onNext(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 1 }));
         Await.until(() -> received.get() == 1);
 
-        server.updateAuthTokens(List.of("token-b", "token-c"));
-        assertThat(probeAuth(serverName, "token-a")).isEqualTo(Status.Code.UNAUTHENTICATED);
-        assertThat(probeAuth(serverName, "token-b")).isEqualTo(Status.Code.OK);
-        assertThat(probeAuth(serverName, "token-c")).isEqualTo(Status.Code.OK);
+        server.updateAuthTokens("order", List.of("token-b", "token-c"));
+        assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "token-a")).isEqualTo(
+          Status.Code.UNAUTHENTICATED
+        );
+        assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "token-b")).isEqualTo(Status.Code.OK);
+        assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, "token-c")).isEqualTo(Status.Code.OK);
 
         uplink.onNext(new WireFrame(new byte[] { WireFrame.TAG_REPORT, 2 }));
         uplink.onCompleted();
@@ -150,9 +180,9 @@ class GrpcWorkerServerAuthTest {
         assertThat(error.get()).isNull();
         assertThat(received.get()).isEqualTo(2);
 
-        server.updateAuthTokens(List.of());
-        assertThat(server.verifyAuthToken(null)).isTrue();
-        assertThat(probeAuth(serverName, null)).isEqualTo(Status.Code.OK);
+        server.updateAuthTokens("order", List.of());
+        assertThat(server.verifyAuthToken("order", null)).isTrue();
+        assertThat(probeAuth(serverName, ZetaAppProperties.DEFAULT_GROUP, null)).isEqualTo(Status.Code.OK);
       } finally {
         liveChannel.shutdownNow();
         liveChannel.awaitTermination(2, TimeUnit.SECONDS);
@@ -167,9 +197,11 @@ class GrpcWorkerServerAuthTest {
     AtomicBoolean failFirst = new AtomicBoolean(true);
     String serverName = InProcessServerBuilder.generateName();
     try (
-      GrpcWorkerServer server = new GrpcWorkerServer(
+      GrpcWorkerServer server = GrpcWorkerServerTestAccess.create(
         TUNING,
+        ZetaAppProperties.DEFAULT_GROUP,
         "order",
+        List.of(),
         () -> {
           if (failFirst.compareAndSet(true, false)) {
             throw new IllegalStateException("simulated bind failure");
@@ -178,8 +210,7 @@ class GrpcWorkerServerAuthTest {
           return builder;
         },
         calls,
-        drains,
-        List.of()
+        drains
       )
     ) {
       assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class);
@@ -200,22 +231,58 @@ class GrpcWorkerServerAuthTest {
 
   @Test
   void rejectsBlankOrNullAuthTokensInsteadOfFailingOpen() {
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, "order", List.of("   "), null))
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of("   "),
+          null,
+          null
+        )
+      )
+    )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("auth-tokens");
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, "order", Arrays.asList("ok", null), null))
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          Arrays.asList("ok", null),
+          null,
+          null
+        )
+      )
+    )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("auth-tokens");
 
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of("tok-1"), null)) {
-      assertThatThrownBy(() -> server.updateAuthTokens(List.of("   ")))
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of("tok-1"),
+          null,
+          null
+        )
+      )
+    ) {
+      assertThatThrownBy(() -> server.updateAuthTokens("order", List.of("   ")))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("auth-tokens");
-      assertThatThrownBy(() -> server.updateAuthTokens(null))
+      assertThatThrownBy(() -> server.updateAuthTokens("order", null))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("auth-tokens");
-      assertThat(server.verifyAuthToken("tok-1")).isTrue();
-      assertThat(server.verifyAuthToken(null)).isFalse();
+      assertThat(server.verifyAuthToken("order", "tok-1")).isTrue();
+      assertThat(server.verifyAuthToken("order", null)).isFalse();
     }
   }
 
@@ -226,41 +293,69 @@ class GrpcWorkerServerAuthTest {
       "order",
       new GrpcWorkerServer.TenantAccess(List.of(), List.of("cn:zeta-test-app"))
     );
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, disabled, null, policy))
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        new GrpcWorkerServer.Config(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          disabled,
+          null,
+          policy,
+          null,
+          null,
+          null,
+          null
+        )
+      )
+    )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("requires mTLS");
 
     String serverName = InProcessServerBuilder.generateName();
     assertThatThrownBy(() ->
-      new GrpcWorkerServer(TUNING, () -> InProcessServerBuilder.forName(serverName), null, null, policy)
+      new GrpcWorkerServer(
+        new GrpcWorkerServer.Config(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          null,
+          null,
+          policy,
+          () -> InProcessServerBuilder.forName(serverName),
+          null,
+          null,
+          null
+        )
+      )
     )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("requires mTLS");
 
-    try (GrpcWorkerServer plaintext = new GrpcWorkerServer(0, TUNING, "order")) {
+    try (GrpcWorkerServer plaintext = new GrpcWorkerServer(GrpcWorkerServer.Config.singleTenant(0, TUNING, "order"))) {
       assertThat(plaintext.requiresClientAuth()).isFalse();
-      assertThat(plaintext.verifyClientCertificate(null)).isTrue();
-      assertThatThrownBy(() -> plaintext.updateAllowedClientIdentities(List.of("cn:zeta-test-app")))
+      assertThat(plaintext.verifyClientCertificate("order", null)).isTrue();
+      assertThatThrownBy(() -> plaintext.updateAllowedClientIdentities("order", List.of("cn:zeta-test-app")))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("requires mTLS");
-      assertThatThrownBy(() -> plaintext.updateAllowedClientIdentities(List.of("uri:*")))
+      assertThatThrownBy(() -> plaintext.updateAllowedClientIdentities("order", List.of("uri:*")))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("invalid identity patterns");
     }
   }
 
-  private static Metadata authHeaders(String token) {
-    Metadata headers = TransportMethods.handshakeHeaders("order", "app-1");
+  private static Metadata authHeaders(String group, String token) {
+    Metadata headers = TransportMethods.handshakeHeaders("order", group, "app-1");
     if (token != null) {
       headers.put(TransportMethods.AUTH_TOKEN, token);
     }
     return headers;
   }
 
-  private static Status.Code probeAuth(String serverName, String token) throws InterruptedException {
+  private static Status.Code probeAuth(String serverName, String group, String token) throws InterruptedException {
     ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
       .directExecutor()
-      .intercept(MetadataUtils.newAttachHeadersInterceptor(authHeaders(token)))
+      .intercept(MetadataUtils.newAttachHeadersInterceptor(authHeaders(group, token)))
       .build();
     try {
       CountDownLatch done = new CountDownLatch(1);

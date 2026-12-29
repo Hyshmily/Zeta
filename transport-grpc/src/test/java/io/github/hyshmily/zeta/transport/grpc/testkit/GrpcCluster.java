@@ -15,9 +15,10 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.testkit;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.sync.Await;
-import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.SessionTarget;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.app.GrpcAppLinks;
@@ -71,7 +72,8 @@ public final class GrpcCluster implements AutoCloseable {
     30_000L,
     10_000L,
     true,
-    22_500L
+    22_500L,
+    0L
   );
 
   private static final Duration SHUTDOWN_TIMEOUT = Duration.ofSeconds(3);
@@ -335,23 +337,23 @@ public final class GrpcCluster implements AutoCloseable {
         workerDrainExecutor
       );
       for (Map.Entry<WireFrame.Tag, Consumer<WireFrame>> entry : builder.globalWorkerHandlers.entrySet()) {
-        worker.on(entry.getKey(), entry.getValue());
+        worker.on(entry.getKey(), (ignored, frame) -> entry.getValue().accept(frame));
       }
       for (Map.Entry<WireFrame.Tag, Consumer<WireFrame>> entry : builder.workerHandlers
         .getOrDefault(w, Map.of())
         .entrySet()) {
-        worker.on(entry.getKey(), entry.getValue());
+        worker.on(entry.getKey(), (ignored, frame) -> entry.getValue().accept(frame));
       }
       SessionHook hook = builder.workerSessionHooks.get(w);
       if (hook != null) {
-        worker.onSessionOpened(hook.greeting(), hook.onOpened());
-      } else {
-        // Every Worker greets a new session with its authoritative node id, which is how the App
-        // learns the routing key for this connection.
-        WireFrame greeting = WireCodec.encodeHeartbeat(
-          new WorkerHeartbeatMessage(0L, workerNodeIds.get(w), 1L, tenant)
+        Consumer<SessionTarget> onOpened = hook.onOpened();
+        worker.onSessionOpened(
+          hook.greeting() == null ? null : ignored -> hook.greeting().get(),
+          onOpened == null ? null : (ignored, target) -> onOpened.accept(target)
         );
-        worker.onSessionOpened(() -> greeting, null);
+      } else {
+        WireFrame greeting = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(0L, workerNodeIds.get(w), 1L));
+        worker.onSessionOpened(ignored -> greeting, null);
       }
       built.add(worker);
     }
@@ -424,7 +426,9 @@ public final class GrpcCluster implements AutoCloseable {
       }
     }
     channelBuilder.intercept(
-      MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(tenant, instanceId))
+      MetadataUtils.newAttachHeadersInterceptor(
+        TransportMethods.handshakeHeaders(tenant, ZetaAppProperties.DEFAULT_GROUP, instanceId)
+      )
     );
     ManagedChannel channel = channelBuilder.build();
     channelMatrix[appIdx][workerIdx] = channel;
@@ -484,7 +488,7 @@ public final class GrpcCluster implements AutoCloseable {
     return ((long) appIdx << 32) | (workerIdx & 0xFFFF_FFFFL);
   }
 
-  private record SessionHook(@Nullable Supplier<WireFrame> greeting, @Nullable Consumer<FrameSender> onOpened) {}
+  private record SessionHook(@Nullable Supplier<WireFrame> greeting, @Nullable Consumer<SessionTarget> onOpened) {}
 
   /** Programmatic builder for configuring and launching an in-process {@link GrpcCluster}. */
   public static final class Builder {
@@ -580,7 +584,7 @@ public final class GrpcCluster implements AutoCloseable {
     public Builder workerSessionOpened(
       int workerIdx,
       @Nullable Supplier<WireFrame> greeting,
-      @Nullable Consumer<FrameSender> onOpened
+      @Nullable Consumer<SessionTarget> onOpened
     ) {
       workerSessionHooks.put(workerIdx, new SessionHook(greeting, onOpened));
       return this;

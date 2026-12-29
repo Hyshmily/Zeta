@@ -64,46 +64,37 @@ class ProtocolAndClockSimTest {
   @Test
   void survivesPoisonTruncatedAndOversizedFramesWithoutDisruptingValidTraffic(VirtualClock clock) {
     try (ZetaFixture fixture = ZetaFixture.builder().clock(clock).build()) {
-      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "w0", 1L, "test-app"));
+      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "w0", 1L));
       fixture.zeta().put("sync:victim", "alive");
 
-      byte[] validDecision = WireCodec.encodeDecision("hot:ok", DecisionKind.HOT, 5L, 1L, 1L, "w0", "test-app").bytes();
+      byte[] validDecision = WireCodec.encodeDecision("hot:ok", DecisionKind.HOT, 5L, 1L, 1L, "w0").bytes();
       WireFrame truncatedDecision = new WireFrame(Arrays.copyOf(validDecision, validDecision.length - 2));
-      WireFrame badVersionDecision = WireCodec.encodeDecision(
-        "hot:bad",
-        DecisionKind.HOT,
-        0L,
-        1L,
-        1L,
-        "w0",
-        "test-app"
-      );
-      WireFrame badEpochDecision = WireCodec.encodeDecision("hot:neg", DecisionKind.HOT, 1L, -1L, 1L, "w0", "test-app");
+      WireFrame badVersionDecision = WireCodec.encodeDecision("hot:bad", DecisionKind.HOT, 0L, 1L, 1L, "w0");
+      WireFrame badEpochDecision = WireCodec.encodeDecision("hot:neg", DecisionKind.HOT, 1L, -1L, 1L, "w0");
 
-      assertThatThrownBy(() -> WireCodec.decodeDecision(truncatedDecision, app -> true)).isInstanceOf(
+      assertThatThrownBy(() -> WireCodec.decodeDecision(truncatedDecision)).isInstanceOf(
         IllegalArgumentException.class
       );
-      assertThat(WireCodec.decodeDecision(badVersionDecision, app -> true)).isNull();
-      assertThat(WireCodec.decodeDecision(badEpochDecision, app -> true)).isNull();
+      assertThatThrownBy(() -> WireCodec.decodeDecision(badVersionDecision)).isInstanceOf(
+        IllegalArgumentException.class
+      );
+      assertThatThrownBy(() -> WireCodec.decodeDecision(badEpochDecision)).isInstanceOf(IllegalArgumentException.class);
 
-      byte[] validSync = WireCodec.encodeSync("test-app", "peer", 9L, SyncType.INVALIDATE, 1L, 50L, "k").bytes();
+      byte[] validSync = WireCodec.encodeSync("peer", 9L, SyncType.INVALIDATE, 1L, 50L, "k").bytes();
       WireFrame truncatedSync = new WireFrame(Arrays.copyOf(validSync, validSync.length - 1));
       WireFrame trailingSync = new WireFrame(Arrays.copyOf(validSync, validSync.length + 1));
-      assertThatThrownBy(() -> WireCodec.decodeSync(truncatedSync, app -> true, "self")).isInstanceOf(
+      assertThatThrownBy(() -> WireCodec.decodeSync(truncatedSync, "self")).isInstanceOf(
         IllegalArgumentException.class
       );
-      assertThat(WireCodec.decodeSync(trailingSync, app -> true, "self")).isNull();
+      assertThatThrownBy(() -> WireCodec.decodeSync(trailingSync, "self")).isInstanceOf(IllegalArgumentException.class);
 
       fixture.workerListener().onFrame(badVersionDecision);
-      fixture
-        .workerListener()
-        .onFrame(WireCodec.encodeDecision("hot:ok", DecisionKind.HOT, 5L, 1L, 2L, "w0", "test-app"));
+      fixture.workerListener().onFrame(WireCodec.encodeDecision("hot:ok", DecisionKind.HOT, 5L, 1L, 2L, "w0"));
       fixture.syncListener().onFrame(trailingSync);
       fixture
         .syncListener()
         .onFrame(
           WireCodec.encodeSync(
-            "test-app",
             "peer",
             9L,
             SyncType.INVALIDATE,
@@ -137,13 +128,13 @@ class ProtocolAndClockSimTest {
   @Test
   void reconcilesOrderedMultiChunkSnapshotAndSkipsReconcileWhenReordered(VirtualClock clock) {
     try (ZetaFixture fixture = ZetaFixture.builder().clock(clock).build()) {
-      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "w0", 1L, "test-app"));
+      fixture.clusterHealth().onHeartbeat(new WorkerHeartbeatMessage(1L, "w0", 1L));
       fixture
         .workerListener()
-        .onFrame(WireCodec.encodeDecision("stale:below-fence", DecisionKind.HOT, 10L, 1L, 1L, "w0", "test-app"));
+        .onFrame(WireCodec.encodeDecision("stale:below-fence", DecisionKind.HOT, 10L, 1L, 1L, "w0"));
       fixture
         .workerListener()
-        .onFrame(WireCodec.encodeDecision("live:above-fence", DecisionKind.HOT, 500L, 1L, 2L, "w0", "test-app"));
+        .onFrame(WireCodec.encodeDecision("live:above-fence", DecisionKind.HOT, 500L, 1L, 2L, "w0"));
       fixture.drainTasks();
       assertThat(fixture.heatView().isClusterHot("stale:below-fence")).isTrue();
       assertThat(fixture.heatView().isClusterHot("live:above-fence")).isTrue();
@@ -153,9 +144,9 @@ class ProtocolAndClockSimTest {
         all.add(new HotSnapshot.Entry("snap:" + i, 50L + i));
       }
       List<WireFrame> orderedChunks = List.of(
-        WireCodec.encodeHotSnapshot(new HotSnapshot(100L, "w0", 1L, 200L, 0, false, all.subList(0, 40), "test-app")),
-        WireCodec.encodeHotSnapshot(new HotSnapshot(100L, "w0", 1L, 200L, 1, false, all.subList(40, 80), "test-app")),
-        WireCodec.encodeHotSnapshot(new HotSnapshot(100L, "w0", 1L, 200L, 2, true, all.subList(80, 120), "test-app"))
+        WireCodec.encodeHotSnapshot(new HotSnapshot(100L, "w0", 1L, 200L, 0, false, all.subList(0, 40))),
+        WireCodec.encodeHotSnapshot(new HotSnapshot(100L, "w0", 1L, 200L, 1, false, all.subList(40, 80))),
+        WireCodec.encodeHotSnapshot(new HotSnapshot(100L, "w0", 1L, 200L, 2, true, all.subList(80, 120)))
       );
       for (WireFrame chunk : orderedChunks) {
         fixture.workerListener().onSnapshot(chunk);
@@ -169,18 +160,18 @@ class ProtocolAndClockSimTest {
 
       fixture
         .workerListener()
-        .onFrame(WireCodec.encodeDecision("keep:on-broken", DecisionKind.HOT, 180L, 1L, 3L, "w0", "test-app"));
+        .onFrame(WireCodec.encodeDecision("keep:on-broken", DecisionKind.HOT, 180L, 1L, 3L, "w0"));
       fixture.drainTasks();
       List<WireFrame> shuffled = new ArrayList<>(
         List.of(
           WireCodec.encodeHotSnapshot(
-            new HotSnapshot(101L, "w0", 1L, 300L, 0, false, List.of(new HotSnapshot.Entry("reord:0", 250L)), "test-app")
+            new HotSnapshot(101L, "w0", 1L, 300L, 0, false, List.of(new HotSnapshot.Entry("reord:0", 250L)))
           ),
           WireCodec.encodeHotSnapshot(
-            new HotSnapshot(101L, "w0", 1L, 300L, 1, false, List.of(new HotSnapshot.Entry("reord:1", 251L)), "test-app")
+            new HotSnapshot(101L, "w0", 1L, 300L, 1, false, List.of(new HotSnapshot.Entry("reord:1", 251L)))
           ),
           WireCodec.encodeHotSnapshot(
-            new HotSnapshot(101L, "w0", 1L, 300L, 2, true, List.of(new HotSnapshot.Entry("reord:2", 252L)), "test-app")
+            new HotSnapshot(101L, "w0", 1L, 300L, 2, true, List.of(new HotSnapshot.Entry("reord:2", 252L)))
           )
         )
       );
@@ -213,7 +204,6 @@ class ProtocolAndClockSimTest {
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       frame -> 1,
       new WorkerIdentity("w0", 1L),
-      "test-app",
       metrics,
       10_000L,
       1_024L
@@ -239,7 +229,7 @@ class ProtocolAndClockSimTest {
       60_000L,
       true
     );
-    ReportConsumer consumer = new ReportConsumer(pipeline, 1L, metrics, "test-app");
+    ReportConsumer consumer = new ReportConsumer(pipeline, 1L, metrics);
     dispatcher.start();
     try {
       long now = clock.wallMillis();
@@ -270,7 +260,7 @@ class ProtocolAndClockSimTest {
 
   private static WireFrame report(String key, long timestampMs, long count) {
     return WireCodec.encodeReport(
-      new ReportMessage(1L, "test-app", timestampMs, 1L, new String[] { key }, new long[] { count }, 1)
+      new ReportMessage(1L, timestampMs, 1L, new String[] { key }, new long[] { count }, 1)
     );
   }
 }

@@ -23,6 +23,7 @@ import io.github.hyshmily.zeta.autoconfigure.ZetaWarmProperties;
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.policy.KeyPolicyView.Source;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.Merge;
@@ -54,6 +55,7 @@ public final class KeyPolicyStore {
   private static final FrozenEntry[] EMPTY_ENTRIES = new FrozenEntry[0];
 
   private final ConcurrentMap<KeyPattern, ProgrammaticDeclaration> programmatic = new ConcurrentHashMap<>();
+  private final Set<String> explicitSubscriptions = new LinkedHashSet<>();
   private final Map<KeyPattern, TriggerOverride> yamlOverrides;
   private final ZetaCacheProperties cacheProperties;
   private final ZetaWarmProperties warmProperties;
@@ -186,6 +188,54 @@ public final class KeyPolicyStore {
       }
       this.fallbackBatchLoader = loader;
     }
+  }
+
+  /** Registers explicit literal downlink prefixes or bare {@code "*"} before freeze. */
+  public void addExplicitSubscriptions(String... prefixes) {
+    Objects.requireNonNull(prefixes, "prefixes must not be null");
+    for (String prefix : prefixes) {
+      PrefixSubscription.requireValidEntry(prefix);
+    }
+    synchronized (writeLock) {
+      assertNotFrozen("register subscriptions");
+      for (String prefix : prefixes) {
+        explicitSubscriptions.add(prefix);
+      }
+    }
+  }
+
+  /** Returns the immutable set of explicit subscriptions declared via {@code KeyPolicyRegistry.subscribe}. */
+  public Set<String> explicitSubscriptions() {
+    synchronized (writeLock) {
+      return Set.copyOf(explicitSubscriptions);
+    }
+  }
+
+  /** Returns the canonical leading literals of all declared exact, prefix, and template patterns. */
+  public Set<String> declaredPrefixes() {
+    FrozenSnapshot snapshot = frozen;
+    Set<KeyPattern> patterns;
+    if (snapshot != null) {
+      patterns = snapshot.byPattern().keySet();
+    } else {
+      synchronized (writeLock) {
+        patterns = new LinkedHashSet<>(programmatic.keySet());
+        patterns.addAll(yamlOverrides.keySet());
+      }
+    }
+    if (patterns.isEmpty()) {
+      return Set.of();
+    }
+    Set<String> prefixes = new LinkedHashSet<>(CollectionSizing.capacity(patterns.size()));
+    for (KeyPattern pattern : patterns) {
+      prefixes.add(pattern.literal());
+    }
+    return Set.copyOf(prefixes);
+  }
+
+  /** Returns whether either a single-key or batch fallback loader is registered. */
+  public boolean hasFallbackLoader() {
+    return fallbackLoader != null || fallbackBatchLoader != null;
   }
 
   /** Validates every declared pattern and freezes the store into an immutable snapshot. */

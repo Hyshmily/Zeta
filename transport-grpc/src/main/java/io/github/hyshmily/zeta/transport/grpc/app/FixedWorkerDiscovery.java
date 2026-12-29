@@ -55,9 +55,7 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
    *                                  malformed, an IPv6 literal is unbracketed, or an endpoint repeats
    */
   public FixedWorkerDiscovery(List<String> workers, int defaultPort) {
-    if (defaultPort < 1 || defaultPort > 65_535) {
-      throw new IllegalArgumentException("defaultPort must be in [1, 65535], got: " + defaultPort);
-    }
+    WorkerUri.requirePort(defaultPort, "defaultPort");
     List<WorkerEndpoint> parsed = new ArrayList<>(workers.size());
     Set<WorkerEndpoint> seen = new HashSet<>(CollectionSizing.capacity(workers.size()));
     for (String worker : workers) {
@@ -144,10 +142,6 @@ public final class FixedWorkerDiscovery implements WorkerDiscovery {
   }
 
   private static int parsePort(String rawPort, String address) {
-    try {
-      return Integer.parseInt(rawPort);
-    } catch (NumberFormatException e) {
-      throw new IllegalArgumentException("Worker port is not a number, got: " + address, e);
-    }
+    return WorkerUri.parsePort(rawPort, "Worker port", address);
   }
 }

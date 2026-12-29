@@ -80,7 +80,7 @@ public class SessionBroadcastBenchmark {
     drainExecutor = Executors.newSingleThreadExecutor(new ZetaThreadFactory("bench-session-drain"));
     if ("sharded".equals(mode)) {
       fanoutExecutor = Executors.newFixedThreadPool(FANOUT_SHARDS, new ZetaThreadFactory("bench-fanout"));
-      registry = new SessionRegistry(FANOUT_SHARDS, MAX_BATCH_BYTES, fanoutExecutor);
+      registry = new SessionRegistry(FANOUT_SHARDS, MAX_BATCH_BYTES, 0L, fanoutExecutor, null);
     } else {
       fanoutExecutor = null;
       registry = new SessionRegistry();
@@ -91,11 +91,9 @@ public class SessionBroadcastBenchmark {
       100L,
       1L,
       1_700_000_000_000L,
-      "worker-01",
-      "bench-app"
+      "worker-01"
     );
     syncFrame = WireCodec.encodeSync(
-      "bench-app",
       EXCLUDED_INSTANCE,
       1L,
       SyncType.INVALIDATE,

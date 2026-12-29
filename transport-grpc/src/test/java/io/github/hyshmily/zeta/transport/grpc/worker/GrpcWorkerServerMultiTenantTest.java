@@ -18,11 +18,13 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.CallOptions;
@@ -58,32 +60,71 @@ class GrpcWorkerServerMultiTenantTest {
     30_000L,
     10_000L,
     true,
-    7_500L
+    7_500L,
+    0L
   );
 
   @Test
   void rejectsInvalidTenantConfigurationMaps() {
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, null, null, Map.of())).isInstanceOf(
-      IllegalArgumentException.class
-    );
     assertThatThrownBy(() ->
       new GrpcWorkerServer(
-        0,
-        TUNING,
-        null,
-        null,
-        Map.of("  ", new GrpcWorkerServer.TenantAccess(List.of("t"), List.of()))
+        new GrpcWorkerServer.Config(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          null,
+          null,
+          Map.of(),
+          null,
+          null,
+          null,
+          null
+        )
+      )
+    ).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        new GrpcWorkerServer.Config(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          null,
+          null,
+          Map.of("  ", new GrpcWorkerServer.TenantAccess(List.of("t"), List.of())),
+          null,
+          null,
+          null,
+          null
+        )
       )
     ).isInstanceOf(IllegalArgumentException.class);
     Map<String, GrpcWorkerServer.TenantAccess> nullAccess = new HashMap<>();
     nullAccess.put("order", null);
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, null, null, nullAccess)).isInstanceOf(
-      NullPointerException.class
-    );
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        new GrpcWorkerServer.Config(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          null,
+          null,
+          nullAccess,
+          null,
+          null,
+          null,
+          null
+        )
+      )
+    ).isInstanceOf(NullPointerException.class);
     assertThatThrownBy(() -> new GrpcWorkerServer.TenantAccess(null, List.of())).isInstanceOf(
       IllegalStateException.class
     );
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, "   ")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> GrpcWorkerServer.Config.singleTenant(0, TUNING, "   ")).isInstanceOf(
+      IllegalArgumentException.class
+    );
+    assertThatThrownBy(() ->
+      GrpcWorkerServer.Config.singleTenant(0, "bad!group", TUNING, "order", List.of(), null, null)
+    ).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
@@ -95,10 +136,11 @@ class GrpcWorkerServerMultiTenantTest {
     try (GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, TUNING, config, null, null)) {
       server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {
         assertThat(server.currentPeerAppName()).isEqualTo(tenant);
+        assertThat(server.currentPeerGroup()).isEqualTo(ZetaAppProperties.DEFAULT_GROUP);
         uplinkTenants.add(tenant);
       });
       server.onSessionOpened(
-        tenant -> WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-0", 1L, tenant)),
+        tenant -> WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-" + tenant, 1L)),
         (tenant, sender) -> hookTenants.add(tenant)
       );
       server.start();
@@ -109,18 +151,11 @@ class GrpcWorkerServerMultiTenantTest {
       assertThatThrownBy(() -> server.broadcast(new WireFrame(new byte[] { WireFrame.TAG_DECISION, 1 }))).isInstanceOf(
         IllegalStateException.class
       );
-      assertThatThrownBy(() -> server.updateAuthTokens(List.of("a"))).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> server.verifyAuthToken("a")).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> server.updateAllowedClientIdentities(List.of("cn:a"))).isInstanceOf(
-        IllegalStateException.class
-      );
-      assertThatThrownBy(() -> server.verifyClientCertificate(null)).isInstanceOf(IllegalStateException.class);
       assertThatThrownBy(() -> server.sessions("missing")).isInstanceOf(IllegalArgumentException.class);
       assertThatThrownBy(() ->
         server.broadcast("missing", new WireFrame(new byte[] { WireFrame.TAG_DECISION, 1 }))
       ).isInstanceOf(IllegalArgumentException.class);
 
-      // Handshake checks: blank -> INVALID_ARGUMENT, unknown tenant -> PERMISSION_DENIED, bad token -> UNAUTHENTICATED.
       assertThat(probeStatus(serverName, " ", "i-1", "tok-order")).isEqualTo(Status.Code.INVALID_ARGUMENT);
       assertThat(probeStatus(serverName, "order", " ", "tok-order")).isEqualTo(Status.Code.INVALID_ARGUMENT);
       assertThat(probeStatus(serverName, "unknown", "i-1", "tok-order")).isEqualTo(Status.Code.PERMISSION_DENIED);
@@ -140,32 +175,28 @@ class GrpcWorkerServerMultiTenantTest {
         openDownlink(pay1, pay1Inbox);
         Await.until(() -> server.sessions("order").size() == 2 && server.sessions("pay").size() == 1);
 
-        assertThat(WireCodec.decodeHeartbeat(order1Inbox.poll(5, TimeUnit.SECONDS)).appName()).isEqualTo("order");
-        assertThat(WireCodec.decodeHeartbeat(order2Inbox.poll(5, TimeUnit.SECONDS)).appName()).isEqualTo("order");
-        assertThat(WireCodec.decodeHeartbeat(pay1Inbox.poll(5, TimeUnit.SECONDS)).appName()).isEqualTo("pay");
+        assertThat(WireCodec.decodeHeartbeat(order1Inbox.poll(5, TimeUnit.SECONDS)).workerId()).isEqualTo("w-order");
+        assertThat(WireCodec.decodeHeartbeat(order2Inbox.poll(5, TimeUnit.SECONDS)).workerId()).isEqualTo("w-order");
+        assertThat(WireCodec.decodeHeartbeat(pay1Inbox.poll(5, TimeUnit.SECONDS)).workerId()).isEqualTo("w-pay");
         assertThat(hookTenants).containsExactlyInAnyOrder("order", "order", "pay");
 
-        // Broadcast to "order" only; "pay" receives nothing.
         WireFrame orderDecision = new WireFrame(new byte[] { WireFrame.TAG_DECISION, 11 });
         assertThat(server.broadcast("order", orderDecision)).isEqualTo(2);
         assertThat(order1Inbox.poll(5, TimeUnit.SECONDS).bytes()).isEqualTo(orderDecision.bytes());
         assertThat(order2Inbox.poll(5, TimeUnit.SECONDS).bytes()).isEqualTo(orderDecision.bytes());
         assertThat(pay1Inbox).isEmpty();
 
-        // Broadcast with exclude hits only order-2.
         WireFrame orderSync = new WireFrame(new byte[] { WireFrame.TAG_SYNC, 22 });
         assertThat(server.broadcast("order", orderSync, "order-1")).isEqualTo(1);
         assertThat(order2Inbox.poll(5, TimeUnit.SECONDS).bytes()).isEqualTo(orderSync.bytes());
         assertThat(order1Inbox).isEmpty();
         assertThat(pay1Inbox).isEmpty();
 
-        // Tenant-aware uplink handler receives authenticated tenant name.
         sendOneReport(order1);
         sendOneReport(pay1);
         Await.until(() -> uplinkTenants.size() == 2);
         assertThat(uplinkTenants).containsExactlyInAnyOrder("order", "pay");
 
-        // Per-tenant token rotation updates only the targeted tenant.
         server.updateAuthTokens("order", List.of("tok-order-v2"));
         assertThat(server.verifyAuthToken("order", "tok-order")).isFalse();
         assertThat(server.verifyAuthToken("order", "tok-order-v2")).isTrue();
@@ -247,7 +278,7 @@ class GrpcWorkerServerMultiTenantTest {
     String instanceId,
     @Nullable String token
   ) {
-    Metadata headers = TransportMethods.handshakeHeaders(tenant, instanceId);
+    Metadata headers = TransportMethods.handshakeHeaders(tenant, ZetaAppProperties.DEFAULT_GROUP, instanceId);
     if (token != null) {
       headers.put(TransportMethods.AUTH_TOKEN, token);
     }
@@ -260,7 +291,7 @@ class GrpcWorkerServerMultiTenantTest {
   private static void openDownlink(ManagedChannel channel, BlockingQueue<WireFrame> inbox) {
     ClientCalls.asyncServerStreamingCall(
       channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-      TransportMethods.Empty.INSTANCE,
+      WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
       new StreamObserver<>() {
         @Override
         public void onNext(WireFrame frame) {

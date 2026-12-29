@@ -240,10 +240,7 @@ final class PipelineReplayHarness {
     long maxAcceptedEntries = Math.max(65_536L, 4L * liveCapacity);
 
     FrameSender appReceiver = frame -> {
-      WorkerDecision decision = WireCodec.decodeDecision(frame, APP_NAME::equals);
-      if (decision == null) {
-        return 0;
-      }
+      WorkerDecision decision = WireCodec.decodeDecision(frame);
       long nowMs = currentMonoRef.get();
       String key = decision.key();
       if (decision.kind() == DecisionKind.HOT) {
@@ -268,7 +265,6 @@ final class PipelineReplayHarness {
     WorkerBroadcaster broadcaster = new WorkerBroadcaster(
       appReceiver,
       new WorkerIdentity(WORKER_ID, WORKER_EPOCH),
-      APP_NAME,
       metrics,
       DetectionSettings.MAX_DECISION_AGE_MS,
       maxAcceptedEntries
@@ -303,7 +299,7 @@ final class PipelineReplayHarness {
     SliceTotalWindow trafficWindow = new SliceTotalWindow(geometry);
     long retentionMs = Math.max(DetectionSettings.MIN_RETENTION_MS, geometry.windowMs());
     DetectionPipeline pipeline = new DetectionPipeline(detector, rules, registry, trackedSink, retentionMs, true);
-    ReportConsumer reportConsumer = new ReportConsumer(pipeline, WORKER_EPOCH, metrics, APP_NAME, trafficWindow);
+    ReportConsumer reportConsumer = new ReportConsumer(pipeline, WORKER_EPOCH, metrics, trafficWindow);
 
     SingleWorkerHealth healthView = new SingleWorkerHealth();
     ConsistentHashRing ring = new ConsistentHashRing(RING_VIRTUAL_NODES);

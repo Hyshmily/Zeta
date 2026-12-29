@@ -21,6 +21,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAutoConfiguration;
 import io.github.hyshmily.zeta.autoconfigure.ZetaClusterAutoConfiguration;
 import io.github.hyshmily.zeta.autoconfigure.ZetaRuntimeAutoConfiguration;
@@ -103,8 +104,8 @@ class ZetaGrpcTransportAutoConfigurationTest {
       new ZetaThreadFactory("zeta-test-cfg-rec")
     );
     try (GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, tuning(), "order", null, null)) {
-      WireFrame greeting = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "worker-0", 1L, "order"));
-      server.onSessionOpened(() -> greeting, null);
+      WireFrame greeting = WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "worker-0", 1L));
+      server.onSessionOpened(tenant -> greeting, null);
       server.start();
       SyncReceiver listener = mock(SyncReceiver.class);
       AtomicReference<WireFrame> received = new AtomicReference<>();
@@ -136,7 +137,9 @@ class ZetaGrpcTransportAutoConfigurationTest {
                     .executor(callExecutor)
                     .maxInboundMessageSize(tuning().maxInboundMessageBytes())
                     .intercept(
-                      MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1"))
+                      MetadataUtils.newAttachHeadersInterceptor(
+                        TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+                      )
                     )
                     .build();
                   channels.add(channel);
@@ -158,11 +161,11 @@ class ZetaGrpcTransportAutoConfigurationTest {
           assertThat(context).hasNotFailed();
           GrpcAppLinks links = context.getBean(GrpcAppLinks.class);
           Await.until(() -> server.sessions().size() == 1 && links.transport("worker-0") != null);
-          server.broadcast(WireCodec.encodeSync("order", "peer-1", 1L, SyncType.INVALIDATE, 1L, 7L, "cache-key"));
+          server.broadcast(WireCodec.encodeSync("peer-1", 1L, SyncType.INVALIDATE, 1L, 7L, "cache-key"));
           Await.until(() -> received.get() != null);
-          assertThat(
-            ((WireCodec.SingleSync) WireCodec.decodeSync(received.get(), app -> true, "app-1")).event().key()
-          ).isEqualTo("cache-key");
+          assertThat(((WireCodec.SingleSync) WireCodec.decodeSync(received.get(), "app-1")).event().key()).isEqualTo(
+            "cache-key"
+          );
         });
     } finally {
       for (ManagedChannel channel : channels) {
@@ -363,6 +366,6 @@ class ZetaGrpcTransportAutoConfigurationTest {
   }
 
   private static TransportTuning tuning() {
-    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L);
+    return new TransportTuning(1 << 20, 64, 1 << 20, 256 * 1024, 30_000L, 10_000L, true, 7_500L, 0L);
   }
 }

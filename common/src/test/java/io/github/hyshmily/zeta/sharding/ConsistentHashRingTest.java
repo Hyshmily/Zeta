@@ -305,7 +305,7 @@ class ConsistentHashRingTest {
     assertThat(ring.rebuildIfPossible(view)).containsExactlyInAnyOrder("node-a", "node-b", "node-c");
 
     // Mark node-b draining before rebuilding: locateNode must immediately skip it.
-    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "node-b", 1L, null, WorkerState.DRAINING));
+    view.onHeartbeat(new WorkerHeartbeatMessage(1L, "node-b", 1L, WorkerState.DRAINING));
     for (int i = 0; i < 200; i++) {
       assertThat(ring.locateNode("drain-key-" + i, view)).isIn("node-a", "node-c");
     }
@@ -316,7 +316,7 @@ class ConsistentHashRingTest {
   }
 
   private static WorkerHeartbeatMessage heartbeat(String workerId) {
-    return new WorkerHeartbeatMessage(0L, workerId, 1L, null);
+    return new WorkerHeartbeatMessage(0L, workerId, 1L);
   }
 
   @Test

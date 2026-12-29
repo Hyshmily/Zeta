@@ -47,6 +47,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -433,11 +434,11 @@ public class WorkerAutoConfiguration {
    */
   @Bean
   @ConditionalOnMissingBean
-  public WorkerIdentity workerIdentity() {
+  public WorkerIdentity workerIdentity(ZetaAppProperties appProperties) {
     String workerId = resolveWorkerId(properties.getNodeId(), System::getenv);
     String epochFile = properties.getEpochFile();
     Path epochPath = epochFile == null || epochFile.isBlank() ? null : Path.of(epochFile.trim());
-    return new WorkerIdentity(workerId, WorkerEpochStore.initEpoch(workerId, epochPath));
+    return new WorkerIdentity(workerId, WorkerEpochStore.initEpoch(workerId, epochPath), appProperties.getGroup());
   }
 
   static String resolveWorkerId(@Nullable String configuredNodeId, Function<String, @Nullable String> env) {
@@ -533,11 +534,18 @@ public class WorkerAutoConfiguration {
         );
       }
       GrpcWorkerServer server = new GrpcWorkerServer(
-        transport.getPort(),
-        TransportTuning.of(transport),
-        transport.getTls(),
-        sslBundles.getIfAvailable(),
-        tenantAccess
+        new GrpcWorkerServer.Config(
+          transport.getPort(),
+          appProperties.getGroup(),
+          TransportTuning.of(transport),
+          transport.getTls(),
+          sslBundles.getIfAvailable(),
+          tenantAccess,
+          null,
+          null,
+          null,
+          null
+        )
       );
       warnUnprotectedMultiTenantMtls(tenantAccess, server.requiresClientAuth());
       return server;
@@ -643,19 +651,21 @@ public class WorkerAutoConfiguration {
             if (runtime == null) {
               return;
             }
-            byte[] tenantField = runtime.tenantField();
-            if (!WireCodec.matchesSyncTenant(frame, tenantField)) {
+            WireCodec.SyncRoute route;
+            try {
+              route = WireCodec.peekSyncRoute(frame, server.currentPeerInstanceId());
+            } catch (IllegalArgumentException e) {
               if (log.isDebugEnabled()) {
-                log.debug(
-                  "Dropped sync frame for tenant '{}'; connection is bound to '{}'",
-                  WireCodec.peekSyncRoute(frame).appName(),
-                  tenant
-                );
+                log.debug("Dropped malformed sync frame for tenant '{}': {}", tenant, e.getMessage());
               }
               return;
             }
-            String origin = WireCodec.syncOriginInstance(frame, tenantField.length, server.currentPeerInstanceId());
-            server.broadcast(tenant, frame, origin);
+            SessionRegistry sessions = runtime.sessions();
+            switch (route.kind()) {
+              case ALL -> sessions.sendAll(frame, route.originInstance());
+              case KEY -> sessions.sendKey(Objects.requireNonNull(route.target()), frame, route.originInstance());
+              case PREFIX -> sessions.sendPrefix(Objects.requireNonNull(route.target()), frame, route.originInstance());
+            }
           });
           for (TenantRuntime runtime : runtimes.all()) {
             runtime.dispatcher().setSnapshotPublisher(runtime.snapshots()::publishAll);
@@ -672,6 +682,13 @@ public class WorkerAutoConfiguration {
               runtime.replayer().triggerStartupReplayIfReady();
             }
           );
+          server.onSubscriptionWidened((tenant, target) -> {
+            TenantRuntime runtime = runtimes.get(tenant);
+            if (runtime != null) {
+              runtime.dispatcher().submitSnapshot(target);
+              runtime.replayer().triggerStartupReplayIfReady();
+            }
+          });
           try {
             server.start();
           } catch (IOException e) {

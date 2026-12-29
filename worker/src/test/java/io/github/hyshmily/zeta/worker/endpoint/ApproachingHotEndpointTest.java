@@ -82,13 +82,12 @@ class ApproachingHotEndpointTest {
       DetectionPipeline pipeline = new DetectionPipeline(detector, rules, registry, new NoopSink(), 15_000L, true);
       SliceTotalWindow tenantWindow = new SliceTotalWindow(WINDOW);
       metrics.bindTrafficWindow(() -> tenantWindow.sumAt(clock.monoMillis()));
-      ReportConsumer consumer = new ReportConsumer(pipeline, 1L, metrics, "shop", tenantWindow);
+      ReportConsumer consumer = new ReportConsumer(pipeline, 1L, metrics, tenantWindow);
 
       consumer.onFrame(
         WireCodec.encodeReport(
           new ReportMessage(
             1L,
-            "shop",
             clock.wallMillis(),
             1L,
             new String[] { "sku:hot", "sku:cold", "sku:a", "sku:b", "vip:1", "plain:70" },

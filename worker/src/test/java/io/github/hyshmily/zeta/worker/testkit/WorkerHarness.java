@@ -140,7 +140,6 @@ public final class WorkerHarness implements AutoCloseable {
     this.broadcaster = new WorkerBroadcaster(
       decisionSink,
       identity,
-      builder.appName,
       metrics,
       builder.maxDecisionAgeMs,
       maxAcceptedEntries
@@ -172,15 +171,9 @@ public final class WorkerHarness implements AutoCloseable {
       wheels::scheduledCount
     );
     this.pipeline = new DetectionPipeline(detector, rules, registry, dispatcher, builder.retentionMs, builder.enabled);
-    this.consumer = new ReportConsumer(pipeline, identity.epoch(), metrics, builder.appName);
-    this.heartbeatProducer = new WorkerHeartbeatProducer(membershipSink, identity, builder.appName);
-    this.snapshotPublisher = new HotSnapshotPublisher(
-      registry,
-      broadcaster,
-      identity,
-      builder.appName,
-      builder.maxInboundMessageBytes
-    );
+    this.consumer = new ReportConsumer(pipeline, identity.epoch(), metrics);
+    this.heartbeatProducer = new WorkerHeartbeatProducer(membershipSink, identity);
+    this.snapshotPublisher = new HotSnapshotPublisher(registry, broadcaster, identity, builder.maxInboundMessageBytes);
     this.workerScheduling = builder.workerScheduling;
     this.grpcServerLifecycle = builder.grpcServerLifecycle;
     this.grpcWorkerServerClose = builder.grpcWorkerServerClose;

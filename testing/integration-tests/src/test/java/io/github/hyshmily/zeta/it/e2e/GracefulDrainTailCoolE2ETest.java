@@ -17,12 +17,15 @@ package io.github.hyshmily.zeta.it.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.it.testkit.E2EApp;
 import io.github.hyshmily.zeta.it.testkit.E2EWorker;
 import io.github.hyshmily.zeta.it.testkit.ZetaE2ECluster;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
@@ -83,14 +86,18 @@ class GracefulDrainTailCoolE2ETest {
   private static void assertNewDownlinkRejected(String serverName, String appName) throws InterruptedException {
     ManagedChannel channel = InProcessChannelBuilder.forName(serverName)
       .directExecutor()
-      .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders(appName, "late-app")))
+      .intercept(
+        MetadataUtils.newAttachHeadersInterceptor(
+          TransportMethods.handshakeHeaders(appName, ZetaAppProperties.DEFAULT_GROUP, "late-app")
+        )
+      )
       .build();
     try {
       CountDownLatch done = new CountDownLatch(1);
       AtomicReference<Throwable> failure = new AtomicReference<>();
       ClientCalls.asyncServerStreamingCall(
         channel.newCall(TransportMethods.DOWNLINK, CallOptions.DEFAULT),
-        TransportMethods.Empty.INSTANCE,
+        WireCodec.encodeSubscribe(PrefixSubscription.WILDCARD, false),
         new StreamObserver<>() {
           @Override
           public void onNext(WireFrame value) {}

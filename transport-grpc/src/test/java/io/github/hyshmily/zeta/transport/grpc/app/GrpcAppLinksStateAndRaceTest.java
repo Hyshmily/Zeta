@@ -21,11 +21,13 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.NodeIdentity;
@@ -53,7 +55,8 @@ class GrpcAppLinksStateAndRaceTest {
     30_000L,
     10_000L,
     true,
-    7_500L
+    7_500L,
+    0L
   );
 
   @Test
@@ -65,15 +68,23 @@ class GrpcAppLinksStateAndRaceTest {
     try (
       GrpcAppLinks links = GrpcAppLinks.create(
         "order",
+        ZetaAppProperties.DEFAULT_GROUP,
         NodeIdentity.resolve("app-1", 1),
         () -> endpoints,
+        () -> PrefixSubscription.WILDCARD,
         delivered::add,
         TUNING,
         0L,
         null,
         (ep, dl) -> {
           listeners.put(ep, dl);
-          return GrpcTransport.forChannel(new FakeManagedChannel(), dl, scheduler, TUNING.maxInboundMessageBytes());
+          return GrpcTransport.forChannel(
+            new FakeManagedChannel(),
+            dl,
+            PrefixSubscription.WILDCARD,
+            scheduler,
+            TUNING.maxInboundMessageBytes()
+          );
         },
         scheduler,
         scheduler
@@ -110,8 +121,10 @@ class GrpcAppLinksStateAndRaceTest {
     try (
       GrpcAppLinks links = GrpcAppLinks.create(
         "order",
+        ZetaAppProperties.DEFAULT_GROUP,
         NodeIdentity.resolve("app-1", 1),
         () -> endpoints,
+        () -> PrefixSubscription.WILDCARD,
         frame -> {
           delivered.add(frame);
           if (ref[0].transport("worker-0") != null) {
@@ -124,7 +137,13 @@ class GrpcAppLinksStateAndRaceTest {
         (ep, dl) -> {
           dl.accept(heartbeat("worker-0"));
           dl.accept(new WireFrame(new byte[] { WireFrame.TAG_DECISION, 9 }));
-          return GrpcTransport.forChannel(new FakeManagedChannel(), dl, scheduler, TUNING.maxInboundMessageBytes());
+          return GrpcTransport.forChannel(
+            new FakeManagedChannel(),
+            dl,
+            PrefixSubscription.WILDCARD,
+            scheduler,
+            TUNING.maxInboundMessageBytes()
+          );
         },
         scheduler,
         scheduler
@@ -159,8 +178,10 @@ class GrpcAppLinksStateAndRaceTest {
     try (
       GrpcAppLinks links = GrpcAppLinks.create(
         "order",
+        ZetaAppProperties.DEFAULT_GROUP,
         NodeIdentity.resolve("app-1", 1),
         () -> endpoints,
+        () -> PrefixSubscription.WILDCARD,
         frame -> {},
         TUNING,
         0L,
@@ -177,7 +198,13 @@ class GrpcAppLinksStateAndRaceTest {
         },
         (ep, dl) -> {
           listeners.put(ep, dl);
-          return GrpcTransport.forChannel(new FakeManagedChannel(), dl, scheduler, TUNING.maxInboundMessageBytes());
+          return GrpcTransport.forChannel(
+            new FakeManagedChannel(),
+            dl,
+            PrefixSubscription.WILDCARD,
+            scheduler,
+            TUNING.maxInboundMessageBytes()
+          );
         },
         scheduler,
         scheduler
@@ -223,15 +250,23 @@ class GrpcAppLinksStateAndRaceTest {
     try (
       GrpcAppLinks links = GrpcAppLinks.create(
         "order",
+        ZetaAppProperties.DEFAULT_GROUP,
         NodeIdentity.resolve("app-1", 1),
         () -> List.of(endpoint),
+        () -> PrefixSubscription.WILDCARD,
         delivered::add,
         TUNING,
         0L,
         null,
         (ep, dl) -> {
           listeners.put(ep, dl);
-          return GrpcTransport.forChannel(new FakeManagedChannel(), dl, scheduler, TUNING.maxInboundMessageBytes());
+          return GrpcTransport.forChannel(
+            new FakeManagedChannel(),
+            dl,
+            PrefixSubscription.WILDCARD,
+            scheduler,
+            TUNING.maxInboundMessageBytes()
+          );
         },
         scheduler,
         scheduler
@@ -246,8 +281,9 @@ class GrpcAppLinksStateAndRaceTest {
       inbound.accept(batch);
       assertThat(delivered).containsExactly(hb, dec);
 
-      // Malformed TAG_BATCH is dropped cleanly without disturbing subsequent valid frames.
+      // Malformed TAG_BATCH and TAG_HEARTBEAT are dropped cleanly without disturbing subsequent valid frames.
       inbound.accept(new WireFrame(new byte[] { WireFrame.TAG_BATCH, 2, 1 }));
+      inbound.accept(new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }));
       WireFrame dec2 = new WireFrame(new byte[] { WireFrame.TAG_DECISION, 8 });
       inbound.accept(dec2);
       assertThat(delivered).containsExactly(hb, dec, dec2);
@@ -263,15 +299,23 @@ class GrpcAppLinksStateAndRaceTest {
     try (
       GrpcAppLinks links = GrpcAppLinks.create(
         "order",
+        ZetaAppProperties.DEFAULT_GROUP,
         NodeIdentity.resolve("app-1", 1),
         () -> List.of(endpoint),
+        () -> PrefixSubscription.WILDCARD,
         frames::add,
         TUNING,
         0L,
         null,
         (ep, dl) -> {
           listeners.put(ep, dl);
-          return GrpcTransport.forChannel(new FakeManagedChannel(), dl, scheduler, TUNING.maxInboundMessageBytes());
+          return GrpcTransport.forChannel(
+            new FakeManagedChannel(),
+            dl,
+            PrefixSubscription.WILDCARD,
+            scheduler,
+            TUNING.maxInboundMessageBytes()
+          );
         },
         scheduler,
         scheduler
@@ -297,15 +341,23 @@ class GrpcAppLinksStateAndRaceTest {
     try (
       GrpcAppLinks links = GrpcAppLinks.create(
         "order",
+        ZetaAppProperties.DEFAULT_GROUP,
         NodeIdentity.resolve("app-1", 1),
         () -> endpoints,
+        () -> PrefixSubscription.WILDCARD,
         frame -> {},
         TUNING,
         0L,
         removed::add,
         (ep, dl) -> {
           listeners.put(ep, dl);
-          return GrpcTransport.forChannel(new FakeManagedChannel(), dl, scheduler, TUNING.maxInboundMessageBytes());
+          return GrpcTransport.forChannel(
+            new FakeManagedChannel(),
+            dl,
+            PrefixSubscription.WILDCARD,
+            scheduler,
+            TUNING.maxInboundMessageBytes()
+          );
         },
         scheduler,
         scheduler
@@ -330,7 +382,7 @@ class GrpcAppLinksStateAndRaceTest {
   }
 
   private static WireFrame heartbeat(String workerId) {
-    return WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, workerId, 1L, "order"));
+    return WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, workerId, 1L));
   }
 
   private static final class WarnAppender extends AppenderBase<ILoggingEvent> {

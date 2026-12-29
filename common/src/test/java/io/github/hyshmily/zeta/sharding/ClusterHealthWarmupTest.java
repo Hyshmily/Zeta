@@ -35,7 +35,7 @@ class ClusterHealthWarmupTest {
     ClusterHealth health = new ClusterHealth(5_000L);
     long t0 = clock.monoMillis();
 
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 10L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 10L, WorkerState.WARMING));
     assertThat(health.stateOf("w1")).isEqualTo(WorkerState.WARMING);
     assertThat(health.warmingWorkerCount()).isEqualTo(1);
     assertThat(health.drainingWorkerCount()).isZero();
@@ -47,17 +47,17 @@ class ClusterHealthWarmupTest {
     assertThat(health.matchesRoutableTopology(Set.of(), Set.of("w1"))).isTrue();
     assertThat(health.matchesRoutableTopology(Set.of("w1"), Set.of())).isFalse();
 
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w1", 10L, null, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w1", 10L, WorkerState.ACTIVE));
     assertThat(health.stateOf("w1")).isEqualTo(WorkerState.ACTIVE);
     assertThat(health.warmingWorkerCount()).isZero();
     assertThat(health.getActiveWorkerIds()).containsExactly("w1");
     assertThat(health.matchesRoutableTopology(Set.of("w1"), Set.of())).isTrue();
 
     // Delayed WARMING heartbeat in the same epoch must not regress ACTIVE.
-    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w1", 10L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w1", 10L, WorkerState.WARMING));
     assertThat(health.stateOf("w1")).isEqualTo(WorkerState.ACTIVE);
 
-    health.onHeartbeat(new WorkerHeartbeatMessage(4L, "w1", 10L, null, WorkerState.DRAINING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(4L, "w1", 10L, WorkerState.DRAINING));
     assertThat(health.stateOf("w1")).isEqualTo(WorkerState.DRAINING);
     assertThat(health.drainingWorkerCount()).isEqualTo(1);
     assertThat(health.isDraining("w1")).isTrue();
@@ -68,13 +68,13 @@ class ClusterHealthWarmupTest {
 
     // Delayed ACTIVE or WARMING heartbeat in the same epoch must not regress DRAINING.
     clock.advanceMono(Duration.ofSeconds(1));
-    health.onHeartbeat(new WorkerHeartbeatMessage(5L, "w1", 10L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(6L, "w1", 10L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(5L, "w1", 10L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(6L, "w1", 10L, WorkerState.WARMING));
     assertThat(health.stateOf("w1")).isEqualTo(WorkerState.DRAINING);
     assertThat(health.isAlive("w1")).isTrue();
 
     // Higher epoch replaces record fresh in WARMING.
-    health.onHeartbeat(new WorkerHeartbeatMessage(7L, "w1", 11L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(7L, "w1", 11L, WorkerState.WARMING));
     assertThat(health.stateOf("w1")).isEqualTo(WorkerState.WARMING);
     assertThat(health.epochOf("w1")).isEqualTo(11L);
     assertThat(health.drainingWorkerCount()).isZero();
@@ -92,8 +92,8 @@ class ClusterHealthWarmupTest {
     ConsistentHashRing ring = new ConsistentHashRing(100);
 
     // (d) Cold bootstrap: 0 ACTIVE + 2 WARMING routes single-target to WARMING primary.
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.WARMING));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot cold = ring.reconcile(health);
     assertThat(cold.hasActive()).isFalse();
     assertThat(cold.hasWarming()).isTrue();
@@ -114,8 +114,8 @@ class ClusterHealthWarmupTest {
     for (int i = 0; i < coldOwners.length; i++) {
       coldOwners[i] = ring.locateNode("cold:" + i);
     }
-    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(4L, "w2", 1L, null, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(4L, "w2", 1L, WorkerState.ACTIVE));
     ConsistentHashRing.RingSnapshot active = ring.reconcile(health);
     assertThat(active.hasActive()).isTrue();
     assertThat(active.hasWarming()).isFalse();
@@ -124,7 +124,7 @@ class ClusterHealthWarmupTest {
     }
 
     // (a) N -> N+1: locateNode stays ACTIVE primary while locateTargets adds WARMING shadow only for migrating keys.
-    health.onHeartbeat(new WorkerHeartbeatMessage(5L, "w3", 1L, null, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(5L, "w3", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot scaleOut = ring.reconcile(health);
     assertThat(scaleOut.nodes()).containsExactlyInAnyOrder("w1", "w2", "w3");
     assertThat(scaleOut.activeNodes()).containsExactlyInAnyOrder("w1", "w2");
@@ -149,7 +149,7 @@ class ClusterHealthWarmupTest {
 
     // (b) N -> N+k simultaneous scale-out caps per-key fan-out at <= 2 targets.
     for (int w = 4; w <= 10; w++) {
-      health.onHeartbeat(new WorkerHeartbeatMessage(w, "w" + w, 1L, null, WorkerState.WARMING));
+      health.onHeartbeat(new WorkerHeartbeatMessage(w, "w" + w, 1L, WorkerState.WARMING));
     }
     ConsistentHashRing.RingSnapshot burst = ring.reconcile(health);
     for (int i = 0; i < 300; i++) {
@@ -169,8 +169,8 @@ class ClusterHealthWarmupTest {
     //     1-replica 0 ACTIVE + 1 DRAINING + 1 WARMING degrades to single-target WARMING primary.
     ClusterHealth rolling = new ClusterHealth(30_000L);
     ConsistentHashRing rollingRing = new ConsistentHashRing(50);
-    rolling.onHeartbeat(new WorkerHeartbeatMessage(1L, "old", 1L, null, WorkerState.DRAINING));
-    rolling.onHeartbeat(new WorkerHeartbeatMessage(2L, "new", 1L, null, WorkerState.WARMING));
+    rolling.onHeartbeat(new WorkerHeartbeatMessage(1L, "old", 1L, WorkerState.DRAINING));
+    rolling.onHeartbeat(new WorkerHeartbeatMessage(2L, "new", 1L, WorkerState.WARMING));
     ConsistentHashRing.RingSnapshot rollingSnap = rollingRing.reconcile(rolling);
     assertThat(rolling.isCurrentIncarnation("old", 1L)).isTrue();
     assertThat(rollingSnap.nodes()).containsExactly("new");
@@ -182,10 +182,10 @@ class ClusterHealthWarmupTest {
   @Test
   void isOwnerMatchesEveryWarmingNodeBeforeFirstActiveNode() {
     ClusterHealth health = new ClusterHealth(30_000L);
-    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, null, WorkerState.ACTIVE));
-    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, null, WorkerState.WARMING));
-    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, null, WorkerState.WARMING));
-    health.onHeartbeat(new WorkerHeartbeatMessage(4L, "w4", 1L, null, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(1L, "w1", 1L, WorkerState.ACTIVE));
+    health.onHeartbeat(new WorkerHeartbeatMessage(2L, "w2", 1L, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(3L, "w3", 1L, WorkerState.WARMING));
+    health.onHeartbeat(new WorkerHeartbeatMessage(4L, "w4", 1L, WorkerState.ACTIVE));
     ConsistentHashRing ring = new ConsistentHashRing(50);
     ConsistentHashRing.RingSnapshot snap = ring.reconcile(health);
 

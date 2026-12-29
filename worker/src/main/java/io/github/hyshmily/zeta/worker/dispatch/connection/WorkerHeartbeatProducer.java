@@ -48,19 +48,15 @@ public class WorkerHeartbeatProducer {
   private final FrameSender sender;
   /** This process's immutable node id and epoch. */
   private final WorkerIdentity identity;
-  /** This application's tenant key, stamped so another App on the transport can drop the heartbeat. */
-  private final String appName;
 
   /**
-   * Creates a producer that stamps its node identity and application name on every heartbeat.
+   * Creates a producer that stamps its node identity on every heartbeat.
    *
    * @param sender   hands one encoded heartbeat to the transport and returns the number of sessions
    *                 that accepted it
    * @param identity this process's immutable node id and epoch
-   * @param appName  the sending application name; never blank
    */
-  public WorkerHeartbeatProducer(FrameSender sender, WorkerIdentity identity, String appName) {
-    this.appName = appName;
+  public WorkerHeartbeatProducer(FrameSender sender, WorkerIdentity identity) {
     this.identity = identity;
     this.sender = sender;
   }
@@ -73,7 +69,7 @@ public class WorkerHeartbeatProducer {
    */
   public WireFrame heartbeatFrame(WorkerState state) {
     return WireCodec.encodeHeartbeat(
-      new WorkerHeartbeatMessage(TimeSource.currentTimeMillis(), identity.nodeId(), identity.epoch(), appName, state)
+      new WorkerHeartbeatMessage(TimeSource.currentTimeMillis(), identity.nodeId(), identity.epoch(), state)
     );
   }
 

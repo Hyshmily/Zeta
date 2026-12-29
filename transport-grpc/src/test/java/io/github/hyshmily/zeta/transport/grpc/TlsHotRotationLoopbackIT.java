@@ -21,11 +21,13 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLoopbackTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.app.GrpcTransport;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.io.IOException;
 import java.math.BigInteger;
@@ -65,7 +67,8 @@ class TlsHotRotationLoopbackIT {
     30_000L,
     10_000L,
     true,
-    7_500L
+    7_500L,
+    0L
   );
 
   @TempDir
@@ -87,9 +90,21 @@ class TlsHotRotationLoopbackIT {
     TransportProperties.Tls clientTls = fileTls(null, null, ca);
     AtomicInteger received = new AtomicInteger();
     CountDownLatch greeted = new CountDownLatch(1);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of(), serverTls)) {
-      server.on(WireFrame.Tag.REPORT, frame -> received.incrementAndGet());
-      server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of(),
+          serverTls,
+          null
+        )
+      )
+    ) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> received.incrementAndGet());
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
       server.start();
 
       try (
@@ -97,7 +112,9 @@ class TlsHotRotationLoopbackIT {
           "localhost",
           server.port(),
           "order",
+          ZetaAppProperties.DEFAULT_GROUP,
           "app-1",
+          PrefixSubscription.WILDCARD,
           frame -> greeted.countDown(),
           TUNING,
           null,
@@ -140,9 +157,21 @@ class TlsHotRotationLoopbackIT {
     CountDownLatch greetedB = new CountDownLatch(1);
     CountDownLatch greetedStale = new CountDownLatch(1);
 
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of(), serverTls)) {
-      server.on(WireFrame.Tag.REPORT, frame -> received.incrementAndGet());
-      server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of(),
+          serverTls,
+          null
+        )
+      )
+    ) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> received.incrementAndGet());
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
       server.start();
 
       try (
@@ -150,7 +179,9 @@ class TlsHotRotationLoopbackIT {
           "localhost",
           server.port(),
           "order",
+          ZetaAppProperties.DEFAULT_GROUP,
           "app-a",
+          PrefixSubscription.WILDCARD,
           frame -> greetedA.countDown(),
           TUNING,
           null,
@@ -172,7 +203,9 @@ class TlsHotRotationLoopbackIT {
             "localhost",
             server.port(),
             "order",
+            ZetaAppProperties.DEFAULT_GROUP,
             "app-b",
+            PrefixSubscription.WILDCARD,
             frame -> greetedB.countDown(),
             TUNING,
             null,
@@ -196,7 +229,9 @@ class TlsHotRotationLoopbackIT {
             "localhost",
             server.port(),
             "order",
+            ZetaAppProperties.DEFAULT_GROUP,
             "app-stale",
+            PrefixSubscription.WILDCARD,
             frame -> greetedStale.countDown(),
             TUNING,
             null,
@@ -232,9 +267,21 @@ class TlsHotRotationLoopbackIT {
     CountDownLatch greetedB = new CountDownLatch(1);
     CountDownLatch greetedStale = new CountDownLatch(1);
 
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of(), serverTls, registry)) {
-      server.on(WireFrame.Tag.REPORT, frame -> received.incrementAndGet());
-      server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of(),
+          serverTls,
+          registry
+        )
+      )
+    ) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> received.incrementAndGet());
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
       server.start();
 
       try (
@@ -242,7 +289,9 @@ class TlsHotRotationLoopbackIT {
           "localhost",
           server.port(),
           "order",
+          ZetaAppProperties.DEFAULT_GROUP,
           "app-a",
+          PrefixSubscription.WILDCARD,
           frame -> greetedA.countDown(),
           TUNING,
           null,
@@ -268,7 +317,9 @@ class TlsHotRotationLoopbackIT {
             "localhost",
             server.port(),
             "order",
+            ZetaAppProperties.DEFAULT_GROUP,
             "app-b",
+            PrefixSubscription.WILDCARD,
             frame -> greetedB.countDown(),
             TUNING,
             null,
@@ -286,7 +337,9 @@ class TlsHotRotationLoopbackIT {
             "localhost",
             server.port(),
             "order",
+            ZetaAppProperties.DEFAULT_GROUP,
             "app-stale",
+            PrefixSubscription.WILDCARD,
             frame -> greetedStale.countDown(),
             TUNING,
             null,
@@ -321,8 +374,20 @@ class TlsHotRotationLoopbackIT {
     appender.start();
     tlsLogger.addAppender(appender);
     tlsLogger.setAdditive(false);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of(), serverTls)) {
-      server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of(),
+          serverTls,
+          null
+        )
+      )
+    ) {
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
       server.start();
 
       // Overwrite cert with garbage and wait for ReloadableTls to reject it while keeping A1.
@@ -340,7 +405,9 @@ class TlsHotRotationLoopbackIT {
           "localhost",
           server.port(),
           "order",
+          ZetaAppProperties.DEFAULT_GROUP,
           "app-1",
+          PrefixSubscription.WILDCARD,
           frame -> greeted.countDown(),
           TUNING,
           null,

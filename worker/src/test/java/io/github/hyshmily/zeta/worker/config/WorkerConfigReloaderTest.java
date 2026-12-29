@@ -66,7 +66,35 @@ class WorkerConfigReloaderTest {
   }
 
   private static GrpcWorkerServer newServer(List<String> initialTokens) {
-    return new GrpcWorkerServer(0, TransportTuning.of(new TransportProperties()), "order", initialTokens, null, null);
+    return new GrpcWorkerServer(
+      GrpcWorkerServer.Config.singleTenant(
+        0,
+        "default",
+        TransportTuning.of(new TransportProperties()),
+        "order",
+        initialTokens,
+        null,
+        null
+      )
+    );
+  }
+
+  private static WorkerConfigReloader newReloader(
+    Path rulesPath,
+    RuleResolver resolver,
+    GrpcWorkerServer server,
+    List<String> initialTokens,
+    List<String> initialIdentities
+  ) {
+    return new WorkerConfigReloader(
+      rulesPath,
+      WINDOW,
+      resolver,
+      tokens -> server.updateAuthTokens("order", tokens),
+      initialTokens,
+      identities -> server.updateAllowedClientIdentities("order", identities),
+      initialIdentities
+    );
   }
 
   private static void writeAtomic(Path target, String yaml) throws IOException {
@@ -131,14 +159,7 @@ class WorkerConfigReloaderTest {
     RuleResolver resolver = newResolver();
     try (
       GrpcWorkerServer server = newServer(List.of());
-      WorkerConfigReloader unconfigured = new WorkerConfigReloader(
-        (Path) null,
-        WINDOW,
-        resolver,
-        server,
-        List.of(),
-        List.of()
-      )
+      WorkerConfigReloader unconfigured = newReloader((Path) null, resolver, server, List.of(), List.of())
     ) {
       unconfigured.start();
       assertThat(unconfigured.isRunning()).isFalse();
@@ -151,14 +172,7 @@ class WorkerConfigReloaderTest {
     Path missingParent = tempDir.resolve("no-such-dir").resolve("rules.yml");
     try (
       GrpcWorkerServer server = newServer(List.of());
-      WorkerConfigReloader missing = new WorkerConfigReloader(
-        missingParent,
-        WINDOW,
-        resolver,
-        server,
-        List.of(),
-        List.of()
-      )
+      WorkerConfigReloader missing = newReloader(missingParent, resolver, server, List.of(), List.of())
     ) {
       missing.start();
       assertThat(missing.isRunning()).isFalse();
@@ -191,14 +205,7 @@ class WorkerConfigReloaderTest {
     RuleResolver resolver = newResolver();
     try (
       GrpcWorkerServer server = newServer(List.of("tok-1"));
-      WorkerConfigReloader reloader = new WorkerConfigReloader(
-        rulesFile,
-        WINDOW,
-        resolver,
-        server,
-        List.of("tok-1"),
-        List.of()
-      )
+      WorkerConfigReloader reloader = newReloader(rulesFile, resolver, server, List.of("tok-1"), List.of())
     ) {
       reloader.start();
       assertThat(reloader.isRunning()).isTrue();
@@ -212,7 +219,7 @@ class WorkerConfigReloaderTest {
       RuleBinding before = resolver.binding("feed");
       assertThat(before).isNotNull();
       before.recordPromotion();
-      assertThat(server.verifyAuthToken("tok-1")).isTrue();
+      assertThat(server.verifyAuthToken("order", "tok-1")).isTrue();
 
       RuleReloader.ReloadResult unchanged = reloader.reload();
       assertThat(unchanged.reloaded()).isFalse();
@@ -242,7 +249,7 @@ class WorkerConfigReloaderTest {
       assertThat(after).isNotNull();
       assertThat(after.rule().hotShare()).isEqualTo(0.2d);
       assertThat(after.promotions()).isEqualTo(1L);
-      assertThat(server.verifyAuthToken("tok-1")).isTrue();
+      assertThat(server.verifyAuthToken("order", "tok-1")).isTrue();
 
       reloader.stop();
       reloader.close();
@@ -272,20 +279,13 @@ class WorkerConfigReloaderTest {
     RuleResolver resolver = newResolver();
     try (
       GrpcWorkerServer server = newServer(List.of("tok-old"));
-      WorkerConfigReloader reloader = new WorkerConfigReloader(
-        rulesFile,
-        WINDOW,
-        resolver,
-        server,
-        List.of("tok-old"),
-        List.of()
-      )
+      WorkerConfigReloader reloader = newReloader(rulesFile, resolver, server, List.of("tok-old"), List.of())
     ) {
       reloader.reload();
       String activeHash = resolver.hash();
-      assertThat(server.verifyAuthToken("tok-new")).isTrue();
-      assertThat(server.verifyAuthToken("tok-old")).isTrue();
-      assertThat(server.verifyAuthToken("tok-wrong")).isFalse();
+      assertThat(server.verifyAuthToken("order", "tok-new")).isTrue();
+      assertThat(server.verifyAuthToken("order", "tok-old")).isTrue();
+      assertThat(server.verifyAuthToken("order", "tok-wrong")).isFalse();
 
       // Invalid auth-tokens entry must reject the whole reload without mutating rules or tokens.
       writeAtomic(
@@ -305,8 +305,8 @@ class WorkerConfigReloaderTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("auth-tokens");
       assertThat(resolver.hash()).isEqualTo(activeHash);
-      assertThat(server.verifyAuthToken("tok-new")).isTrue();
-      assertThat(server.verifyAuthToken("tok-should-not-apply")).isFalse();
+      assertThat(server.verifyAuthToken("order", "tok-new")).isTrue();
+      assertThat(server.verifyAuthToken("order", "tok-should-not-apply")).isFalse();
 
       // Invalid YAML keeps active snapshot on automatic watcher trigger and throws on explicit reload().
       writeAtomic(rulesFile, "zeta: [unterminated\n");
@@ -318,7 +318,7 @@ class WorkerConfigReloaderTest {
       writeAtomic(rulesFile, "{}\n");
       Await.until(() -> !resolver.hash().equals(activeHash), Duration.ofSeconds(10));
       assertThat(resolver.ruleCount()).isZero();
-      assertThat(server.verifyAuthToken("tok-new")).isTrue();
+      assertThat(server.verifyAuthToken("order", "tok-new")).isTrue();
     }
   }
 
@@ -352,14 +352,7 @@ class WorkerConfigReloaderTest {
     logger.addAppender(appender);
     try (
       GrpcWorkerServer server = newServer(List.of("tok-initial"));
-      WorkerConfigReloader reloader = new WorkerConfigReloader(
-        rulesFile,
-        WINDOW,
-        resolver,
-        server,
-        List.of("tok-initial"),
-        List.of()
-      )
+      WorkerConfigReloader reloader = newReloader(rulesFile, resolver, server, List.of("tok-initial"), List.of())
     ) {
       assertThat(reloader.reload().reloaded()).isTrue();
       assertThat(messages).noneMatch(msg -> msg.contains("Reloaded transport auth tokens"));
@@ -398,9 +391,8 @@ class WorkerConfigReloaderTest {
     logger.addAppender(appender);
     try (
       GrpcWorkerServer server = newServer(List.of());
-      WorkerConfigReloader reloader = new WorkerConfigReloader(
+      WorkerConfigReloader reloader = newReloader(
         WorkerConfigReloader.resolveRulesPath(props, env),
-        WINDOW,
         resolver,
         server,
         List.of(),

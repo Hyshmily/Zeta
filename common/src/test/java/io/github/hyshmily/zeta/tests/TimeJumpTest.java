@@ -35,7 +35,7 @@ import org.junit.jupiter.api.Test;
 class TimeJumpTest {
 
   private static WorkerHeartbeatMessage heartbeat(String workerId, long epoch) {
-    return new WorkerHeartbeatMessage(0L, workerId, epoch, null);
+    return new WorkerHeartbeatMessage(0L, workerId, epoch);
   }
 
   @Test

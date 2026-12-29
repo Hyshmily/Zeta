@@ -49,21 +49,19 @@ class WireFrameMarshallerTest {
       new DecisionStamp(9L, "worker-1", 17L, DecisionKind.HOT),
       3L
     );
-    WireFrame original = WireCodec.encodeDecision("user:42", DecisionKind.HOT, 9L, 17L, 3L, "worker-1", "order");
+    WireFrame original = WireCodec.encodeDecision("user:42", DecisionKind.HOT, 9L, 17L, 3L, "worker-1");
 
     byte[] wire = marshaller.stream(original).readAllBytes();
     WireFrame decoded = marshaller.parse(new ByteArrayInputStream(wire));
 
     assertThat(decoded.tag()).isEqualTo(WireFrame.TAG_DECISION);
     assertThat(decoded.bytes()).isEqualTo(original.bytes());
-    assertThat(WireCodec.decodeDecision(decoded, app -> true)).isEqualTo(decision);
+    assertThat(WireCodec.decodeDecision(decoded)).isEqualTo(decision);
   }
 
   @Test
   void outboundStreamIsLengthKnownAndDrainable() throws IOException {
-    InputStream stream = marshaller.stream(
-      WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-1", 2L, "order"))
-    );
+    InputStream stream = marshaller.stream(WireCodec.encodeHeartbeat(new WorkerHeartbeatMessage(1L, "w-1", 2L)));
 
     assertThat(stream).isInstanceOf(KnownLength.class).isInstanceOf(Drainable.class);
     assertThat(stream.available()).isPositive();

@@ -17,12 +17,14 @@ package io.github.hyshmily.zeta.transport.grpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLoopbackTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
 import io.github.hyshmily.zeta.transport.grpc.app.GrpcTransport;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
@@ -48,7 +50,7 @@ class NettyFlowControlAndReconnectLoopbackIT {
   @Test
   void boundPortStaysReadableAfterStopAccepting() throws Exception {
     TransportTuning tuning = tuning(1 << 20, 256 * 1024);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, tuning, "order")) {
+    try (GrpcWorkerServer server = new GrpcWorkerServer(GrpcWorkerServer.Config.singleTenant(0, tuning, "order"))) {
       server.start();
       int port = server.port();
       assertThat(port).isPositive();
@@ -61,12 +63,16 @@ class NettyFlowControlAndReconnectLoopbackIT {
   @Test
   void serverEnforcesMaxInboundMessageSizeWithResourceExhausted() throws Exception {
     TransportTuning narrow = tuning(1024, 65_535);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, narrow, "order")) {
-      server.on(WireFrame.Tag.REPORT, frame -> {});
+    try (GrpcWorkerServer server = new GrpcWorkerServer(GrpcWorkerServer.Config.singleTenant(0, narrow, "order"))) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> {});
       server.start();
       ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.port())
         .usePlaintext()
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+          )
+        )
         .build();
       try {
         CountDownLatch done = new CountDownLatch(1);
@@ -96,13 +102,17 @@ class NettyFlowControlAndReconnectLoopbackIT {
     int payloadBytes = 16 * 1024;
     AtomicInteger received = new AtomicInteger();
     TransportTuning tuning = tuning(1 << 20, windowBytes);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, tuning, "order")) {
-      server.on(WireFrame.Tag.REPORT, frame -> received.incrementAndGet());
+    try (GrpcWorkerServer server = new GrpcWorkerServer(GrpcWorkerServer.Config.singleTenant(0, tuning, "order"))) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> received.incrementAndGet());
       server.start();
       ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.port())
         .usePlaintext()
         .flowControlWindow(windowBytes)
-        .intercept(MetadataUtils.newAttachHeadersInterceptor(TransportMethods.handshakeHeaders("order", "app-1")))
+        .intercept(
+          MetadataUtils.newAttachHeadersInterceptor(
+            TransportMethods.handshakeHeaders("order", ZetaAppProperties.DEFAULT_GROUP, "app-1")
+          )
+        )
         .build();
       try {
         CountDownLatch done = new CountDownLatch(1);
@@ -131,8 +141,8 @@ class NettyFlowControlAndReconnectLoopbackIT {
   void tcpDisconnectAndRefusedRetryDriveExponentialBackoff() throws Exception {
     TransportTuning tuning = tuning(1 << 20, 256 * 1024);
     ManualScheduledExecutor reconnector = new ManualScheduledExecutor();
-    GrpcWorkerServer server = new GrpcWorkerServer(0, tuning, "order");
-    server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    GrpcWorkerServer server = new GrpcWorkerServer(GrpcWorkerServer.Config.singleTenant(0, tuning, "order"));
+    server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
     server.start();
     int port = server.port();
     CountDownLatch greeted = new CountDownLatch(1);
@@ -140,7 +150,9 @@ class NettyFlowControlAndReconnectLoopbackIT {
       "127.0.0.1",
       port,
       "order",
+      ZetaAppProperties.DEFAULT_GROUP,
       "app-1",
+      PrefixSubscription.WILDCARD,
       frame -> greeted.countDown(),
       tuning,
       reconnector,
@@ -168,7 +180,7 @@ class NettyFlowControlAndReconnectLoopbackIT {
   }
 
   private static TransportTuning tuning(int maxInbound, int flowControlWindowBytes) {
-    return new TransportTuning(maxInbound, 64, 1 << 20, flowControlWindowBytes, 30_000L, 10_000L, true, 22_500L);
+    return new TransportTuning(maxInbound, 64, 1 << 20, flowControlWindowBytes, 30_000L, 10_000L, true, 22_500L, 0L);
   }
 
   private static ClientCallStreamObserver<WireFrame> openUplink(

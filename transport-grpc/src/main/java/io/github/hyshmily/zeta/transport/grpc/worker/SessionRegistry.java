@@ -17,7 +17,9 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.SessionTarget;
 import io.github.hyshmily.zeta.transport.wire.ByteWriter;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Hashes;
@@ -27,159 +29,151 @@ import io.grpc.stub.ServerCallStreamObserver;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The Worker's fan-out index: one entry per connected App instance.
+ * Per-tenant Worker fan-out registry routing frames through a two-stage pipeline:
+ * {@link SubscriptionBucket} (coalescing linger and single {@link WireFrame#TAG_BATCH} encode per
+ * canonical subscription) into permanent {@link DeliveryShard}s (parallel per-session writes).
  *
- * <p><b>The index is single-tenant.</b> The endpoint refuses a handshake for any tenant but its own,
- * so every session here serves the same application and a decision reaches exactly the instances that
- * application runs. Grouping the sessions by tenant would add a level no broadcast can distinguish.
- *
- * <p><b>A broadcast walks a published array, not the map.</b> The open and close paths publish an
- * immutable {@code Session[]} under {@link #registryLock}, so {@link #broadcast} is lock-free and
- * allocates nothing: no view object, no iterator and no bin that a resize could reorder. A stream
- * that opens or closes mid-fan-out is visible on the next broadcast, never on the one in flight.
- *
- * <p><b>A slow reader never stalls the fan-out.</b> Each session owns two queues: a control queue
- * for decisions and heartbeats, and a sync queue for cache-sync frames. The control queue is bounded
- * by frame count only; the sync queue is bounded by frame count and by payload bytes, and is always
- * drained after the control queue. Splitting them is what stops a burst of large sync frames from
- * exhausting the byte budget that a decision needs — and from putting a zero-byte heartbeat behind a
- * megabyte of sync traffic. A frame that finds its queue's bound reached is dropped for that session
- * and counted; the App converges through its hard TTL and the next transition.
- *
- * <p><b>Enqueueing never writes more than the frame it was given.</b> An offer to an idle, ready
- * session claims the single-writer token ({@code draining}) and writes its one frame on the caller's
- * thread, touching neither queue; anything else appends the frame and lets the token holder write.
- * The thread that holds the token — the broadcaster for a lone frame, the drain executor for a
- * backlog — is the only writer, so {@code onNext} is never concurrent with itself or with the
- * {@code onCompleted} of a close, which is what the gRPC stream API requires.
- *
- * <p>One live session per instance: a reconnecting instance replaces its own predecessor in one map
- * operation, and the displaced session's close cannot remove the replacement because deregistration
- * is identity-checked. Closing a session runs its hook outside {@link #registryLock}, so a stream
- * callback can never deadlock against a concurrent open or broadcast.
+ * <p>Lock order is strictly {@code registryLock -> bucketLock (at most one bucket) -> shardLock}.
+ * {@link Session} monitors are never acquired inside {@code bucketLock} or {@code shardLock}, and
+ * direct single-session sends (such as connect-time snapshots) bypass buckets straight into the
+ * session's permanent shard to preserve strict FIFO ordering across subscription changes.
  */
 @Internal
-public final class SessionRegistry {
+@Slf4j
+public final class SessionRegistry implements FrameSender {
 
+  private static final long BUCKET_SYNC_BYTE_CAPACITY = 16L * 1024L * 1024L;
   private static final long SHARD_SYNC_BYTE_CAPACITY = 16L * 1024L * 1024L;
+  private static final int BUCKET_CONTROL_CAPACITY = 4_096;
   private static final int SHARD_CONTROL_CAPACITY = 4_096;
-  private static final Session[] EMPTY = new Session[0];
-  private static final int EXACT_EXCLUDE_THRESHOLD = 4;
+  private static final int DEFAULT_MAX_BATCH_BYTES = 64 * 1024;
+  private static final int SHARD_DISPATCHES_PER_TURN = 64;
+  private static final int BUCKET_SYNC_CAPACITY = 4_096;
   private static final int SHARD_SYNC_CAPACITY = 4_096;
-  private static final int SHARD_BATCHES_PER_TURN = 8;
+  private static final int BUCKET_BATCHES_PER_TURN = 8;
+  private static final int EXACT_EXCLUDE_THRESHOLD = 4;
   private static final int FANOUT_BATCH_FRAMES = 32;
-  private static final int MAX_FANOUT_SHARDS = 64;
+  private static final int INITIAL_QUEUE_CAPACITY = 4;
+  private static final int MAX_DELIVERY_SHARDS = 64;
+  private static final Session[] EMPTY_SESSIONS = new Session[0];
 
   private final ReentrantLock registryLock = new ReentrantLock();
 
   @GuardedBy("registryLock")
-  private final Map<String, Session> sessions = new HashMap<>();
+  private final Map<String, Session> sessionsByInstance = new HashMap<>();
+
+  @GuardedBy("registryLock")
+  private final Map<PrefixSubscription, SubscriptionBucket> bucketsBySub = new HashMap<>();
 
   private final AtomicInteger liveCount = new AtomicInteger();
   private final AtomicLong dropped = new AtomicLong();
   private final AtomicLong opened = new AtomicLong();
-  private final FanoutShard @Nullable [] shards;
+  private final DeliveryShard[] shards;
+  private final long batchLingerMillis;
   private final int maxBatchBytes;
   private final int shardMask;
 
-  /** The live sessions as of the last change in inline mode; replaced, never mutated. */
-  private volatile Session[] snapshot = EMPTY;
+  /** Immutable routing snapshot published under {@link #registryLock} for lock-free reads. */
+  private volatile RoutingSnapshot routing = RoutingSnapshot.EMPTY;
 
-  /** Executor draining fan-out shards when sharded mode is active. */
+  /** Executor draining buckets and delivery shards; {@code null} runs drains inline. */
   private volatile @Nullable Executor fanoutExecutor;
 
-  /** Set by {@link #closeAll()}; a session that arrives afterwards is completed instead of indexed. */
+  /** Scheduler arming linger timers when {@link #batchLingerMillis} is positive. */
+  private volatile @Nullable ScheduledExecutorService lingerScheduler;
+
+  /** Set by {@link #closeAll()}; later registrations are refused or completed immediately. */
   private volatile boolean registryClosed;
 
-  /** Creates a registry in direct inline mode (no fan-out shards). */
-  public SessionRegistry() {
-    this.shards = null;
-    this.shardMask = 0;
-    this.maxBatchBytes = 0;
+  /** Snapshot of live bucket and session-subscription counts for observability. */
+  public record SubscriptionStats(int buckets, int wildcardSessions, int prefixSessions) {
+    static final SubscriptionStats EMPTY = new SubscriptionStats(0, 0, 0);
   }
 
   /**
-   * Creates a registry in sharded asynchronous fan-out mode without an executor attached yet.
-   * Call {@link #attachFanoutExecutor(Executor)} before broadcasting; until then shard drains run
-   * inline.
-   *
-   * @param fanoutShards  requested shard count, rounded up to a power of two capped at 64
-   * @param maxBatchBytes encoded byte ceiling for bundled {@link WireFrame#TAG_BATCH} frames
+   * Creates a thread-free inline registry (1 shard, 64 KiB batch ceiling, 0 ms linger).
    */
-  public SessionRegistry(int fanoutShards, int maxBatchBytes) {
-    if (fanoutShards <= 0) {
-      throw new IllegalArgumentException("fanoutShards must be positive");
+  public SessionRegistry() {
+    this(1, DEFAULT_MAX_BATCH_BYTES, 0L, null, null);
+  }
+
+  /**
+   * Creates a registry with {@code deliveryShards} shards and {@code maxBatchBytes} ceiling; call
+   * {@link #attachExecutors(Executor, ScheduledExecutorService)} before serving live traffic.
+   */
+  public SessionRegistry(int deliveryShards, int maxBatchBytes, long batchLingerMillis) {
+    this(deliveryShards, maxBatchBytes, batchLingerMillis, null, null);
+  }
+
+  /**
+   * Creates a registry with explicit shard count, batch byte limit, linger window, and optional
+   * fan-out and linger executors. Passing {@code null} for {@code fanoutExecutor} runs drains
+   * inline; passing {@code null} or {@code 0} linger disables delayed coalescing.
+   */
+  public SessionRegistry(
+    int deliveryShards,
+    int maxBatchBytes,
+    long batchLingerMillis,
+    @Nullable Executor fanoutExecutor,
+    @Nullable ScheduledExecutorService lingerScheduler
+  ) {
+    if (deliveryShards <= 0) {
+      throw new IllegalArgumentException("deliveryShards must be positive");
     }
     if (maxBatchBytes <= 0) {
       throw new IllegalArgumentException("maxBatchBytes must be positive");
     }
+    if (batchLingerMillis < 0L) {
+      throw new IllegalArgumentException("batchLingerMillis must not be negative");
+    }
     int count = 1;
-    while (count < fanoutShards && count < MAX_FANOUT_SHARDS) {
+    while (count < deliveryShards && count < MAX_DELIVERY_SHARDS) {
       count <<= 1;
     }
     this.shardMask = count - 1;
     this.maxBatchBytes = maxBatchBytes;
-    this.shards = new FanoutShard[count];
+    this.batchLingerMillis = batchLingerMillis;
+    this.shards = new DeliveryShard[count];
     for (int i = 0; i < count; i++) {
-      this.shards[i] = new FanoutShard();
+      this.shards[i] = new DeliveryShard();
     }
+    this.fanoutExecutor = fanoutExecutor;
+    this.lingerScheduler = lingerScheduler;
   }
 
   /**
-   * Creates a registry in sharded asynchronous fan-out mode backed by {@code fanoutExecutor}.
-   *
-   * @param fanoutShards   requested shard count, rounded up to a power of two capped at 64
-   * @param maxBatchBytes  encoded byte ceiling for bundled {@link WireFrame#TAG_BATCH} frames
-   * @param fanoutExecutor executor running shard drain passes
+   * Attaches executors for bucket/shard draining and optional linger timers. Both may be
+   * {@code null} (for example while a failed {@code start()} rolls a registry back to inline mode).
    */
-  public SessionRegistry(int fanoutShards, int maxBatchBytes, Executor fanoutExecutor) {
-    this(fanoutShards, maxBatchBytes);
-    attachFanoutExecutor(fanoutExecutor);
+  public void attachExecutors(@Nullable Executor fanoutExecutor, @Nullable ScheduledExecutorService lingerScheduler) {
+    this.fanoutExecutor = fanoutExecutor;
+    this.lingerScheduler = lingerScheduler;
   }
 
   /**
-   * Attaches the executor that drains fan-out shards.
+   * Registers a wildcard downlink session with an optional pre-built greeting frame.
    *
-   * @param executor executor used by sharded fan-out drains, never {@code null}
-   */
-  public void attachFanoutExecutor(Executor executor) {
-    this.fanoutExecutor = Objects.requireNonNull(executor, "executor must not be null");
-  }
-
-  /**
-   * Registers a new downlink session, displacing any predecessor of the same instance.
-   *
-   * <p>The greeting is queued before the session is published, so it is the first frame this peer
-   * can receive: a decision that a broadcast delivers in the same instant queues behind it instead
-   * of overtaking a heartbeat the App has not recorded yet.
-   *
-   * <p>Publication and the counters are serialized by the session's own monitor, which
-   * {@link Session#close()} also takes: a cancel either lands before registration — the session is
-   * skipped and not counted as opened — or after it, where the close hook sees {@code registered}
-   * and removes it. A closed registry refuses the session instead of indexing a stream nobody will
-   * ever complete.
-   *
-   * @param instanceId    this App instance's validated id
-   * @param observer      the downlink response stream
-   * @param greeting      the frame this peer must receive first, or {@code null} for none
-   * @param capacity      the per-session outbound frame capacity
-   * @param byteCapacity  the per-session outbound payload-byte capacity
-   * @param drainExecutor runs the drain of a session with a backlog; must not be {@code null}
-   * @return the session, already closed when the registry refused it
+   * @return the session, already closed when the registry was closed
    */
   public Session open(
     String instanceId,
@@ -189,57 +183,97 @@ public final class SessionRegistry {
     int byteCapacity,
     Executor drainExecutor
   ) {
-    Session session = register(instanceId, observer, greeting, capacity, byteCapacity, drainExecutor, null);
+    Session session = register(
+      instanceId,
+      observer,
+      PrefixSubscription.WILDCARD,
+      greeting == null ? null : () -> greeting,
+      capacity,
+      byteCapacity,
+      drainExecutor,
+      null
+    );
     return Objects.requireNonNull(session);
   }
 
   /**
-   * Registers a new downlink session only when the registry is open and {@code accepting} holds.
+   * Registers a downlink session bound to {@code subscription} with an optional pre-built greeting.
+   */
+  public Session open(
+    String instanceId,
+    ServerCallStreamObserver<WireFrame> observer,
+    PrefixSubscription subscription,
+    @Nullable WireFrame greeting,
+    int capacity,
+    int byteCapacity,
+    Executor drainExecutor
+  ) {
+    Session session = register(
+      instanceId,
+      observer,
+      subscription,
+      greeting == null ? null : () -> greeting,
+      capacity,
+      byteCapacity,
+      drainExecutor,
+      null
+    );
+    return Objects.requireNonNull(session);
+  }
+
+  /**
+   * Registers a downlink session only when the registry is open and {@code accepting} holds. The
+   * {@code greetingSupplier} runs only after admission succeeds, preventing side effects on
+   * refused streams while ensuring the greeting precedes every broadcast frame.
    *
-   * <p>When refused before registration (and before a concurrent cancel already claimed
-   * completion), {@code observer} is left untouched so the caller can reject the RPC with its own
-   * status instead of completing it with {@code OK}.
-   *
-   * @param instanceId    this App instance's validated id
-   * @param observer      the downlink response stream
-   * @param greeting      the frame this peer must receive first, or {@code null} for none
-   * @param capacity      the per-session outbound frame capacity
-   * @param byteCapacity  the per-session outbound payload-byte capacity
-   * @param drainExecutor runs the drain of a session with a backlog; must not be {@code null}
-   * @param accepting     admission predicate checked under the registry lock alongside close state
    * @return the registered (or concurrently cancelled) session, or {@code null} when refused
    */
   @Nullable
   Session openIfAccepting(
     String instanceId,
     ServerCallStreamObserver<WireFrame> observer,
-    @Nullable WireFrame greeting,
+    PrefixSubscription subscription,
+    @Nullable Supplier<WireFrame> greetingSupplier,
     int capacity,
     int byteCapacity,
     Executor drainExecutor,
     BooleanSupplier accepting
   ) {
-    return register(instanceId, observer, greeting, capacity, byteCapacity, drainExecutor, accepting);
+    return register(
+      instanceId,
+      observer,
+      subscription,
+      greetingSupplier,
+      capacity,
+      byteCapacity,
+      drainExecutor,
+      accepting
+    );
   }
 
   private @Nullable Session register(
     String instanceId,
     ServerCallStreamObserver<WireFrame> observer,
-    @Nullable WireFrame greeting,
+    PrefixSubscription subscription,
+    @Nullable Supplier<WireFrame> greetingSupplier,
     int capacity,
     int byteCapacity,
     Executor drainExecutor,
     @Nullable BooleanSupplier accepting
   ) {
+    Objects.requireNonNull(subscription, "subscription must not be null");
     if (accepting != null && (registryClosed || !accepting.getAsBoolean())) {
       return null;
     }
+    int shardIndex = shardIndexOf(instanceId);
     Session session = new Session(
       instanceId,
+      shardIndex,
+      subscription,
       observer,
-      greeting,
       capacity,
       byteCapacity,
+      maxBatchBytes,
       drainExecutor,
       this::onClosed
     );
@@ -248,24 +282,33 @@ public final class SessionRegistry {
     registryLock.lock();
     try {
       if (accepting != null && (registryClosed || !accepting.getAsBoolean())) {
-        // Suppress a late cancel handler from calling onCompleted before the caller calls onError.
         refused = session.suppressClose();
       } else if (!registryClosed && session.markRegistered()) {
-        // registryLock stays held through publication and opened++, so a concurrent cancel that
-        // observes registered=true blocks in onClosed() until this insertion completes.
-        if (shards == null) {
-          displaced = sessions.put(session.instanceId(), session);
-          if (displaced == null) {
-            liveCount.incrementAndGet();
+        // Greeting runs only after admission succeeds and before the session is visible in any bucket.
+        if (greetingSupplier != null) {
+          WireFrame greeting = null;
+          try {
+            greeting = greetingSupplier.get();
+          } catch (RuntimeException e) {
+            log.warn("Greeting supplier failed for instance '{}'; opening without greeting", session.instanceId(), e);
           }
-          publishLocked();
-        } else {
-          FanoutShard shard = shardFor(session.instanceId());
-          displaced = shard.members.put(session.instanceId(), session);
-          if (displaced == null) {
-            liveCount.incrementAndGet();
+          if (greeting != null) {
+            session.enqueueGreeting(greeting);
           }
-          shard.publishLocked();
+        }
+        // Publish order matters: move the displaced session out and rebuild the routing snapshot
+        // before the new session becomes observable through sessionsByInstance/liveCount, so a
+        // concurrent reader that sees the new session also sees its subscription in `routing`.
+        displaced = sessionsByInstance.get(session.instanceId());
+        if (displaced != null) {
+          detachFromBucketLocked(displaced);
+        }
+        SubscriptionBucket target = getOrCreateBucketLocked(subscription);
+        addToBucketLocked(target, session);
+        rebuildRoutingLocked();
+        sessionsByInstance.put(session.instanceId(), session);
+        if (displaced == null) {
+          liveCount.incrementAndGet();
         }
         opened.incrementAndGet();
       }
@@ -275,8 +318,7 @@ public final class SessionRegistry {
     if (refused) {
       return null;
     }
-    // A displaced stream is completed outside every lock: its cancel callback re-enters the
-    // registry, and a callback run under the lock would be a lock-order inversion.
+    // Complete displaced streams outside every lock so their cancel callbacks cannot invert locks.
     if (displaced != null) {
       displaced.close();
     }
@@ -289,105 +331,136 @@ public final class SessionRegistry {
   }
 
   /**
-   * Offers one frame to every connected session.
+   * Updates the subscription of the live session belonging to {@code instanceId}.
    *
-   * @param frame the frame to deliver
-   * @return the number of sessions that accepted it
+   * @return a direct {@link SessionTarget} for the session when its canonical subscription changed,
+   *         or {@code null} otherwise
    */
-  public int broadcast(WireFrame frame) {
-    return broadcast(frame, null);
+  public @Nullable SessionTarget updateSubscription(String instanceId, PrefixSubscription incoming, boolean additive) {
+    Objects.requireNonNull(instanceId, "instanceId must not be null");
+    Objects.requireNonNull(incoming, "incoming must not be null");
+    boolean wakeShard = false;
+    Session moved = null;
+    int shardIndex = -1;
+    registryLock.lock();
+    try {
+      if (registryClosed) {
+        return null;
+      }
+      Session session = sessionsByInstance.get(instanceId);
+      if (session == null || session.isClosed() || !session.registered) {
+        return null;
+      }
+      PrefixSubscription current = session.subscription();
+      PrefixSubscription next = additive ? current.union(incoming) : incoming;
+      if (next.equals(current)) {
+        return null;
+      }
+      SubscriptionBucket from = Objects.requireNonNull(session.bucket, "registered session missing bucket");
+      SubscriptionBucket to = getOrCreateBucketLocked(next);
+      if (from != to) {
+        shardIndex = session.shardIndex;
+        wakeShard = moveSessionLocked(session, from, to);
+        rebuildRoutingLocked();
+        moved = session;
+      }
+    } finally {
+      registryLock.unlock();
+    }
+    if (wakeShard) {
+      shards[shardIndex].scheduleDrain();
+    }
+    return moved == null ? null : targetFor(moved);
   }
 
-  /**
-   * Offers one frame to every connected session except one instance.
-   *
-   * @param frame             the frame to deliver
-   * @param excludeInstanceId the sending instance whose own echo must not be relayed, or {@code null}
-   * @return the number of sessions that accepted it
-   */
+  /** Offers one frame to every connected session. */
+  @Override
+  public int send(WireFrame frame) {
+    return sendAll(frame, null);
+  }
+
+  /** Offers one frame to every connected session (alias for {@link #send(WireFrame)}). */
+  public int broadcast(WireFrame frame) {
+    return sendAll(frame, null);
+  }
+
+  /** Offers one frame to every connected session except {@code excludeInstanceId}. */
   public int broadcast(WireFrame frame, @Nullable String excludeInstanceId) {
-    if (shards == null) {
-      int accepted = 0;
-      int missed = 0;
-      for (Session session : snapshot) {
-        if (excludeInstanceId != null && excludeInstanceId.equals(session.instanceId())) {
-          continue;
-        }
-        if (session.offer(frame)) {
-          accepted++;
-        } else {
-          missed++;
-        }
-      }
-      if (missed > 0) {
-        dropped.addAndGet(missed);
-      }
-      return accepted;
-    }
+    return sendAll(frame, excludeInstanceId);
+  }
+
+  @Override
+  public int sendAll(WireFrame frame, @Nullable String excludeInstanceId) {
     if (liveCount.get() == 0) {
       return 0;
     }
-    FanoutShard excludedShard = excludeInstanceId == null ? null : shardFor(excludeInstanceId);
-    boolean isSync = frame.tag() == WireFrame.TAG_SYNC;
+    RoutingSnapshot current = routing;
+    boolean sync = frame.tag() == WireFrame.TAG_SYNC;
     int accepted = 0;
-    int missed = 0;
-    for (FanoutShard shard : shards) {
-      Session[] members = shard.sessions;
-      int recipients = members.length;
-      if (recipients == 0) {
-        continue;
-      }
-      if (shard == excludedShard && excludeInstanceId != null) {
-        for (Session member : members) {
-          if (excludeInstanceId.equals(member.instanceId())) {
-            recipients--;
-            break;
-          }
-        }
-        if (recipients == 0) {
-          continue;
-        }
-      }
-      boolean queued = isSync
-        ? shard.enqueueSync(frame, excludeInstanceId)
-        : shard.enqueueControl(frame, null, excludeInstanceId);
-      if (queued) {
-        accepted += recipients;
-      } else {
-        missed += recipients;
-      }
-    }
-    if (missed > 0) {
-      dropped.addAndGet(missed);
+    for (SubscriptionBucket bucket : current.allBuckets) {
+      accepted += bucket.enqueue(frame, excludeInstanceId, sync);
     }
     return accepted;
   }
 
-  /**
-   * Returns a single-session {@link FrameSender} whose drops are charged to {@link #dropped()}.
-   * In sharded mode frames enter that session's shard control queue to preserve FIFO order against
-   * live decisions and heartbeats.
-   *
-   * @param session the target downlink session
-   * @return sender targeting {@code session}
-   */
-  public FrameSender senderFor(Session session) {
-    if (shards == null) {
-      return frame -> {
-        if (session.offer(frame)) {
-          return 1;
-        }
-        dropped.incrementAndGet();
-        return 0;
-      };
+  @Override
+  public int sendKey(String key, WireFrame frame) {
+    return sendKey(key, frame, null);
+  }
+
+  @Override
+  public int sendKey(String key, WireFrame frame, @Nullable String excludeInstanceId) {
+    if (liveCount.get() == 0) {
+      return 0;
     }
-    FanoutShard shard = shardFor(session.instanceId());
-    return frame -> {
-      if (shard.enqueueControl(frame, session, null)) {
+    boolean sync = frame.tag() == WireFrame.TAG_SYNC;
+    return routing.sendKey(key, frame, excludeInstanceId, sync);
+  }
+
+  @Override
+  public int sendPrefix(String prefix, WireFrame frame, @Nullable String excludeInstanceId) {
+    if (liveCount.get() == 0) {
+      return 0;
+    }
+    boolean sync = frame.tag() == WireFrame.TAG_SYNC;
+    return routing.sendPrefix(prefix, frame, excludeInstanceId, sync);
+  }
+
+  @Override
+  public boolean hasSubscriberFor(String key) {
+    return liveCount.get() > 0 && routing.hasSubscriberFor(key);
+  }
+
+  /**
+   * Returns a single-session {@link SessionTarget} whose direct sends bypass
+   * {@link SubscriptionBucket} straight into the session's permanent {@link DeliveryShard}.
+   */
+  public SessionTarget targetFor(Session session) {
+    DeliveryShard shard = shards[session.shardIndex];
+    return new SessionTarget() {
+      @Override
+      public PrefixSubscription subscription() {
+        return session.subscription();
+      }
+
+      @Override
+      public int send(WireFrame frame) {
+        if (session.isClosed()) {
+          return 0;
+        }
+        int outcome;
+        synchronized (shard) {
+          outcome = shard.enqueueLocked(ShardDispatch.direct(frame, session, 1, false));
+        }
+        if (outcome < 0) {
+          dropped.incrementAndGet();
+          return 0;
+        }
+        if (outcome > 0) {
+          shard.scheduleDrain();
+        }
         return 1;
       }
-      dropped.incrementAndGet();
-      return 0;
     };
   }
 
@@ -396,32 +469,53 @@ public final class SessionRegistry {
     return liveCount.get();
   }
 
-  /** Returns the cumulative frames dropped because a session or shard queue was full or closed. */
+  /** Returns cumulative frames dropped across buckets, delivery shards, and sessions. */
   public long dropped() {
     return dropped.get();
   }
 
-  /** Returns the cumulative sessions registered since startup. */
+  /** Returns cumulative sessions registered since startup. */
   public long opened() {
     return opened.get();
   }
 
+  /** Returns a lock-free snapshot of active subscription bucket and session counts. */
+  public SubscriptionStats subscriptionStats() {
+    return routing.stats;
+  }
+
   /**
-   * Waits up to {@code timeoutMillis} for already-queued fan-out shard frames to drain into
-   * sessions before shutdown completes streams. No-op in inline mode.
-   *
-   * @param timeoutMillis maximum wait time in milliseconds across all shards
+   * Expedites every lingering bucket and waits up to {@code timeoutMillis} for queued bucket and
+   * shard work to drain before closing streams.
    */
   public void drainPending(long timeoutMillis) {
-    if (shards == null || timeoutMillis <= 0L) {
+    if (timeoutMillis <= 0L) {
       return;
     }
     long deadline = TimeSource.monotonicMillis() + timeoutMillis;
+    SubscriptionBucket[] liveBuckets;
+    registryLock.lock();
+    try {
+      liveBuckets = bucketsBySub.values().toArray(SubscriptionBucket[]::new);
+    } finally {
+      registryLock.unlock();
+    }
+    for (SubscriptionBucket bucket : liveBuckets) {
+      bucket.expediteLinger();
+    }
     boolean interrupted = false;
-    for (FanoutShard shard : shards) {
-      interrupted = shard.awaitPending(deadline);
+    for (SubscriptionBucket bucket : liveBuckets) {
+      interrupted |= bucket.awaitPending(deadline);
       if (interrupted || TimeSource.monotonicMillis() >= deadline) {
         break;
+      }
+    }
+    if (!interrupted && TimeSource.monotonicMillis() < deadline) {
+      for (DeliveryShard shard : shards) {
+        interrupted |= shard.awaitPending(deadline);
+        if (interrupted || TimeSource.monotonicMillis() >= deadline) {
+          break;
+        }
       }
     }
     if (interrupted) {
@@ -429,30 +523,23 @@ public final class SessionRegistry {
     }
   }
 
-  /**
-   * Refuses further sessions and completes every registered one.
-   *
-   * <p>The index is emptied under the lock before any stream is completed, so a session that opens
-   * while the sweep runs finds {@code registryClosed} and completes itself.
-   */
+  /** Refuses further sessions, closes all buckets and shards, and completes every live session. */
   public void closeAll() {
     List<Session> live;
     registryLock.lock();
     try {
       registryClosed = true;
       liveCount.set(0);
-      if (shards == null) {
-        live = Arrays.asList(snapshot);
-        sessions.clear();
-        snapshot = EMPTY;
-      } else {
-        live = new ArrayList<>();
-        for (FanoutShard shard : shards) {
-          live.addAll(shard.members.values());
-          shard.members.clear();
-          shard.sessions = EMPTY;
-          shard.closeQueue();
-        }
+      live = new ArrayList<>(sessionsByInstance.values());
+      sessionsByInstance.clear();
+      SubscriptionBucket[] buckets = bucketsBySub.values().toArray(SubscriptionBucket[]::new);
+      bucketsBySub.clear();
+      routing = RoutingSnapshot.EMPTY;
+      for (SubscriptionBucket bucket : buckets) {
+        bucket.closeQueue();
+      }
+      for (DeliveryShard shard : shards) {
+        shard.closeQueue();
       }
     } finally {
       registryLock.unlock();
@@ -462,65 +549,1212 @@ public final class SessionRegistry {
     }
   }
 
-  /**
-   * Deregisters one closed session. The identity check is what keeps a displaced session's late
-   * close from removing the session that replaced it under the same instance id.
-   */
   private void onClosed(Session session) {
     registryLock.lock();
     try {
-      if (shards == null) {
-        // Session inherits Object.equals (reference identity), so remove(k, v) is identity-checked.
-        if (sessions.remove(session.instanceId(), session)) {
-          liveCount.decrementAndGet();
-          publishLocked();
-        }
-      } else {
-        FanoutShard shard = shardFor(session.instanceId());
-        if (shard.members.remove(session.instanceId(), session)) {
-          liveCount.decrementAndGet();
-          shard.publishLocked();
-        }
+      // Reference-identity check prevents a displaced session's late close from removing its replacement.
+      if (sessionsByInstance.remove(session.instanceId(), session)) {
+        liveCount.decrementAndGet();
+        detachFromBucketLocked(session);
+        rebuildRoutingLocked();
       }
     } finally {
       registryLock.unlock();
     }
   }
 
-  /** Replaces the broadcast array with the current index; one allocation per open or close. */
   @GuardedBy("registryLock")
-  private void publishLocked() {
-    snapshot = sessions.values().toArray(Session[]::new);
+  private SubscriptionBucket getOrCreateBucketLocked(PrefixSubscription subscription) {
+    return bucketsBySub.computeIfAbsent(subscription, SubscriptionBucket::new);
   }
 
-  private FanoutShard shardFor(String instanceId) {
-    return Objects.requireNonNull(shards)[(int) (Hashes.mix64(instanceId) & shardMask)];
+  @GuardedBy("registryLock")
+  private void addToBucketLocked(SubscriptionBucket bucket, Session session) {
+    synchronized (bucket) {
+      bucket.addMemberLocked(session);
+      session.setBucket(bucket);
+    }
   }
 
-  private record PendingFrame(WireFrame frame, @Nullable Session target, @Nullable String excludeInstanceId) {}
+  @GuardedBy("registryLock")
+  private void detachFromBucketLocked(Session session) {
+    SubscriptionBucket bucket = session.bucket;
+    if (bucket == null) {
+      return;
+    }
+    boolean empty;
+    ScheduledFuture<?> cancel = null;
+    synchronized (bucket) {
+      empty = bucket.removeMemberLocked(session);
+      if (empty) {
+        bucketsBySub.remove(bucket.subscription, bucket);
+        cancel = bucket.closeQueueLocked();
+      }
+    }
+    if (cancel != null) {
+      cancel.cancel(false);
+    }
+  }
 
-  private record PendingSync(WireFrame frame, @Nullable String excludeInstanceId) {}
+  @GuardedBy("registryLock")
+  private boolean moveSessionLocked(Session session, SubscriptionBucket from, SubscriptionBucket to) {
+    int shardIndex = session.shardIndex;
+    DeliveryShard shard = shards[shardIndex];
+    boolean wakeShard = false;
+    ScheduledFuture<?> cancel = null;
+    synchronized (from) {
+      boolean empty = from.removeMemberLocked(session);
+      wakeShard = from.copyCarryoverLocked(session, shard);
+      if (empty) {
+        bucketsBySub.remove(from.subscription, from);
+        cancel = from.closeQueueLocked();
+      }
+    }
+    if (cancel != null) {
+      cancel.cancel(false);
+    }
+    synchronized (to) {
+      to.addMemberLocked(session);
+      session.setBucket(to);
+    }
+    return wakeShard;
+  }
+
+  @GuardedBy("registryLock")
+  private void rebuildRoutingLocked() {
+    if (bucketsBySub.isEmpty()) {
+      routing = RoutingSnapshot.EMPTY;
+      return;
+    }
+    SubscriptionBucket[] all = bucketsBySub.values().toArray(SubscriptionBucket[]::new);
+    SubscriptionBucket wildcard = null;
+    TrieBuilder builder = null;
+    int wildcardSessions = 0;
+    int prefixSessions = 0;
+    for (int i = 0; i < all.length; i++) {
+      SubscriptionBucket bucket = all[i];
+      PrefixSubscription sub = bucket.subscription;
+      int count = bucket.sessionCount();
+      if (sub.isWildcard()) {
+        wildcardSessions += count;
+        wildcard = bucket;
+      } else {
+        prefixSessions += count;
+        List<String> prefixes = sub.prefixes();
+        if (!prefixes.isEmpty()) {
+          if (builder == null) {
+            builder = new TrieBuilder();
+          }
+          for (String prefix : prefixes) {
+            builder.insert(prefix, bucket, i);
+          }
+        }
+      }
+    }
+    RadixNode root = builder == null ? null : builder.build();
+    SubscriptionStats stats = new SubscriptionStats(all.length, wildcardSessions, prefixSessions);
+    routing = new RoutingSnapshot(all, wildcard, root, stats);
+  }
+
+  private int shardIndexOf(String instanceId) {
+    return (int) (Hashes.mix64(instanceId) & shardMask);
+  }
+
+  private record PendingEntry(WireFrame frame, @Nullable String excludeInstanceId, boolean immediate) {}
+
+  private record ShardDispatch(
+    WireFrame frame,
+    Session @Nullable [] members,
+    @Nullable Session directTarget,
+    @Nullable String excludeInstanceId,
+    int weight,
+    boolean sync
+  ) {
+    static ShardDispatch direct(WireFrame frame, Session target, int weight, boolean sync) {
+      return new ShardDispatch(frame, null, target, null, weight, sync);
+    }
+
+    static ShardDispatch group(
+      WireFrame frame,
+      Session[] members,
+      @Nullable String excludeInstanceId,
+      int weight,
+      boolean sync
+    ) {
+      return new ShardDispatch(frame, members, null, excludeInstanceId, weight, sync);
+    }
+  }
+
+  /** Immutable routing table pairing all/wildcard bucket arrays with a compressed radix trie. */
+  private static final class RoutingSnapshot {
+
+    static final RoutingSnapshot EMPTY = new RoutingSnapshot(
+      new SubscriptionBucket[0],
+      null,
+      null,
+      SubscriptionStats.EMPTY
+    );
+
+    final SubscriptionBucket[] allBuckets;
+    final @Nullable SubscriptionBucket wildcardBucket;
+    final @Nullable RadixNode root;
+    final SubscriptionStats stats;
+
+    private RoutingSnapshot(
+      SubscriptionBucket[] allBuckets,
+      @Nullable SubscriptionBucket wildcardBucket,
+      @Nullable RadixNode root,
+      SubscriptionStats stats
+    ) {
+      this.allBuckets = allBuckets;
+      this.wildcardBucket = wildcardBucket;
+      this.root = root;
+      this.stats = stats;
+    }
+
+    boolean hasSubscriberFor(String key) {
+      if (wildcardBucket != null) {
+        return true;
+      }
+      RadixNode node = root;
+      int offset = 0;
+      int keyLen = key.length();
+      while (node != null) {
+        if (!edgeMatchesKey(node.edge, key, offset)) {
+          return false;
+        }
+        offset += node.edge.length();
+        if (node.buckets.length > 0) {
+          return true;
+        }
+        if (offset >= keyLen) {
+          return false;
+        }
+        node = node.findChild(key.charAt(offset));
+      }
+      return false;
+    }
+
+    int sendKey(String key, WireFrame frame, @Nullable String excludeInstanceId, boolean sync) {
+      int accepted = 0;
+      if (wildcardBucket != null) {
+        accepted += wildcardBucket.enqueue(frame, excludeInstanceId, sync);
+      }
+      RadixNode node = root;
+      int offset = 0;
+      int keyLen = key.length();
+      while (node != null) {
+        if (!edgeMatchesKey(node.edge, key, offset)) {
+          break;
+        }
+        offset += node.edge.length();
+        for (SubscriptionBucket bucket : node.buckets) {
+          accepted += bucket.enqueue(frame, excludeInstanceId, sync);
+        }
+        if (offset >= keyLen) {
+          break;
+        }
+        node = node.findChild(key.charAt(offset));
+      }
+      return accepted;
+    }
+
+    int sendPrefix(String prefix, WireFrame frame, @Nullable String excludeInstanceId, boolean sync) {
+      int accepted = 0;
+      if (wildcardBucket != null) {
+        accepted += wildcardBucket.enqueue(frame, excludeInstanceId, sync);
+      }
+      RadixNode node = root;
+      if (node == null) {
+        return accepted;
+      }
+      if (allBuckets.length <= Long.SIZE) {
+        long seenMask = 0L;
+        int offset = 0;
+        int prefixLen = prefix.length();
+        while (node != null) {
+          int remaining = prefixLen - offset;
+          String edge = node.edge;
+          int edgeLen = edge.length();
+          int compare = Math.min(remaining, edgeLen);
+          for (int i = 0; i < compare; i++) {
+            if (edge.charAt(i) != prefix.charAt(offset + i)) {
+              return accepted;
+            }
+          }
+          if (remaining <= edgeLen) {
+            // Walk leaves without allocating seenMask[1] on the common single-branch case.
+            if (node.children.length == 0) {
+              for (int i = 0; i < node.buckets.length; i++) {
+                long bit = 1L << node.bucketIds[i];
+                if ((seenMask & bit) == 0L) {
+                  seenMask |= bit;
+                  accepted += node.buckets[i].enqueue(frame, excludeInstanceId, sync);
+                }
+              }
+              return accepted;
+            }
+            long[] seenHolder = { seenMask };
+            return accepted + collectSubtreeFast(node, frame, excludeInstanceId, sync, seenHolder);
+          }
+          for (int i = 0; i < node.buckets.length; i++) {
+            long bit = 1L << node.bucketIds[i];
+            if ((seenMask & bit) == 0L) {
+              seenMask |= bit;
+              accepted += node.buckets[i].enqueue(frame, excludeInstanceId, sync);
+            }
+          }
+          offset += edgeLen;
+          node = node.findChild(prefix.charAt(offset));
+        }
+        return accepted;
+      }
+      long[] seenWords = new long[(allBuckets.length + 63) >>> 6];
+      return accepted + collectPrefixWide(node, prefix, 0, frame, excludeInstanceId, sync, seenWords);
+    }
+
+    private static int collectSubtreeFast(
+      RadixNode node,
+      WireFrame frame,
+      @Nullable String excludeInstanceId,
+      boolean sync,
+      long[] seenMask
+    ) {
+      int accepted = emitNodeFast(node, frame, excludeInstanceId, sync, seenMask);
+      for (RadixNode child : node.children) {
+        accepted += collectSubtreeFast(child, frame, excludeInstanceId, sync, seenMask);
+      }
+      return accepted;
+    }
+
+    private static int emitNodeFast(
+      RadixNode node,
+      WireFrame frame,
+      @Nullable String excludeInstanceId,
+      boolean sync,
+      long[] seenMask
+    ) {
+      int accepted = 0;
+      SubscriptionBucket[] buckets = node.buckets;
+      int[] ids = node.bucketIds;
+      long mask = seenMask[0];
+      for (int i = 0; i < buckets.length; i++) {
+        long bit = 1L << ids[i];
+        if ((mask & bit) != 0L) {
+          continue;
+        }
+        mask |= bit;
+        accepted += buckets[i].enqueue(frame, excludeInstanceId, sync);
+      }
+      seenMask[0] = mask;
+      return accepted;
+    }
+
+    private static int collectPrefixWide(
+      RadixNode node,
+      String prefix,
+      int offset,
+      WireFrame frame,
+      @Nullable String excludeInstanceId,
+      boolean sync,
+      long[] seenWords
+    ) {
+      int remaining = prefix.length() - offset;
+      String edge = node.edge;
+      int edgeLen = edge.length();
+      int compare = Math.min(remaining, edgeLen);
+      for (int i = 0; i < compare; i++) {
+        if (edge.charAt(i) != prefix.charAt(offset + i)) {
+          return 0;
+        }
+      }
+      if (remaining <= edgeLen) {
+        return collectSubtreeWide(node, frame, excludeInstanceId, sync, seenWords);
+      }
+      int accepted = emitNodeWide(node, frame, excludeInstanceId, sync, seenWords);
+      RadixNode child = node.findChild(prefix.charAt(offset + edgeLen));
+      if (child != null) {
+        accepted += collectPrefixWide(child, prefix, offset + edgeLen, frame, excludeInstanceId, sync, seenWords);
+      }
+      return accepted;
+    }
+
+    private static int collectSubtreeWide(
+      RadixNode node,
+      WireFrame frame,
+      @Nullable String excludeInstanceId,
+      boolean sync,
+      long[] seenWords
+    ) {
+      int accepted = emitNodeWide(node, frame, excludeInstanceId, sync, seenWords);
+      for (RadixNode child : node.children) {
+        accepted += collectSubtreeWide(child, frame, excludeInstanceId, sync, seenWords);
+      }
+      return accepted;
+    }
+
+    private static int emitNodeWide(
+      RadixNode node,
+      WireFrame frame,
+      @Nullable String excludeInstanceId,
+      boolean sync,
+      long[] seenWords
+    ) {
+      int accepted = 0;
+      SubscriptionBucket[] buckets = node.buckets;
+      int[] ids = node.bucketIds;
+      for (int i = 0; i < buckets.length; i++) {
+        int id = ids[i];
+        int word = id >>> 6;
+        long bit = 1L << (id & 63);
+        if ((seenWords[word] & bit) != 0L) {
+          continue;
+        }
+        seenWords[word] |= bit;
+        accepted += buckets[i].enqueue(frame, excludeInstanceId, sync);
+      }
+      return accepted;
+    }
+
+    private static boolean edgeMatchesKey(String edge, String key, int offset) {
+      int edgeLen = edge.length();
+      if (key.length() - offset < edgeLen) {
+        return false;
+      }
+      for (int i = 0; i < edgeLen; i++) {
+        if (edge.charAt(i) != key.charAt(offset + i)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  /** Immutable compressed radix trie node carrying parallel bucket references and snapshot ids. */
+  private static final class RadixNode {
+
+    static final SubscriptionBucket[] EMPTY_BUCKETS = new SubscriptionBucket[0];
+    static final RadixNode[] EMPTY_CHILDREN = new RadixNode[0];
+    static final int[] EMPTY_IDS = new int[0];
+
+    final String edge;
+    final int[] bucketIds;
+    final RadixNode[] children;
+    final SubscriptionBucket[] buckets;
+
+    RadixNode(String edge, SubscriptionBucket[] buckets, int[] bucketIds, RadixNode[] children) {
+      this.edge = edge;
+      this.buckets = buckets;
+      this.bucketIds = bucketIds;
+      this.children = children;
+    }
+
+    @Nullable
+    RadixNode findChild(char firstChar) {
+      RadixNode[] list = children;
+      int lo = 0;
+      int hi = list.length - 1;
+      while (lo <= hi) {
+        int mid = (lo + hi) >>> 1;
+        char c = list[mid].edge.charAt(0);
+        if (c == firstChar) {
+          return list[mid];
+        }
+        if (c < firstChar) {
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return null;
+    }
+  }
+
+  /** Mutable builder used strictly under {@link #registryLock} when publishing a new snapshot. */
+  private static final class TrieBuilder {
+
+    private final MutableNode root = new MutableNode("");
+
+    void insert(String prefix, SubscriptionBucket bucket, int bucketId) {
+      MutableNode current = root;
+      int offset = 0;
+      while (offset < prefix.length()) {
+        char ch = prefix.charAt(offset);
+        MutableNode child = current.findChild(ch);
+        if (child == null) {
+          MutableNode leaf = new MutableNode(prefix.substring(offset));
+          leaf.addBucket(bucket, bucketId);
+          current.children.add(leaf);
+          return;
+        }
+        int common = commonEdgeLength(child.edge, prefix, offset);
+        if (common < child.edge.length()) {
+          MutableNode split = new MutableNode(child.edge.substring(common));
+          split.buckets.addAll(child.buckets);
+          split.bucketIds.addAll(child.bucketIds);
+          split.children.addAll(child.children);
+          child.edge = child.edge.substring(0, common);
+          child.buckets.clear();
+          child.bucketIds.clear();
+          child.children.clear();
+          child.children.add(split);
+        }
+        offset += common;
+        current = child;
+      }
+      current.addBucket(bucket, bucketId);
+    }
+
+    RadixNode build() {
+      return freeze(root);
+    }
+
+    private static RadixNode freeze(MutableNode node) {
+      SubscriptionBucket[] buckets = node.buckets.isEmpty()
+        ? RadixNode.EMPTY_BUCKETS
+        : node.buckets.toArray(SubscriptionBucket[]::new);
+      int[] ids;
+      if (node.bucketIds.isEmpty()) {
+        ids = RadixNode.EMPTY_IDS;
+      } else {
+        ids = new int[node.bucketIds.size()];
+        for (int i = 0; i < ids.length; i++) {
+          ids[i] = node.bucketIds.get(i);
+        }
+      }
+      RadixNode[] children;
+      if (node.children.isEmpty()) {
+        children = RadixNode.EMPTY_CHILDREN;
+      } else {
+        node.children.sort(Comparator.comparingInt(child -> child.edge.charAt(0)));
+        children = new RadixNode[node.children.size()];
+        for (int i = 0; i < children.length; i++) {
+          children[i] = freeze(node.children.get(i));
+        }
+      }
+      return new RadixNode(node.edge, buckets, ids, children);
+    }
+
+    private static int commonEdgeLength(String edge, String key, int offset) {
+      int limit = Math.min(edge.length(), key.length() - offset);
+      int i = 0;
+      while (i < limit && edge.charAt(i) == key.charAt(offset + i)) {
+        i++;
+      }
+      return i;
+    }
+
+    private static final class MutableNode {
+
+      final List<SubscriptionBucket> buckets = new ArrayList<>(1);
+      final List<MutableNode> children = new ArrayList<>(2);
+      final List<Integer> bucketIds = new ArrayList<>(1);
+      String edge;
+
+      MutableNode(String edge) {
+        this.edge = edge;
+      }
+
+      void addBucket(SubscriptionBucket bucket, int bucketId) {
+        buckets.add(bucket);
+        bucketIds.add(bucketId);
+      }
+
+      @Nullable
+      MutableNode findChild(char firstChar) {
+        for (MutableNode child : children) {
+          if (child.edge.charAt(0) == firstChar) {
+            return child;
+          }
+        }
+        return null;
+      }
+    }
+  }
 
   /**
-   * Bounded fan-out shard with strict control-before-sync priority and a single drainer token that
-   * bundles consecutive broadcast frames into {@link WireFrame#TAG_BATCH} once per shard.
+   * Coalesces frames for one canonical {@link PrefixSubscription}, encodes each batch once per
+   * bucket, and dispatches per-shard slices into permanent {@link DeliveryShard}s while holding
+   * its own monitor so {@code moveSession} sees strict FIFO boundaries.
    */
-  private final class FanoutShard {
+  private final class SubscriptionBucket {
 
-    // Guarded by the enclosing registryLock; @GuardedBy cannot name the outer lock from here.
-    private final Map<String, Session> members = new HashMap<>();
+    @SuppressWarnings("unchecked")
+    private final @Nullable Map<String, Session>[] membersByShard = new Map[shards.length];
 
-    private final WireFrame[] batchBuffer = new WireFrame[FANOUT_BATCH_FRAMES];
-    private final @Nullable String[] excludeBuffer = new String[FANOUT_BATCH_FRAMES];
+    private final Session[][] sessionsByShard = new Session[shards.length][];
+    private final PrefixSubscription subscription;
     private final Runnable drainTask = this::drain;
 
     @GuardedBy("this")
-    private final ArrayDeque<PendingFrame> controlQueue = new ArrayDeque<>();
+    private @Nullable ArrayDeque<PendingEntry> controlQueue;
 
     @GuardedBy("this")
-    private final ArrayDeque<PendingSync> syncQueue = new ArrayDeque<>();
+    private @Nullable ArrayDeque<PendingEntry> syncQueue;
 
-    private volatile Session[] sessions = EMPTY;
+    @GuardedBy("this")
+    private @Nullable ScheduledFuture<?> lingerFuture;
+
+    private @Nullable String @Nullable [] excludeBuffer;
+    private WireFrame @Nullable [] batchBuffer;
+
+    @GuardedBy("this")
+    private long controlQueuedBytes;
+
+    @GuardedBy("this")
+    private long syncQueuedBytes;
+
+    @GuardedBy("this")
+    private int immediateControlCount;
+
+    @GuardedBy("this")
+    private int totalSessions;
+
+    @GuardedBy("this")
+    private boolean lingerArmed;
+
+    @GuardedBy("this")
+    private boolean draining;
+
+    @GuardedBy("this")
+    private boolean closed;
+
+    @GuardedBy("this")
+    private long lingerGen;
+
+    private SubscriptionBucket(PrefixSubscription subscription) {
+      this.subscription = subscription;
+      Arrays.fill(sessionsByShard, EMPTY_SESSIONS);
+    }
+
+    @GuardedBy("this")
+    private void addMemberLocked(Session session) {
+      int shardIndex = session.shardIndex;
+      Map<String, Session> members = membersByShard[shardIndex];
+      if (members == null) {
+        members = new HashMap<>(4);
+        membersByShard[shardIndex] = members;
+      }
+      members.put(session.instanceId(), session);
+      sessionsByShard[shardIndex] = members.values().toArray(Session[]::new);
+      totalSessions++;
+    }
+
+    @GuardedBy("this")
+    private boolean removeMemberLocked(Session session) {
+      int shardIndex = session.shardIndex;
+      Map<String, Session> members = membersByShard[shardIndex];
+      if (members != null && members.remove(session.instanceId(), session)) {
+        sessionsByShard[shardIndex] = members.isEmpty() ? EMPTY_SESSIONS : members.values().toArray(Session[]::new);
+        totalSessions--;
+      }
+      return totalSessions == 0;
+    }
+
+    private int sessionCount() {
+      synchronized (this) {
+        return totalSessions;
+      }
+    }
+
+    @GuardedBy("this")
+    private boolean copyCarryoverLocked(Session session, DeliveryShard shard) {
+      String instanceId = session.instanceId();
+      boolean wake = false;
+      synchronized (shard) {
+        if (controlQueue != null) {
+          for (PendingEntry entry : controlQueue) {
+            if (instanceId.equals(entry.excludeInstanceId)) {
+              continue;
+            }
+            int outcome = shard.enqueueLocked(ShardDispatch.direct(entry.frame, session, 1, false));
+            if (outcome < 0) {
+              dropped.incrementAndGet();
+            } else if (outcome > 0) {
+              wake = true;
+            }
+          }
+        }
+        if (syncQueue != null) {
+          for (PendingEntry entry : syncQueue) {
+            if (instanceId.equals(entry.excludeInstanceId)) {
+              continue;
+            }
+            int outcome = shard.enqueueLocked(ShardDispatch.direct(entry.frame, session, 1, true));
+            if (outcome < 0) {
+              dropped.incrementAndGet();
+            } else if (outcome > 0) {
+              wake = true;
+            }
+          }
+        }
+      }
+      return wake;
+    }
+
+    private int enqueue(WireFrame frame, @Nullable String excludeInstanceId, boolean sync) {
+      int size = frame.size();
+      boolean immediate = !sync && isImmediate(frame);
+      ScheduledFuture<?> cancel = null;
+      int recipients;
+      int action = 0; // 0 = none, 1 = flush now, 2 = arm linger
+      long armedGen = 0L;
+      synchronized (this) {
+        if (closed || totalSessions == 0) {
+          return 0;
+        }
+        recipients = totalSessions - (hasMemberLocked(excludeInstanceId) ? 1 : 0);
+        if (recipients <= 0) {
+          return 0;
+        }
+        if (!sync) {
+          ArrayDeque<PendingEntry> queue = controlQueue();
+          if (queue.size() >= BUCKET_CONTROL_CAPACITY) {
+            dropped.addAndGet(recipients);
+            return 0;
+          }
+          queue.addLast(new PendingEntry(frame, excludeInstanceId, immediate));
+          controlQueuedBytes += size;
+          if (immediate) {
+            immediateControlCount++;
+          }
+        } else {
+          ArrayDeque<PendingEntry> queue = syncQueue();
+          if (queue.size() >= BUCKET_SYNC_CAPACITY || size > BUCKET_SYNC_BYTE_CAPACITY - syncQueuedBytes) {
+            dropped.addAndGet(recipients);
+            return 0;
+          }
+          queue.addLast(new PendingEntry(frame, excludeInstanceId, false));
+          syncQueuedBytes += size;
+        }
+
+        if (!draining) {
+          if (shouldFlushNowLocked()) {
+            lingerGen++;
+            lingerArmed = false;
+            cancel = takeLingerFutureLocked();
+            draining = true;
+            action = 1;
+          } else if (!lingerArmed) {
+            armedGen = ++lingerGen;
+            lingerArmed = true;
+            action = 2;
+          }
+        }
+      }
+
+      if (cancel != null) {
+        cancel.cancel(false);
+      }
+      if (action == 1) {
+        scheduleDrain();
+      } else if (action == 2) {
+        scheduleLinger(armedGen);
+      }
+      return recipients;
+    }
+
+    @GuardedBy("this")
+    private boolean hasMemberLocked(@Nullable String instanceId) {
+      if (instanceId == null) {
+        return false;
+      }
+      Map<String, Session> members = membersByShard[shardIndexOf(instanceId)];
+      return members != null && members.containsKey(instanceId);
+    }
+
+    @GuardedBy("this")
+    private ArrayDeque<PendingEntry> controlQueue() {
+      ArrayDeque<PendingEntry> queue = controlQueue;
+      if (queue == null) {
+        queue = new ArrayDeque<>(INITIAL_QUEUE_CAPACITY);
+        controlQueue = queue;
+      }
+      return queue;
+    }
+
+    @GuardedBy("this")
+    private ArrayDeque<PendingEntry> syncQueue() {
+      ArrayDeque<PendingEntry> queue = syncQueue;
+      if (queue == null) {
+        queue = new ArrayDeque<>(INITIAL_QUEUE_CAPACITY);
+        syncQueue = queue;
+      }
+      return queue;
+    }
+
+    @GuardedBy("this")
+    private boolean hasQueuedLocked() {
+      return (controlQueue != null && !controlQueue.isEmpty()) || (syncQueue != null && !syncQueue.isEmpty());
+    }
+
+    @GuardedBy("this")
+    private int queuedFramesLocked() {
+      int control = controlQueue == null ? 0 : controlQueue.size();
+      int sync = syncQueue == null ? 0 : syncQueue.size();
+      return control + sync;
+    }
+
+    @GuardedBy("this")
+    private long queuedBytesLocked() {
+      return controlQueuedBytes + syncQueuedBytes;
+    }
+
+    /**
+     * Returns whether a yield-to-executor drain turn should keep pulling batches. Sub-threshold
+     * leftovers stop the turn so the finally block can re-arm linger and coalesce them with the
+     * next arrivals instead of paying an immediate extra send.
+     */
+    private boolean shouldKeepDraining() {
+      synchronized (this) {
+        return !closed && hasQueuedLocked() && (queuedFramesLocked() >= FANOUT_BATCH_FRAMES || shouldFlushNowLocked());
+      }
+    }
+
+    @GuardedBy("this")
+    private boolean shouldFlushNowLocked() {
+      return (
+        closed ||
+        immediateControlCount > 0 ||
+        batchLingerMillis <= 0L ||
+        lingerScheduler == null ||
+        queuedFramesLocked() >= FANOUT_BATCH_FRAMES ||
+        queuedBytesLocked() >= maxBatchBytes
+      );
+    }
+
+    private void expediteLinger() {
+      ScheduledFuture<?> cancel;
+      boolean schedule;
+      synchronized (this) {
+        if (closed || draining || !hasQueuedLocked()) {
+          return;
+        }
+        lingerGen++;
+        lingerArmed = false;
+        cancel = takeLingerFutureLocked();
+        draining = true;
+        schedule = true;
+      }
+      if (cancel != null) {
+        cancel.cancel(false);
+      }
+      if (schedule) {
+        scheduleDrain();
+      }
+    }
+
+    private void onLingerExpired(long gen) {
+      boolean schedule;
+      synchronized (this) {
+        if (closed || !lingerArmed || lingerGen != gen || draining || !hasQueuedLocked()) {
+          return;
+        }
+        lingerArmed = false;
+        lingerFuture = null;
+        draining = true;
+        schedule = true;
+      }
+      if (schedule) {
+        scheduleDrain();
+      }
+    }
+
+    private boolean awaitPending(long deadline) {
+      for (;;) {
+        ScheduledFuture<?> cancel = null;
+        boolean expedite = false;
+        synchronized (this) {
+          if (closed || (!draining && !lingerArmed && !hasQueuedLocked())) {
+            return false;
+          }
+          if (!draining && lingerArmed && hasQueuedLocked()) {
+            lingerGen++;
+            lingerArmed = false;
+            cancel = takeLingerFutureLocked();
+            draining = true;
+            expedite = true;
+          } else {
+            long remainingMillis = deadline - TimeSource.monotonicMillis();
+            if (remainingMillis <= 0L) {
+              return false;
+            }
+            try {
+              wait(remainingMillis);
+            } catch (InterruptedException e) {
+              return true;
+            }
+          }
+        }
+        if (cancel != null) {
+          cancel.cancel(false);
+        }
+        if (expedite) {
+          scheduleDrain();
+        }
+      }
+    }
+
+    private void closeQueue() {
+      ScheduledFuture<?> cancel;
+      synchronized (this) {
+        cancel = closeQueueLocked();
+      }
+      if (cancel != null) {
+        cancel.cancel(false);
+      }
+    }
+
+    @GuardedBy("this")
+    private @Nullable ScheduledFuture<?> closeQueueLocked() {
+      closed = true;
+      lingerGen++;
+      lingerArmed = false;
+      immediateControlCount = 0;
+      controlQueuedBytes = 0L;
+      syncQueuedBytes = 0L;
+      if (controlQueue != null) {
+        controlQueue.clear();
+      }
+      if (syncQueue != null) {
+        syncQueue.clear();
+      }
+      notifyAll();
+      return takeLingerFutureLocked();
+    }
+
+    @GuardedBy("this")
+    private @Nullable ScheduledFuture<?> takeLingerFutureLocked() {
+      ScheduledFuture<?> future = lingerFuture;
+      lingerFuture = null;
+      return future;
+    }
+
+    private void scheduleLinger(long gen) {
+      ScheduledExecutorService scheduler = lingerScheduler;
+      if (scheduler == null || batchLingerMillis <= 0L) {
+        onLingerExpired(gen);
+        return;
+      }
+      ScheduledFuture<?> scheduled;
+      try {
+        scheduled = scheduler.schedule(() -> onLingerExpired(gen), batchLingerMillis, TimeUnit.MILLISECONDS);
+      } catch (RejectedExecutionException e) {
+        onLingerExpired(gen);
+        return;
+      }
+      boolean cancel;
+      synchronized (this) {
+        if (closed || !lingerArmed || lingerGen != gen) {
+          cancel = true;
+        } else {
+          lingerFuture = scheduled;
+          cancel = false;
+        }
+      }
+      if (cancel) {
+        scheduled.cancel(false);
+      }
+    }
+
+    private void scheduleDrain() {
+      Executor executor = fanoutExecutor;
+      if (executor != null) {
+        try {
+          executor.execute(drainTask);
+          return;
+        } catch (RejectedExecutionException e) {
+          // Drain inline so queued frames are not stranded with draining == true.
+        }
+      }
+      drainLoop(false);
+    }
+
+    private void drain() {
+      drainLoop(true);
+    }
+
+    private void drainLoop(boolean yieldToExecutor) {
+      for (;;) {
+        boolean completedNormally = false;
+        boolean reschedule = false;
+        boolean armLinger = false;
+        long armedGen = 0L;
+        try {
+          int rounds = 0;
+          while (!yieldToExecutor || rounds < BUCKET_BATCHES_PER_TURN) {
+            long wakeShards = drainOneBatch();
+            if (wakeShards < 0L) {
+              break;
+            }
+            wakeDeliveryShards(wakeShards);
+            rounds++;
+            if (yieldToExecutor && !shouldKeepDraining()) {
+              break;
+            }
+          }
+          completedNormally = true;
+        } finally {
+          synchronized (this) {
+            if (completedNormally && !closed && hasQueuedLocked()) {
+              if (shouldFlushNowLocked()) {
+                reschedule = true;
+              } else {
+                draining = false;
+                armedGen = ++lingerGen;
+                lingerArmed = true;
+                armLinger = true;
+                notifyAll();
+              }
+            } else {
+              draining = false;
+              notifyAll();
+            }
+          }
+        }
+        if (armLinger) {
+          scheduleLinger(armedGen);
+          return;
+        }
+        if (!reschedule) {
+          return;
+        }
+        if (yieldToExecutor) {
+          scheduleDrain();
+          return;
+        }
+      }
+    }
+
+    /**
+     * Pops one batch, encodes it once, and pushes per-shard slices while holding {@code this} so
+     * {@code moveSession} observes exact FIFO boundaries.
+     *
+     * @return bitmask of delivery shards to wake, or {@code -1L} when nothing was drained
+     */
+    private long drainOneBatch() {
+      synchronized (this) {
+        if (closed) {
+          return -1L;
+        }
+        ArrayDeque<PendingEntry> controls = controlQueue;
+        if (controls != null && !controls.isEmpty()) {
+          return drainControlsLocked(controls);
+        }
+        ArrayDeque<PendingEntry> syncs = syncQueue;
+        if (syncs != null && !syncs.isEmpty()) {
+          return drainSyncsLocked(syncs);
+        }
+        return -1L;
+      }
+    }
+
+    @GuardedBy("this")
+    private long drainControlsLocked(ArrayDeque<PendingEntry> controls) {
+      PendingEntry first = controls.peekFirst();
+      if (first == null) {
+        return -1L;
+      }
+      if (first.excludeInstanceId != null || first.frame.tag() == WireFrame.TAG_BATCH || controls.size() == 1) {
+        controls.removeFirst();
+        controlQueuedBytes -= first.frame.size();
+        if (first.immediate) {
+          immediateControlCount--;
+        }
+        return totalSessions == 0 ? 0L : dispatchToShardsLocked(first.frame, first.excludeInstanceId, 1, false);
+      }
+
+      WireFrame[] buf = batchBuffer();
+      int count = 0;
+      long batchBytes = 2L;
+      while (count < FANOUT_BATCH_FRAMES) {
+        PendingEntry next = controls.peekFirst();
+        if (next == null || next.excludeInstanceId != null) {
+          break;
+        }
+        long nextBytes = nextBatchBytes(next.frame, count, batchBytes);
+        if (nextBytes < 0L) {
+          break;
+        }
+        controls.removeFirst();
+        controlQueuedBytes -= next.frame.size();
+        if (next.immediate) {
+          immediateControlCount--;
+        }
+        buf[count++] = next.frame;
+        batchBytes = nextBytes;
+      }
+      try {
+        if (totalSessions == 0) {
+          return 0L;
+        }
+        WireFrame out = count == 1 ? buf[0] : WireCodec.encodeFrameBatch(buf, count);
+        return dispatchToShardsLocked(out, null, count, false);
+      } finally {
+        Arrays.fill(buf, 0, count, null);
+      }
+    }
+
+    @GuardedBy("this")
+    private long drainSyncsLocked(ArrayDeque<PendingEntry> syncs) {
+      PendingEntry first = syncs.peekFirst();
+      if (first == null) {
+        return -1L;
+      }
+      if (first.frame.tag() == WireFrame.TAG_BATCH || syncs.size() == 1) {
+        syncs.removeFirst();
+        syncQueuedBytes -= first.frame.size();
+        return totalSessions == 0 ? 0L : dispatchToShardsLocked(first.frame, first.excludeInstanceId, 1, true);
+      }
+
+      WireFrame[] buf = batchBuffer();
+      @Nullable
+      String[] excludes = excludeBuffer();
+      int count = 0;
+      long batchBytes = 2L;
+      boolean sameExclude = true;
+      String firstExclude = first.excludeInstanceId;
+      while (count < FANOUT_BATCH_FRAMES) {
+        PendingEntry next = syncs.peekFirst();
+        if (next == null) {
+          break;
+        }
+        long nextBytes = nextBatchBytes(next.frame, count, batchBytes);
+        if (nextBytes < 0L) {
+          break;
+        }
+        syncs.removeFirst();
+        syncQueuedBytes -= next.frame.size();
+        buf[count] = next.frame;
+        excludes[count] = next.excludeInstanceId;
+        if (count > 0 && sameExclude && !Objects.equals(firstExclude, next.excludeInstanceId)) {
+          sameExclude = false;
+        }
+        count++;
+        batchBytes = nextBytes;
+      }
+      try {
+        if (totalSessions == 0) {
+          return 0L;
+        }
+        if (count == 1) {
+          return dispatchToShardsLocked(buf[0], excludes[0], 1, true);
+        }
+        if (sameExclude) {
+          return dispatchToShardsLocked(WireCodec.encodeFrameBatch(buf, count), excludes[0], count, true);
+        }
+        if (totalSessions > EXACT_EXCLUDE_THRESHOLD) {
+          // App decodeSync drops self-origin echoes, keeping large buckets to one shared batch.
+          return dispatchToShardsLocked(WireCodec.encodeFrameBatch(buf, count), null, count, true);
+        }
+        long wake = 0L;
+        for (int i = 0; i < count; i++) {
+          wake |= dispatchToShardsLocked(buf[i], excludes[i], 1, true);
+        }
+        return wake;
+      } finally {
+        Arrays.fill(buf, 0, count, null);
+        Arrays.fill(excludes, 0, count, null);
+      }
+    }
+
+    @GuardedBy("this")
+    private long dispatchToShardsLocked(WireFrame frame, @Nullable String excludeInstanceId, int weight, boolean sync) {
+      int excludeShard = excludeInstanceId == null ? -1 : shardIndexOf(excludeInstanceId);
+      long wakeMask = 0L;
+      long missed = 0L;
+      for (int s = 0; s < shards.length; s++) {
+        Session[] members = sessionsByShard[s];
+        if (members.length == 0) {
+          continue;
+        }
+        String shardExclude = s == excludeShard ? excludeInstanceId : null;
+        int recipients = members.length;
+        if (shardExclude != null) {
+          boolean present = false;
+          for (Session member : members) {
+            if (shardExclude.equals(member.instanceId())) {
+              present = true;
+              break;
+            }
+          }
+          if (present && --recipients == 0) {
+            continue;
+          }
+        }
+        DeliveryShard shard = shards[s];
+        int outcome;
+        synchronized (shard) {
+          outcome = shard.enqueueLocked(ShardDispatch.group(frame, members, shardExclude, weight, sync));
+        }
+        if (outcome < 0) {
+          missed += (long) weight * recipients;
+        } else if (outcome > 0) {
+          wakeMask |= 1L << s;
+        }
+      }
+      if (missed > 0L) {
+        dropped.addAndGet(missed);
+      }
+      return wakeMask;
+    }
+
+    @GuardedBy("this")
+    private WireFrame[] batchBuffer() {
+      WireFrame[] buf = batchBuffer;
+      if (buf == null) {
+        buf = new WireFrame[FANOUT_BATCH_FRAMES];
+        batchBuffer = buf;
+      }
+      return buf;
+    }
+
+    @GuardedBy("this")
+    private @Nullable String[] excludeBuffer() {
+      @Nullable
+      String[] buf = excludeBuffer;
+      if (buf == null) {
+        buf = new String[FANOUT_BATCH_FRAMES];
+        excludeBuffer = buf;
+      }
+      return buf;
+    }
+
+    private long nextBatchBytes(WireFrame frame, int count, long batchBytes) {
+      if (count > 0 && frame.tag() == WireFrame.TAG_BATCH) {
+        return -1L;
+      }
+      int size = frame.size();
+      long cost = ByteWriter.varIntSize(size) + (long) size;
+      return count > 0 && batchBytes + cost > maxBatchBytes ? -1L : batchBytes + cost;
+    }
+  }
+
+  private void wakeDeliveryShards(long wakeMask) {
+    while (wakeMask != 0L) {
+      int shardIndex = Long.numberOfTrailingZeros(wakeMask);
+      wakeMask &= wakeMask - 1L;
+      shards[shardIndex].scheduleDrain();
+    }
+  }
+
+  private static boolean isImmediate(WireFrame frame) {
+    byte tag = frame.tag();
+    return tag == WireFrame.TAG_HEARTBEAT || tag == WireFrame.TAG_HOT_SNAPSHOT;
+  }
+
+  /**
+   * Permanent fan-out shard serializing every {@link Session#offer} call for its pinned sessions.
+   */
+  private final class DeliveryShard {
+
+    private final Runnable drainTask = this::drain;
+
+    @GuardedBy("this")
+    private final ArrayDeque<ShardDispatch> controlQueue = new ArrayDeque<>(INITIAL_QUEUE_CAPACITY);
+
+    @GuardedBy("this")
+    private final ArrayDeque<ShardDispatch> syncQueue = new ArrayDeque<>(INITIAL_QUEUE_CAPACITY);
 
     @GuardedBy("this")
     private long syncQueuedBytes;
@@ -531,47 +1765,35 @@ public final class SessionRegistry {
     @GuardedBy("this")
     private boolean closed;
 
-    // Guarded by the enclosing registryLock; @GuardedBy cannot name the outer lock from here.
-    private void publishLocked() {
-      sessions = members.values().toArray(Session[]::new);
-    }
-
-    private boolean enqueueControl(WireFrame frame, @Nullable Session target, @Nullable String excludeInstanceId) {
-      boolean schedule;
-      synchronized (this) {
-        if (closed || controlQueue.size() >= SHARD_CONTROL_CAPACITY) {
-          return false;
-        }
-        controlQueue.addLast(new PendingFrame(frame, target, excludeInstanceId));
-        schedule = !draining;
-        if (schedule) {
-          draining = true;
-        }
+    /**
+     * Enqueues one dispatch while holding {@code this}.
+     *
+     * @return {@code -1} if full or closed, {@code 0} if queued onto an active drainer, {@code 1}
+     *         if the caller must wake {@link #scheduleDrain()} outside locks
+     */
+    @GuardedBy("this")
+    private int enqueueLocked(ShardDispatch dispatch) {
+      if (closed) {
+        return -1;
       }
-      if (schedule) {
-        scheduleDrain();
-      }
-      return true;
-    }
-
-    private boolean enqueueSync(WireFrame frame, @Nullable String excludeInstanceId) {
-      int size = frame.size();
-      boolean schedule;
-      synchronized (this) {
-        if (closed || syncQueue.size() >= SHARD_SYNC_CAPACITY || size > SHARD_SYNC_BYTE_CAPACITY - syncQueuedBytes) {
-          return false;
+      if (!dispatch.sync) {
+        if (controlQueue.size() >= SHARD_CONTROL_CAPACITY) {
+          return -1;
         }
-        syncQueue.addLast(new PendingSync(frame, excludeInstanceId));
+        controlQueue.addLast(dispatch);
+      } else {
+        int size = dispatch.frame.size();
+        if (syncQueue.size() >= SHARD_SYNC_CAPACITY || size > SHARD_SYNC_BYTE_CAPACITY - syncQueuedBytes) {
+          return -1;
+        }
+        syncQueue.addLast(dispatch);
         syncQueuedBytes += size;
-        schedule = !draining;
-        if (schedule) {
-          draining = true;
-        }
       }
-      if (schedule) {
-        scheduleDrain();
+      if (draining) {
+        return 0;
       }
-      return true;
+      draining = true;
+      return 1;
     }
 
     private synchronized boolean awaitPending(long deadline) {
@@ -606,7 +1828,7 @@ public final class SessionRegistry {
           executor.execute(drainTask);
           return;
         } catch (RejectedExecutionException e) {
-          // Drain inline so queued frames are not stranded with draining == true.
+          // Drain inline so queued dispatches are not stranded with draining == true.
         }
       }
       drainLoop(false);
@@ -622,8 +1844,8 @@ public final class SessionRegistry {
         boolean reschedule = false;
         try {
           int rounds = 0;
-          while (!yieldToExecutor || rounds < SHARD_BATCHES_PER_TURN) {
-            if (drainOneBatch() == 0) {
+          while (!yieldToExecutor || rounds < SHARD_DISPATCHES_PER_TURN) {
+            if (!drainOneDispatch()) {
               break;
             }
             rounds++;
@@ -649,254 +1871,105 @@ public final class SessionRegistry {
       }
     }
 
-    private int drainOneBatch() {
-      int count = 0;
-      boolean sync = false;
-      boolean sameExclude = true;
-      PendingFrame directControl = null;
+    private boolean drainOneDispatch() {
+      ShardDispatch dispatch;
       synchronized (this) {
         if (closed) {
-          return 0;
+          return false;
         }
-        PendingFrame head = controlQueue.peekFirst();
-        if (head != null) {
-          if (head.target() != null || head.excludeInstanceId() != null) {
-            controlQueue.removeFirst();
-            directControl = head;
-          } else {
-            long batchBytes = 2L;
-            while (count < FANOUT_BATCH_FRAMES) {
-              PendingFrame next = controlQueue.peekFirst();
-              if (next == null || next.target() != null || next.excludeInstanceId() != null) {
-                break;
-              }
-              WireFrame frame = next.frame();
-              long nextBytes = nextBatchBytes(frame, count, batchBytes);
-              if (nextBytes < 0L) {
-                break;
-              }
-              controlQueue.removeFirst();
-              batchBuffer[count++] = frame;
-              batchBytes = nextBytes;
-              if (frame.tag() == WireFrame.TAG_BATCH) {
-                break;
-              }
-            }
+        dispatch = controlQueue.pollFirst();
+        if (dispatch == null) {
+          dispatch = syncQueue.pollFirst();
+          if (dispatch == null) {
+            return false;
           }
-        } else {
-          PendingSync firstSync = syncQueue.peekFirst();
-          if (firstSync == null) {
-            return 0;
-          }
-          sync = true;
-          long batchBytes = 2L;
-          String firstExclude = firstSync.excludeInstanceId();
-          while (count < FANOUT_BATCH_FRAMES) {
-            PendingSync next = syncQueue.peekFirst();
-            if (next == null) {
-              break;
-            }
-            WireFrame frame = next.frame();
-            long nextBytes = nextBatchBytes(frame, count, batchBytes);
-            if (nextBytes < 0L) {
-              break;
-            }
-            syncQueue.removeFirst();
-            syncQueuedBytes -= frame.size();
-            batchBuffer[count] = frame;
-            excludeBuffer[count] = next.excludeInstanceId();
-            if (count > 0 && sameExclude && !Objects.equals(firstExclude, next.excludeInstanceId())) {
-              sameExclude = false;
-            }
-            count++;
-            batchBytes = nextBytes;
-            if (frame.tag() == WireFrame.TAG_BATCH) {
-              break;
-            }
-          }
+          syncQueuedBytes -= dispatch.frame.size();
         }
       }
 
-      if (directControl != null) {
-        deliverDirectControl(directControl);
-        return 1;
-      }
-      Session[] members = sessions;
-      try {
-        if (members.length == 0) {
-          return 1;
+      if (dispatch.directTarget != null) {
+        if (!dispatch.directTarget.offer(dispatch.frame, dispatch.sync)) {
+          dropped.addAndGet(dispatch.weight);
         }
-        if (!sync) {
-          deliverControlBatch(members, count);
-        } else {
-          deliverSyncBatch(members, count, sameExclude);
-        }
-      } finally {
-        Arrays.fill(batchBuffer, 0, count, null);
-        if (sync) {
-          Arrays.fill(excludeBuffer, 0, count, null);
-        }
+        return true;
       }
-      return 1;
-    }
-
-    private long nextBatchBytes(WireFrame frame, int count, long batchBytes) {
-      if (count > 0 && frame.tag() == WireFrame.TAG_BATCH) {
-        return -1L;
-      }
-      int size = frame.size();
-      long cost = ByteWriter.varIntSize(size) + (long) size;
-      return count > 0 && batchBytes + cost > maxBatchBytes ? -1L : batchBytes + cost;
-    }
-
-    private void deliverDirectControl(PendingFrame item) {
-      Session target = item.target();
-      if (target != null) {
-        if (!target.offer(item.frame(), false)) {
-          dropped.incrementAndGet();
-        }
-        return;
-      }
-      String exclude = item.excludeInstanceId();
-      WireFrame frame = item.frame();
-      int missed = 0;
-      for (Session member : sessions) {
-        if (exclude != null && exclude.equals(member.instanceId())) {
-          continue;
-        }
-        if (!member.offer(frame, false)) {
-          missed++;
-        }
-      }
-      if (missed > 0) {
-        dropped.addAndGet(missed);
-      }
-    }
-
-    private void deliverControlBatch(Session[] members, int count) {
-      WireFrame out = count == 1 ? batchBuffer[0] : WireCodec.encodeFrameBatch(batchBuffer, count);
-      int missed = 0;
-      for (Session member : members) {
-        if (!member.offer(out, false)) {
-          missed += count;
-        }
-      }
-      if (missed > 0) {
-        dropped.addAndGet(missed);
-      }
-    }
-
-    private void deliverSyncBatch(Session[] members, int count, boolean sameExclude) {
-      if (count == 1) {
-        offerSync(members, batchBuffer[0], excludeBuffer[0], 1);
-        return;
-      }
-      if (sameExclude) {
-        offerSync(members, WireCodec.encodeFrameBatch(batchBuffer, count), excludeBuffer[0], count);
-        return;
-      }
-      if (members.length > EXACT_EXCLUDE_THRESHOLD) {
-        // App decodeSync filters self-origin echoes, so large shards avoid per-frame fan-out.
-        offerSync(members, WireCodec.encodeFrameBatch(batchBuffer, count), null, count);
-        return;
-      }
-      int missed = 0;
-      for (int i = 0; i < count; i++) {
-        WireFrame frame = batchBuffer[i];
-        String exclude = excludeBuffer[i];
-        for (Session member : members) {
-          if (exclude != null && exclude.equals(member.instanceId())) {
-            continue;
-          }
-          if (!member.offer(frame, true)) {
-            missed++;
-          }
-        }
-      }
-      if (missed > 0) {
-        dropped.addAndGet(missed);
-      }
-    }
-
-    private void offerSync(Session[] members, WireFrame frame, @Nullable String exclude, int weight) {
-      int missed = 0;
+      Session[] members = Objects.requireNonNull(dispatch.members);
+      String exclude = dispatch.excludeInstanceId;
+      long missed = 0L;
       for (Session member : members) {
         if (exclude != null && exclude.equals(member.instanceId())) {
           continue;
         }
-        if (!member.offer(frame, true)) {
-          missed += weight;
+        if (!member.offer(dispatch.frame, dispatch.sync)) {
+          missed += dispatch.weight;
         }
       }
-      if (missed > 0) {
+      if (missed > 0L) {
         dropped.addAndGet(missed);
       }
+      return true;
     }
   }
 
   /**
-   * One connected App instance: its instance id, its bounded outbound queues and the single-writer
-   * token that serialises writes to its downlink stream.
+   * One connected App instance with bounded control/sync queues and a single-writer token.
+   *
+   * <p>The session monitor is never held across {@code onNext}, {@code onCompleted}, or
+   * {@code onClosed}, keeping writes and deregistration deadlock-free against outer locks.
    */
   public static final class Session {
 
-    /** Frames a scheduled drain writes before yielding the executor to another session. */
     private static final int SCHEDULED_BUDGET = 64;
 
     private final ServerCallStreamObserver<WireFrame> observer;
     private final Consumer<Session> onClosed;
     private final Executor drainExecutor;
     private final String instanceId;
+    private final int maxBatchBytes;
     private final int byteCapacity;
+    private final int shardIndex;
     private final int capacity;
 
-    /** Decisions and heartbeats; drained before {@link #syncPending}. */
     @GuardedBy("this")
     private final ArrayDeque<WireFrame> controlPending = new ArrayDeque<>();
 
-    /** Cache-sync frames; bounded by payload bytes so a sync burst cannot own the session. */
     @GuardedBy("this")
     private final ArrayDeque<WireFrame> syncPending = new ArrayDeque<>();
 
-    /** Whether this session was published to the registry, and therefore counted in {@code opened}. */
+    private volatile PrefixSubscription subscription;
+    private volatile @Nullable SubscriptionBucket bucket;
     private volatile boolean registered;
-
     private volatile boolean closed;
 
-    /** Payload bytes queued for the sync plane; {@code long} so an extreme setting cannot overflow. */
     @GuardedBy("this")
     private long syncPendingBytes;
 
-    /**
-     * The single-writer token: exactly one thread may call {@code observer.onNext}. Claimed by the
-     * thread that transitions it to {@code true}, released by whoever finishes the drain.
-     */
     @GuardedBy("this")
     private boolean draining;
 
-    /** Whether {@link #finishClose()} already ran. */
     @GuardedBy("this")
     private boolean finished;
 
     private Session(
       String instanceId,
+      int shardIndex,
+      PrefixSubscription subscription,
       ServerCallStreamObserver<WireFrame> observer,
-      @Nullable WireFrame greeting,
       int capacity,
       int byteCapacity,
+      int maxBatchBytes,
       Executor drainExecutor,
       Consumer<Session> onClosed
     ) {
       this.instanceId = instanceId;
+      this.shardIndex = shardIndex;
+      this.subscription = subscription;
       this.observer = observer;
       this.capacity = capacity;
       this.byteCapacity = byteCapacity;
+      this.maxBatchBytes = maxBatchBytes;
       this.drainExecutor = drainExecutor;
       this.onClosed = onClosed;
-      if (greeting != null) {
-        // Queued before the session is reachable by a broadcast, so no decision can precede it.
-        controlPending.addLast(greeting);
-      }
       observer.setOnReadyHandler(this::resume);
       observer.setOnCancelHandler(this::close);
     }
@@ -906,41 +1979,28 @@ public final class SessionRegistry {
       return instanceId;
     }
 
+    /** Returns the active canonical subscription for this session. */
+    public PrefixSubscription subscription() {
+      return subscription;
+    }
+
     boolean isClosed() {
       return closed;
     }
 
-    /**
-     * Appends one frame and, when the session was idle and ready, writes it on the caller's thread.
-     *
-     * <p>The monitor covers only the token transition and, for a session that already has a backlog,
-     * the append. An offer to an idle, ready session therefore costs two short critical sections and
-     * no queue operation at all; anything queued behind it is a backlog and belongs to the drain
-     * pool, because the offering thread may be the Worker's control plane — a heartbeat that wrote
-     * the sync frames behind it would put a cache-invalidation burst on the heartbeat thread.
-     *
-     * <p>A stream that is not ready gets no drain at all: the frame is queued and the session's
-     * {@code onReady} callback owns the wake-up. Scheduling a task there would buy nothing — the
-     * task would see {@code !isReady()} and exit immediately — while putting one task per
-     * broadcast frame onto the executor this session shares with every healthy peer's uplink
-     * callback, so one stalled App would degrade the whole Worker.
-     *
-     * @param frame the frame to deliver
-     * @return {@code true} when the frame was written or queued, {@code false} when it was dropped
-     */
+    private void setBucket(SubscriptionBucket bucket) {
+      this.bucket = bucket;
+      this.subscription = bucket.subscription;
+    }
+
+    private synchronized void enqueueGreeting(WireFrame greeting) {
+      controlPending.addLast(greeting);
+    }
+
     boolean offer(WireFrame frame) {
       return offer(frame, frame.tag() == WireFrame.TAG_SYNC);
     }
 
-    /**
-     * Appends one frame to the control or sync queue and, when the session was idle and ready,
-     * writes it on the caller's thread. Passing {@code sync} explicitly lets a bundled
-     * {@link WireFrame#TAG_BATCH} of sync frames stay inside the sync queue and byte budget.
-     *
-     * @param frame the frame to deliver
-     * @param sync  {@code true} to route into the byte-bounded sync queue
-     * @return {@code true} when the frame was written or queued, {@code false} when it was dropped
-     */
     boolean offer(WireFrame frame, boolean sync) {
       boolean idle;
       synchronized (this) {
@@ -974,14 +2034,6 @@ public final class SessionRegistry {
       return true;
     }
 
-    /**
-     * Re-arms the drain when the stream reports readiness after a stall, or when a session is
-     * published with its greeting.
-     *
-     * <p>Runs on the gRPC callback thread, which never writes: the token is claimed here and the
-     * backlog is handed to the drain pool, so a batch of sessions recovering at once cannot occupy
-     * the threads that dispatch every other session's inbound frames.
-     */
     void resume() {
       synchronized (this) {
         if (!registered || closed || draining || !hasPendingLocked()) {
@@ -995,47 +2047,99 @@ public final class SessionRegistry {
     }
 
     /**
-     * Writes queued frames while the stream reports ready, always draining control before sync.
-     *
-     * <p>The budget bounds how long one session holds the writer token: a peer that is ready but
-     * far behind yields the executor after {@code budget} frames and is re-queued, so it cannot
-     * monopolise a drain thread. Writes happen outside the monitor, which is what keeps a
-     * recovering peer from blocking {@code broadcast} for the length of its backlog.
-     *
-     * @param budget frames this pass may write before yielding
+     * Drains up to {@code budget} logical frames while ready, coalescing queued non-batch frames
+     * into {@link WireFrame#TAG_BATCH} using a local buffer allocated only when a queue holds
+     * multiple frames.
      */
     void drain(int budget) {
-      for (int i = 0; i < budget; i++) {
-        WireFrame next;
+      int drained = 0;
+      while (drained < budget) {
+        WireFrame out;
+        int count;
         boolean close = false;
         synchronized (this) {
           if (closed) {
             draining = false;
             close = claimFinishLocked();
-            next = null;
-          } else if (!observer.isReady() || (next = pollLocked()) == null) {
+            out = null;
+            count = 0;
+          } else if (!observer.isReady() || !hasPendingLocked()) {
             draining = false;
             return;
+          } else {
+            int limit = Math.min(budget - drained, FANOUT_BATCH_FRAMES);
+            BatchTake taken = pollBatchLocked(limit);
+            out = taken.frame;
+            count = taken.count;
           }
         }
         if (close) {
           finishClose();
           return;
         }
-        if (!write(Objects.requireNonNull(next))) {
+        if (!write(Objects.requireNonNull(out))) {
           closeAndReleaseToken();
           return;
         }
+        drained += count;
       }
       releaseAfterWrite();
     }
 
-    /**
-     * Hands the writer token's next batch to the drain executor.
-     *
-     * @return {@code false} when the executor refused the task, which means the pool is shutting
-     *         down and the caller must complete the stream itself
-     */
+    @GuardedBy("this")
+    private BatchTake pollBatchLocked(int limit) {
+      boolean sync = controlPending.isEmpty();
+      ArrayDeque<WireFrame> queue = sync ? syncPending : controlPending;
+      WireFrame first = Objects.requireNonNull(queue.pollFirst());
+      if (sync) {
+        syncPendingBytes -= first.size();
+      }
+      if (
+        limit <= 1 ||
+        queue.isEmpty() ||
+        first.tag() == WireFrame.TAG_BATCH ||
+        first.tag() == WireFrame.TAG_SUBSCRIBE ||
+        isImmediate(first)
+      ) {
+        return new BatchTake(first, 1);
+      }
+
+      long batchBytes = 2L + ByteWriter.varIntSize(first.size()) + (long) first.size();
+      WireFrame[] buf = null;
+      int count = 1;
+      while (count < limit) {
+        WireFrame next = queue.peekFirst();
+        if (
+          next == null ||
+          next.tag() == WireFrame.TAG_BATCH ||
+          next.tag() == WireFrame.TAG_SUBSCRIBE ||
+          isImmediate(next)
+        ) {
+          break;
+        }
+        int size = next.size();
+        long cost = ByteWriter.varIntSize(size) + (long) size;
+        if (batchBytes + cost > maxBatchBytes) {
+          break;
+        }
+        queue.pollFirst();
+        if (sync) {
+          syncPendingBytes -= size;
+        }
+        if (buf == null) {
+          buf = new WireFrame[Math.min(limit, queue.size() + 2)];
+          buf[0] = first;
+        }
+        buf[count++] = next;
+        batchBytes += cost;
+      }
+      return count == 1
+        ? new BatchTake(first, 1)
+        : new BatchTake(WireCodec.encodeFrameBatch(Objects.requireNonNull(buf), count), count);
+    }
+
+    private record BatchTake(WireFrame frame, int count) {}
+
     private boolean scheduleDrain() {
       try {
         drainExecutor.execute(() -> drain(SCHEDULED_BUDGET));
@@ -1045,14 +2149,6 @@ public final class SessionRegistry {
       }
     }
 
-    /**
-     * Releases the writer token after a pass wrote what it was given, then either finishes a close
-     * that landed while it wrote or hands the remaining backlog to the drain pool.
-     *
-     * <p>Every exit that releases the token re-checks {@code closed}: {@link #close()} sees
-     * {@code draining} and delegates the completion to the writer, so an exit that only cleared the
-     * token would leave a closed session registered and its stream never completed.
-     */
     private void releaseAfterWrite() {
       boolean close;
       boolean more;
@@ -1087,13 +2183,6 @@ public final class SessionRegistry {
       }
     }
 
-    /**
-     * Marks the session closed and releases its queue.
-     *
-     * <p>When a drain holds the writer token, the close is completed by that drain as soon as it
-     * observes {@code closed}: calling {@code onCompleted} here would race the {@code onNext} it is
-     * in the middle of, which the gRPC stream API forbids.
-     */
     void close() {
       boolean notify;
       synchronized (this) {
@@ -1126,27 +2215,10 @@ public final class SessionRegistry {
     }
 
     @GuardedBy("this")
-    private @Nullable WireFrame pollLocked() {
-      WireFrame next = controlPending.pollFirst();
-      if (next == null) {
-        next = syncPending.pollFirst();
-        if (next != null) {
-          syncPendingBytes -= next.size();
-        }
-      }
-      return next;
-    }
-
-    @GuardedBy("this")
     private boolean hasPendingLocked() {
       return !controlPending.isEmpty() || !syncPending.isEmpty();
     }
 
-    /**
-     * Marks this session registered inside its monitor when still open. Callers hold
-     * {@code registryLock} through publication so a concurrent cancel's {@code onClosed} waits
-     * until registration completes.
-     */
     synchronized boolean markRegistered() {
       if (closed) {
         return false;
@@ -1155,7 +2227,6 @@ public final class SessionRegistry {
       return true;
     }
 
-    /** Claims terminal completion without invoking {@code onCompleted}, if not already claimed. */
     synchronized boolean suppressClose() {
       if (finished) {
         return false;
@@ -1165,7 +2236,6 @@ public final class SessionRegistry {
       return true;
     }
 
-    /** Claims the right to run {@link #finishClose()} exactly once. */
     @GuardedBy("this")
     private boolean claimFinishLocked() {
       if (finished) {
@@ -1187,21 +2257,11 @@ public final class SessionRegistry {
       return true;
     }
 
-    /**
-     * Completes the stream and deregisters the session, outside the session monitor.
-     *
-     * <p>{@code onCompleted} can synchronously reach a cancel handler that re-enters the registry's
-     * lock, while a broadcast never holds it and an open holds it while waiting for this session's
-     * monitor. Running the callback outside the monitor removes that pair; the deregistration hook
-     * is idempotent, so a concurrent close that lost the race is harmless.
-     */
     private void finishClose() {
       try {
-        // Tell a displaced peer to stop using this stream; a client whose downlink dies rebuilds
-        // both directions. A cancelled call rejects onCompleted, which is the same outcome.
         observer.onCompleted();
       } catch (RuntimeException e) {
-        // Already cancelled or completed; nothing to tell.
+        // Already cancelled or completed.
       } finally {
         if (registered) {
           onClosed.accept(this);
@@ -1209,21 +2269,18 @@ public final class SessionRegistry {
       }
     }
 
-    /** Returns the frames still queued for this session across both queues. */
+    /** Returns frames still queued for this session across both queues. */
     synchronized int pending() {
       return controlPending.size() + syncPending.size();
     }
 
-    /** Returns the payload bytes still queued for the sync plane. */
+    /** Returns payload bytes still queued for the sync plane. */
     synchronized long pendingBytes() {
       return syncPendingBytes;
     }
 
-    /** Writes one frame; the caller holds the writer token and therefore is the only writer. */
     private boolean write(WireFrame frame) {
       if (observer.isCancelled()) {
-        // A cancelled call silently accepts nothing; reporting a write would count a lost frame as
-        // sent in the broadcaster's ledger.
         return false;
       }
       try {

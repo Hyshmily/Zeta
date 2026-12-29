@@ -25,23 +25,14 @@ import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-/**
- * Pins the report frame budget: an entry-count cap alone lets a long-keyed shard become a frame the
- * transport refuses whole, so every frame is also bounded by encoded bytes — header included.
- */
+/** Pins the report frame byte and entry-count budgets. */
 @DisplayName("Report frame budget")
 @ZetaUnitTest
 class KeyReporterFrameBudgetTest {
 
-  private static final String APP = "my-app";
-
-  /** Worst-case encoded size of one 100-char key plus its count, per {@code encodedEntryBytes}. */
   private static final int ENTRY_BYTES = 3 * 100 + 14;
+  private static final int HEADER_BYTES = 30;
 
-  /** Worst-case header the budget has to reserve before the first entry. */
-  private static final int HEADER_BYTES = 35 + 3 * APP.length();
-
-  /** Entries a frame holds when every entry costs {@code entryBytes}: the budget is a ceiling. */
   private static int entriesPerFullFrame(int entryBytes) {
     return (ReportMessage.MAX_FRAME_BYTES - HEADER_BYTES) / entryBytes;
   }
@@ -55,7 +46,7 @@ class KeyReporterFrameBudgetTest {
     List<Integer> frames = new ArrayList<>();
     int offset = 0;
     while (offset < keys.length) {
-      int size = DefaultKeyReporter.frameSize(keys, offset, keys.length - offset, APP.length());
+      int size = DefaultKeyReporter.frameSize(keys, offset, keys.length - offset);
       assertThat(size).as("a frame must always make progress").isPositive();
       frames.add(size);
       offset += size;
@@ -67,20 +58,16 @@ class KeyReporterFrameBudgetTest {
       .allSatisfy(size -> assertThat(size).isEqualTo(entriesPerFullFrame(ENTRY_BYTES)));
   }
 
-  /**
-   * The frame the budget promises must actually encode within the transport's limit: the header
-   * counted here is the one {@link WireCodec#encodeReport} writes.
-   */
   @Test
   @DisplayName("a frame filled to the budget encodes within the transport's size limit")
   void aFullFrameStaysWithinTheEncodedLimit() {
     String[] keys = new String[4000];
     Arrays.fill(keys, "k".repeat(100));
-    int size = DefaultKeyReporter.frameSize(keys, 0, keys.length, APP.length());
+    int size = DefaultKeyReporter.frameSize(keys, 0, keys.length);
 
     long[] counts = new long[keys.length];
     Arrays.fill(counts, 1L);
-    ReportMessage message = new ReportMessage(1L, APP, System.currentTimeMillis(), 1L, keys, counts, size);
+    ReportMessage message = new ReportMessage(1L, System.currentTimeMillis(), 1L, keys, counts, size);
 
     assertThat(WireCodec.encodeReport(message).bytes().length).isLessThanOrEqualTo(ReportMessage.MAX_FRAME_BYTES);
   }
@@ -90,7 +77,7 @@ class KeyReporterFrameBudgetTest {
   void aSingleOversizedKeyIsNotDroppedSilently() {
     String[] keys = { "x".repeat(4 * ReportMessage.MAX_FRAME_BYTES) };
 
-    assertThat(DefaultKeyReporter.frameSize(keys, 0, 1, APP.length())).isEqualTo(1);
+    assertThat(DefaultKeyReporter.frameSize(keys, 0, 1)).isEqualTo(1);
   }
 
   @Test
@@ -99,7 +86,7 @@ class KeyReporterFrameBudgetTest {
     String[] keys = new String[ReportMessage.MAX_ENTRIES + 10];
     Arrays.fill(keys, "k");
 
-    int size = DefaultKeyReporter.frameSize(keys, 0, keys.length, APP.length());
+    int size = DefaultKeyReporter.frameSize(keys, 0, keys.length);
 
     assertThat(size)
       .isEqualTo(entriesPerFullFrame(3 + 14))

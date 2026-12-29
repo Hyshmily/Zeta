@@ -64,9 +64,6 @@ public final class RecordingMembershipSink implements FrameSender {
   @Override
   public int send(WireFrame frame) {
     WorkerHeartbeatMessage message = WireCodec.decodeHeartbeat(frame);
-    if (message == null) {
-      throw new IllegalStateException("heartbeat frame carries no worker identity");
-    }
     sent.add(message);
     SendHook current = hook;
     if (current == null) {

@@ -16,12 +16,14 @@
 package io.github.hyshmily.zeta.transport.grpc.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.transport.ClientIdentityMatcher;
-import io.github.hyshmily.zeta.transport.FrameSender;
+import io.github.hyshmily.zeta.transport.SessionTarget;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.ReloadableTls;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
+import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
@@ -56,6 +58,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -63,6 +67,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 import lombok.extern.slf4j.Slf4j;
@@ -70,65 +75,26 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.boot.ssl.SslBundles;
 
 /**
- * The Worker's stream endpoint: accepts App uplinks and downlinks, dispatches inbound frames by
- * plane, and fans decisions out to the sessions of each configured tenant.
+ * The Worker's stream endpoint: authenticates App uplinks and downlinks against tenant, pool
+ * group, bearer tokens, and optional mTLS client identities; applies initial and live
+ * {@link WireFrame#TAG_SUBSCRIBE} updates; and dispatches inbound frames by plane tag.
  *
- * <p>A frame's tag is its plane ({@code report}, {@code sync}, {@code decision},
- * {@code heartbeat}, {@code hot_snapshot}), not an address: the App opens one connection per Worker,
- * so the connection is
- * the destination and no routing key is emulated on top of it.
- *
- * <p><b>Both directions are tenant-gated before a payload is read.</b> Each call names its tenant and
- * instance id in the call metadata, which {@link TenantGate} checks in {@code startCall} — the one
- * instant before any message is granted and deframed. An App naming an unknown tenant or wrong token
- * therefore costs one rejected header block, not a prefetch window of {@code max-frame-size} frames.
- *
- * <p>An inbound handler runs on the gRPC stream thread and must be non-blocking; a handler
- * exception is logged and the frame discarded, because a poison frame must not close a stream that
- * also carries every other key's traffic.
- *
- * <p><b>Inbound is pulled in a bounded batch.</b> Automatic inbound flow control is disabled and
- * {@link #UPLINK_PREFETCH} messages are requested up front, with {@link #UPLINK_REFILL} more after
- * every {@link #UPLINK_REFILL} consumed. The prefetch is deliberately small: gRPC deframes each
- * granted message before the handler runs, so the in-flight bound is the prefetch count times
- * {@code max-frame-size}, not the HTTP/2 window. At four frames even an 8 MiB frame cap
- * holds at most 32 MiB of undelivered work per session, while a stream of tiny sync frames pays one
- * flow-control hand-off per two messages instead of one per frame.
- *
- * <p><b>Keep-alive is answered, not just sent.</b> The endpoint pings an idle peer so a half-open
- * connection left by a network partition is torn down instead of silently dropping decisions, and
- * it permits client pings at {@link TransportTuning#permitKeepAliveMillis()} so the ping limiter
- * cannot answer an App's own keep-alive with {@code GOAWAY too_many_pings}.
+ * <p>Inbound flow control disables auto prefetch and pulls {@link #UPLINK_PREFETCH} frames up
+ * front, refilling {@link #UPLINK_REFILL} after each pair consumed so deframed in-flight work stays
+ * bounded per session.
  */
 @Internal
 @Slf4j
 public final class GrpcWorkerServer implements AutoCloseable {
 
-  /**
-   * Bounds for the pool that drains a slow session's backlog and fan-out shard/batch limits. A
-   * drain blocks on the peer's flow control, so it must not run on the pool that dispatches inbound
-   * frames, and it needs only as many threads as there are sessions that can be behind at once.
-   */
+  private static final Pattern GROUP_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
   private static final long POOL_SHUTDOWN_TIMEOUT_SECONDS = 2L;
   private static final long FANOUT_DRAIN_TIMEOUT_MS = 1_000L;
   private static final int MAX_FANOUT_BATCH_BYTES = 64 * 1024;
   private static final int DRAIN_THREADS_MAX = 16;
   private static final int MAX_FANOUT_SHARDS = 16;
   private static final int DRAIN_THREADS_MIN = 2;
-
-  /**
-   * Messages requested before the first handler runs. Four keeps the worst-case deframed queue at
-   * four frames while still halving the flow-control cost: one {@code request} per two frames, not
-   * one per frame.
-   */
   private static final int UPLINK_PREFETCH = 4;
-
-  /**
-   * Messages requested after each pair consumed: half the window, so the deframer already holds the
-   * next two frames while the handler processes the current one instead of running dry at every
-   * window boundary. The outstanding count never exceeds {@link #UPLINK_PREFETCH}, so the in-flight
-   * bound is still four frames.
-   */
   private static final int UPLINK_REFILL = 2;
 
   private static final Status SHUTTING_DOWN = Status.UNAVAILABLE.withDescription("worker is shutting down");
@@ -138,265 +104,169 @@ public final class GrpcWorkerServer implements AutoCloseable {
   private static final String CLIENT_IDENTITY_REQUIRES_MTLS =
     "allowed-client-identities requires mTLS (configure zeta.transport.tls.trust-cert or an SSL bundle truststore)";
 
-  /** One handler per plane tag, indexed by the tag itself; registered before {@link #start()}. */
   @SuppressWarnings("unchecked")
   private final BiConsumer<String, WireFrame>[] handlers = new BiConsumer[WireFrame.TAG_COUNT];
 
-  /** Configured tenants keyed by exact {@code zeta.app-name}; immutable after construction. */
+  private final ReentrantLock lifecycleLock = new ReentrantLock();
+  private final Supplier<ServerBuilder<?>> serverBuilderFactory;
   private final Map<String, TenantEndpoint> tenants;
-
-  /** Cached endpoint when exactly one tenant is configured, or {@code null} in multi-tenant mode. */
+  private final @Nullable ReloadableTls reloadableTls;
   private final @Nullable TenantEndpoint soleTenant;
-
-  /**
-   * Admission and termination of the live uplinks, under one lock: {@link #close()} must be able to
-   * end a stream whose peer never closes its own half (a partitioned or stalled App would otherwise
-   * hold the server open for the whole termination grace), and a stream admitted into that sweep
-   * would be closed by nobody and stall the termination anyway.
-   */
   private final Object uplinkLock = new Object();
+  private final boolean ownsLingerScheduler;
+  private final boolean ownsDrainExecutor;
+  private final boolean ownsCallExecutor;
+  private final TransportTuning tuning;
+  private final String group;
 
-  /** The live uplinks, guarded by {@link #uplinkLock} so the close sweep sees a stable set. */
   @GuardedBy("uplinkLock")
   private final Set<UplinkCall> uplinks = new HashSet<>();
 
-  /** Set by the close sweep: every later uplink is refused before it is granted any inbound frame. */
   @GuardedBy("uplinkLock")
   private boolean uplinksClosed;
 
-  /** Serializes {@link #start()} and {@link #close()}, so one call cannot publish a closed server. */
-  private final ReentrantLock lifecycleLock = new ReentrantLock();
-
-  private final TransportTuning tuning;
-  private final boolean ownsCallExecutor;
-  private final boolean ownsDrainExecutor;
-  private final @Nullable ReloadableTls reloadableTls;
-  private final Supplier<ServerBuilder<?>> serverBuilderFactory;
-
-  /** Set by {@link #close()} before tearing down the server so {@link #start()} refuses a closed endpoint. */
-  @GuardedBy("lifecycleLock")
-  private boolean closed;
-
-  /** Set by {@link #stopAccepting()} so a later {@link #start()} cannot re-open the admission gate. */
   @GuardedBy("lifecycleLock")
   private boolean acceptStopped;
 
-  /**
-   * Set by {@link #stopAccepting()}. An inbound frame that arrives afterwards is dropped: the planes
-   * it feeds are stopping in the phases that follow, so a promote or abort it produced would be
-   * submitted to a dispatcher that is already draining.
-   */
+  @GuardedBy("lifecycleLock")
+  private boolean closed;
+
+  private volatile @Nullable ScheduledExecutorService lingerScheduler;
+  private volatile @Nullable ExecutorService fanoutExecutor;
+  private volatile @Nullable ExecutorService drainExecutor;
+  private volatile @Nullable ExecutorService callExecutor;
   private volatile boolean accepting;
-
   private volatile @Nullable Server server;
-
-  /**
-   * The port this endpoint bound, kept after the server stops listening: a graceful shutdown
-   * terminates {@link Server} as soon as its last call completes, and {@code getPort()} throws on a
-   * terminated server even though the address a caller needs has not changed.
-   */
   private volatile int boundPort = -1;
 
-  private volatile @Nullable ExecutorService callExecutor;
-  private volatile @Nullable ExecutorService drainExecutor;
-  private volatile @Nullable ExecutorService fanoutExecutor;
-
-  /** Produces the frame every new session receives first for its tenant, or {@code null} for none. */
   private volatile @Nullable Function<String, WireFrame> greeting;
-
-  /** Runs once per downlink that became a live session, with its tenant and a session-bound sender. */
-  private volatile @Nullable BiConsumer<String, FrameSender> sessionOpened;
-
-  /**
-   * Creates a single-tenant server that rejects a handshake for any other app name.
-   *
-   * @param port    the TCP port to bind, {@code 0} for an ephemeral port
-   * @param tuning  the resolved stream tuning
-   * @param appName the tenant this Worker serves; never blank
-   */
-  public GrpcWorkerServer(int port, TransportTuning tuning, String appName) {
-    this(port, tuning, appName, List.of(), null, null);
-  }
+  private volatile @Nullable BiConsumer<String, SessionTarget> sessionOpened;
+  private volatile @Nullable BiConsumer<String, SessionTarget> subscriptionWidened;
 
   /**
-   * Creates a single-tenant server with optional shared-token authentication and native TLS/mTLS.
+   * Immutable server configuration covering single-tenant, multi-tenant, TLS, and test setups.
    *
-   * @param port       the TCP port to bind, {@code 0} for an ephemeral port
-   * @param tuning     the resolved stream tuning
-   * @param appName    the tenant this Worker serves; never blank
-   * @param authTokens accepted {@code x-zeta-auth} tokens; empty disables token verification
-   * @param tls        optional TLS/mTLS settings; plaintext when {@code null} or disabled
+   * @param port                 TCP listen port ({@code 0} for ephemeral)
+   * @param group                pool group validated on every handshake
+   * @param tuning               resolved stream tuning
+   * @param tls                  optional TLS/mTLS settings; plaintext when {@code null} or disabled
+   * @param sslBundles           optional Spring Boot SSL bundle registry when {@code tls.bundle} is set
+   * @param tenants              non-empty map from tenant name to credential policy
+   * @param serverBuilderFactory optional custom gRPC builder factory for tests
+   * @param callExecutor         optional caller-owned callback executor
+   * @param drainExecutor        optional caller-owned slow-session drain executor
+   * @param lingerScheduler      optional caller-owned linger scheduler
    */
-  public GrpcWorkerServer(
+  public record Config(
     int port,
-    TransportTuning tuning,
-    String appName,
-    List<String> authTokens,
-    TransportProperties.@Nullable Tls tls
-  ) {
-    this(port, tuning, appName, authTokens, tls, null);
-  }
-
-  /**
-   * Creates a single-tenant server with optional shared-token authentication and reloadable
-   * TLS/mTLS backed by direct PEM files or a Spring Boot {@link SslBundles} entry.
-   *
-   * @param port       the TCP port to bind, {@code 0} for an ephemeral port
-   * @param tuning     the resolved stream tuning
-   * @param appName    the tenant this Worker serves; never blank
-   * @param authTokens accepted {@code x-zeta-auth} tokens; empty disables token verification
-   * @param tls        optional TLS/mTLS settings; plaintext when {@code null} or disabled
-   * @param sslBundles optional Spring Boot SSL bundle registry when {@code tls.bundle} is set
-   */
-  public GrpcWorkerServer(
-    int port,
-    TransportTuning tuning,
-    String appName,
-    List<String> authTokens,
-    TransportProperties.@Nullable Tls tls,
-    @Nullable SslBundles sslBundles
-  ) {
-    this(port, tuning, tls, sslBundles, singleTenantMap(appName, authTokens));
-  }
-
-  /**
-   * Creates a multi-tenant server serving every tenant in {@code tenantAccess}, each with its own
-   * accepted {@code x-zeta-auth} tokens, mTLS client identity allowlist, and isolated
-   * {@link SessionRegistry}.
-   *
-   * @param port         the TCP port to bind, {@code 0} for an ephemeral port
-   * @param tuning       the resolved stream tuning
-   * @param tls          optional TLS/mTLS settings; plaintext when {@code null} or disabled
-   * @param sslBundles   optional Spring Boot SSL bundle registry when {@code tls.bundle} is set
-   * @param tenantAccess non-empty map from non-blank tenant name to credential policy
-   * @throws IllegalStateException when any tenant sets {@code allowedClientIdentities} without mTLS
-   */
-  public GrpcWorkerServer(
-    int port,
+    String group,
     TransportTuning tuning,
     TransportProperties.@Nullable Tls tls,
     @Nullable SslBundles sslBundles,
-    Map<String, TenantAccess> tenantAccess
-  ) {
-    this(tuning, buildTenants(tenantAccess, tuning), tls, sslBundles, port);
-  }
-
-  private GrpcWorkerServer(
-    TransportTuning tuning,
-    Map<String, TenantEndpoint> tenants,
-    TransportProperties.@Nullable Tls tls,
-    @Nullable SslBundles sslBundles,
-    int port
-  ) {
-    this(tuning, tenants, openServerTls(tenants, tls, sslBundles), port);
-  }
-
-  private GrpcWorkerServer(
-    TransportTuning tuning,
-    Map<String, TenantEndpoint> tenants,
-    @Nullable ReloadableTls reloadableTls,
-    int port
-  ) {
-    this(tuning, tenants, serverBuilderFactory(port, reloadableTls), null, null, reloadableTls);
-  }
-
-  /**
-   * Creates a single-tenant server over an alternate gRPC server builder and executors.
-   *
-   * @param tuning               the resolved stream tuning
-   * @param appName              the tenant this Worker serves; never blank
-   * @param serverBuilderFactory builds the gRPC server for one {@link #start()}
-   * @param callExecutor         caller-owned callback executor, or {@code null} to own one
-   * @param drainExecutor        caller-owned drain executor, or {@code null} to own one
-   */
-  GrpcWorkerServer(
-    TransportTuning tuning,
-    String appName,
-    Supplier<ServerBuilder<?>> serverBuilderFactory,
-    @Nullable ExecutorService callExecutor,
-    @Nullable ExecutorService drainExecutor
-  ) {
-    this(tuning, appName, serverBuilderFactory, callExecutor, drainExecutor, List.of());
-  }
-
-  /**
-   * Creates a single-tenant server over an alternate gRPC server builder, executors, and accepted
-   * auth tokens.
-   */
-  GrpcWorkerServer(
-    TransportTuning tuning,
-    String appName,
-    Supplier<ServerBuilder<?>> serverBuilderFactory,
+    Map<String, TenantAccess> tenants,
+    @Nullable Supplier<ServerBuilder<?>> serverBuilderFactory,
     @Nullable ExecutorService callExecutor,
     @Nullable ExecutorService drainExecutor,
-    List<String> authTokens
+    @Nullable ScheduledExecutorService lingerScheduler
   ) {
-    this(tuning, serverBuilderFactory, callExecutor, drainExecutor, singleTenantMap(appName, authTokens));
+    /** Validates group, tuning, and tenant credentials. */
+    public Config {
+      if (group == null || !GROUP_PATTERN.matcher(group.trim()).matches()) {
+        throw new IllegalArgumentException("group must match ^[A-Za-z0-9_-]+$, got: " + group);
+      }
+      group = group.trim();
+      Objects.requireNonNull(tuning, "tuning must not be null");
+      if (tenants == null || tenants.isEmpty()) {
+        throw new IllegalArgumentException("tenants must not be empty");
+      }
+      for (Map.Entry<String, TenantAccess> entry : tenants.entrySet()) {
+        if (entry.getKey() == null || entry.getKey().isBlank()) {
+          throw new IllegalArgumentException("tenant appName must not be blank");
+        }
+        Objects.requireNonNull(
+          entry.getValue(),
+          () -> "tenantAccess must not be null for tenant '" + entry.getKey() + "'"
+        );
+      }
+      tenants = Map.copyOf(tenants);
+    }
+
+    /** Convenience configuration for a plaintext single-tenant server in the default group. */
+    public static Config singleTenant(int port, TransportTuning tuning, String appName) {
+      return singleTenant(port, ZetaAppProperties.DEFAULT_GROUP, tuning, appName, List.of(), null, null);
+    }
+
+    /** Convenience configuration for a single-tenant server with explicit group, auth, and TLS. */
+    public static Config singleTenant(
+      int port,
+      String group,
+      TransportTuning tuning,
+      String appName,
+      List<String> authTokens,
+      TransportProperties.@Nullable Tls tls,
+      @Nullable SslBundles sslBundles
+    ) {
+      if (appName == null || appName.isBlank()) {
+        throw new IllegalArgumentException("appName must not be blank");
+      }
+      return new Config(
+        port,
+        group,
+        tuning,
+        tls,
+        sslBundles,
+        Map.of(appName, new TenantAccess(authTokens, List.of())),
+        null,
+        null,
+        null,
+        null
+      );
+    }
   }
 
-  /**
-   * Creates a multi-tenant server with identity allowlists over an alternate gRPC server builder
-   * and executors.
-   */
-  GrpcWorkerServer(
-    TransportTuning tuning,
-    Supplier<ServerBuilder<?>> serverBuilderFactory,
-    @Nullable ExecutorService callExecutor,
-    @Nullable ExecutorService drainExecutor,
-    Map<String, TenantAccess> tenantAccess
-  ) {
-    this(tuning, buildTenants(tenantAccess, tuning), serverBuilderFactory, callExecutor, drainExecutor, null);
-  }
-
-  private GrpcWorkerServer(
-    TransportTuning tuning,
-    Map<String, TenantEndpoint> tenants,
-    Supplier<ServerBuilder<?>> serverBuilderFactory,
-    @Nullable ExecutorService callExecutor,
-    @Nullable ExecutorService drainExecutor,
-    @Nullable ReloadableTls reloadableTls
-  ) {
-    if (reloadableTls == null && hasClientIdentityPolicy(tenants)) {
+  /** Creates a Worker gRPC server from a validated {@link Config}. */
+  public GrpcWorkerServer(Config config) {
+    Objects.requireNonNull(config, "config must not be null");
+    this.group = config.group();
+    this.tuning = config.tuning();
+    this.tenants = buildTenants(config.tenants(), config.tuning());
+    this.soleTenant = this.tenants.size() == 1 ? this.tenants.values().iterator().next() : null;
+    this.reloadableTls =
+      config.serverBuilderFactory() == null ? openServerTls(this.tenants, config.tls(), config.sslBundles()) : null;
+    if (this.reloadableTls == null && hasClientIdentityPolicy(this.tenants)) {
       throw new IllegalStateException(CLIENT_IDENTITY_REQUIRES_MTLS);
     }
-    this.tuning = tuning;
-    this.tenants = tenants;
-    this.soleTenant = tenants.size() == 1 ? tenants.values().iterator().next() : null;
-    this.reloadableTls = reloadableTls;
-    this.ownsCallExecutor = callExecutor == null;
-    this.ownsDrainExecutor = drainExecutor == null;
-    this.serverBuilderFactory = serverBuilderFactory;
-    this.callExecutor = callExecutor;
-    this.drainExecutor = drainExecutor;
-  }
-
-  private static Map<String, TenantAccess> singleTenantMap(String appName, List<String> authTokens) {
-    if (appName == null || appName.isBlank()) {
-      throw new IllegalArgumentException("appName must not be blank");
-    }
-    return Map.of(appName, new TenantAccess(authTokens, List.of()));
+    this.serverBuilderFactory =
+      config.serverBuilderFactory() != null
+        ? config.serverBuilderFactory()
+        : serverBuilderFactory(config.port(), this.reloadableTls);
+    this.ownsCallExecutor = config.callExecutor() == null;
+    this.ownsDrainExecutor = config.drainExecutor() == null;
+    this.ownsLingerScheduler = config.lingerScheduler() == null && config.tuning().batchLingerMillis() > 0L;
+    this.callExecutor = config.callExecutor();
+    this.drainExecutor = config.drainExecutor();
+    this.lingerScheduler = config.lingerScheduler();
   }
 
   private static Map<String, TenantEndpoint> buildTenants(
     Map<String, TenantAccess> tenantAccess,
     TransportTuning tuning
   ) {
-    if (tenantAccess == null || tenantAccess.isEmpty()) {
-      throw new IllegalArgumentException("tenantAccess must not be empty");
-    }
     int shards = defaultFanoutShards();
     int maxBatchBytes = Math.min(MAX_FANOUT_BATCH_BYTES, tuning.maxInboundMessageBytes());
+    long batchLingerMillis = tuning.batchLingerMillis();
     Map<String, TenantEndpoint> built = new HashMap<>(tenantAccess.size());
     for (Map.Entry<String, TenantAccess> entry : tenantAccess.entrySet()) {
-      String tenant = entry.getKey();
       TenantAccess access = entry.getValue();
-      if (tenant == null || tenant.isBlank()) {
-        throw new IllegalArgumentException("tenant appName must not be blank");
-      }
-      Objects.requireNonNull(access, () -> "tenantAccess must not be null for tenant '" + tenant + "'");
       built.put(
-        tenant,
-        new TenantEndpoint(access.authTokens(), access.allowedClientIdentities(), shards, maxBatchBytes)
+        entry.getKey(),
+        new TenantEndpoint(
+          access.authTokens(),
+          access.allowedClientIdentities(),
+          shards,
+          maxBatchBytes,
+          batchLingerMillis
+        )
       );
     }
     return Map.copyOf(built);
@@ -457,6 +327,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
     return encodeTokens(TransportProperties.requireNormalizedAuthTokens("zeta.transport.auth-tokens", tokens));
   }
 
+  /** Returns the immutable pool group this server accepts. */
+  public String group() {
+    return group;
+  }
+
   /** Returns the immutable set of configured tenant names. */
   public Set<String> tenants() {
     return tenants.keySet();
@@ -467,37 +342,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
     return reloadableTls != null && reloadableTls.requiresClientAuth();
   }
 
-  /** Atomically replaces the sole tenant's accepted {@code x-zeta-auth} tokens without closing live streams. */
-  public void updateAuthTokens(List<String> tokens) {
-    requireSoleTenant().updateAuthTokens(tokens);
-  }
-
   /** Atomically replaces one tenant's accepted {@code x-zeta-auth} tokens without closing live streams. */
   public void updateAuthTokens(String tenant, List<String> tokens) {
     requireTenant(tenant).updateAuthTokens(tokens);
   }
 
-  /**
-   * Atomically replaces the sole tenant's mTLS client certificate identity allowlist without
-   * closing live streams.
-   *
-   * @throws IllegalStateException when {@code identities} is invalid or non-empty without mTLS
-   */
-  public void updateAllowedClientIdentities(List<String> identities) {
-    updateAllowedClientIdentities(requireSoleTenant(), identities);
-  }
-
-  /**
-   * Atomically replaces one tenant's mTLS client certificate identity allowlist without closing live
-   * streams.
-   *
-   * @throws IllegalStateException when {@code identities} is invalid or non-empty without mTLS
-   */
+  /** Atomically replaces one tenant's mTLS client identity allowlist without closing live streams. */
   public void updateAllowedClientIdentities(String tenant, List<String> identities) {
-    updateAllowedClientIdentities(requireTenant(tenant), identities);
-  }
-
-  private void updateAllowedClientIdentities(TenantEndpoint endpoint, List<String> identities) {
     List<String> normalized = TransportProperties.requireNormalizedClientIdentities(
       "zeta.transport.tls.allowed-client-identities",
       identities
@@ -505,84 +356,41 @@ public final class GrpcWorkerServer implements AutoCloseable {
     if (!normalized.isEmpty() && !requiresClientAuth()) {
       throw new IllegalStateException(CLIENT_IDENTITY_REQUIRES_MTLS);
     }
-    endpoint.updateAllowedClientIdentities(normalized);
+    requireTenant(tenant).updateAllowedClientIdentities(normalized);
   }
 
-  /**
-   * Verifies a candidate bearer token against the sole tenant in constant time. Returns {@code true}
-   * when token authentication is disabled for that tenant.
-   */
-  public boolean verifyAuthToken(@Nullable String token) {
-    return requireSoleTenant().verifyAuthToken(token);
-  }
-
-  /**
-   * Verifies a candidate bearer token against one tenant in constant time. Returns {@code true} when
-   * token authentication is disabled for that tenant.
-   */
+  /** Verifies a candidate bearer token against one tenant in constant time. */
   public boolean verifyAuthToken(String tenant, @Nullable String token) {
     return requireTenant(tenant).verifyAuthToken(token);
   }
 
-  /**
-   * Verifies a client certificate against the sole tenant's identity allowlist. Returns
-   * {@code true} when no allowlist is configured for that tenant.
-   */
-  public boolean verifyClientCertificate(@Nullable X509Certificate certificate) {
-    return requireSoleTenant().verifyClientCertificate(certificate);
-  }
-
-  /**
-   * Verifies a client certificate against one tenant's identity allowlist. Returns {@code true}
-   * when no allowlist is configured for that tenant.
-   */
+  /** Verifies a client certificate against one tenant's identity allowlist. */
   public boolean verifyClientCertificate(String tenant, @Nullable X509Certificate certificate) {
     return requireTenant(tenant).verifyClientCertificate(certificate);
   }
 
-  /**
-   * Returns the calling RPC's validated tenant name from gRPC call metadata, if any.
-   *
-   * @return the peer tenant name, or {@code null} when the call carries none
-   */
+  /** Returns the calling RPC's validated tenant name from gRPC context, if present. */
   public @Nullable String currentPeerAppName() {
     return TransportMethods.PEER_APP_NAME.get();
   }
 
-  /**
-   * Returns the calling uplink's validated peer instance id from gRPC call metadata, if any.
-   *
-   * <p>Exposed here so callers outside this package do not need to touch {@code io.grpc.Context}.
-   *
-   * @return the peer instance id, or {@code null} when the call carries none
-   */
+  /** Returns the calling RPC's validated pool group from gRPC context, if present. */
+  public @Nullable String currentPeerGroup() {
+    return TransportMethods.PEER_GROUP.get();
+  }
+
+  /** Returns the calling RPC's validated instance id from gRPC context, if present. */
   public @Nullable String currentPeerInstanceId() {
     return TransportMethods.PEER_INSTANCE_ID.get();
   }
 
-  /**
-   * Registers the single-tenant handler of one inbound plane. Register before {@link #start()}.
-   *
-   * @param tag     the plane tag the handler consumes
-   * @param handler the non-blocking handler
-   * @return this server, for chaining
-   */
-  public GrpcWorkerServer on(WireFrame.Tag tag, Consumer<WireFrame> handler) {
-    Objects.requireNonNull(handler, "handler must not be null");
-    return on(tag, (tenant, frame) -> handler.accept(frame));
-  }
-
-  /**
-   * Registers the tenant-aware handler of one inbound plane. Register before {@link #start()}: the
-   * handlers are plain array slots published to the call threads by the server start.
-   *
-   * @param tag     the plane tag the handler consumes
-   * @param handler the non-blocking handler receiving {@code (tenant, frame)}
-   * @return this server, for chaining
-   */
+  /** Registers a tenant-aware inbound plane handler before {@link #start()}. */
   public GrpcWorkerServer on(WireFrame.Tag tag, BiConsumer<String, WireFrame> handler) {
     Objects.requireNonNull(tag, "tag must not be null");
     Objects.requireNonNull(handler, "handler must not be null");
+    if (tag == WireFrame.Tag.SUBSCRIBE) {
+      throw new IllegalArgumentException("TAG_SUBSCRIBE is handled internally by GrpcWorkerServer");
+    }
     lifecycleLock.lock();
     try {
       if (server != null || closed) {
@@ -599,39 +407,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   /**
-   * Registers what a session that opens receives, and the callback that runs right after it.
-   *
-   * <p>Register before {@link #start()}: the hook runs on the gRPC callback thread and must not
-   * block.
-   *
-   * @param greeting the frame every new session receives first, or {@code null} for none
-   * @param hook     the callback receiving a sender bound to the session, or {@code null}
-   * @return this server, for chaining
-   */
-  public GrpcWorkerServer onSessionOpened(
-    @Nullable Supplier<WireFrame> greeting,
-    @Nullable Consumer<FrameSender> hook
-  ) {
-    return onSessionOpened(
-      greeting == null ? null : ignored -> greeting.get(),
-      hook == null ? null : (ignored, sender) -> hook.accept(sender)
-    );
-  }
-
-  /**
-   * Registers tenant-aware session-open hooks. The greeting is queued before the session becomes
-   * reachable so no live decision can overtake it; the hook runs once the session is visible.
-   *
-   * <p>Register before {@link #start()}: the hook runs on the gRPC callback thread and must not
-   * block.
-   *
-   * @param greeting produces the frame each new session receives first for its tenant, or {@code null}
-   * @param hook     the callback receiving {@code (tenant, sessionSender)}, or {@code null}
-   * @return this server, for chaining
+   * Registers tenant-aware session-open hooks before {@link #start()}. The greeting supplier runs
+   * only after admission succeeds and its frame is queued ahead of every live broadcast.
    */
   public GrpcWorkerServer onSessionOpened(
     @Nullable Function<String, WireFrame> greeting,
-    @Nullable BiConsumer<String, FrameSender> hook
+    @Nullable BiConsumer<String, SessionTarget> hook
   ) {
     lifecycleLock.lock();
     try {
@@ -646,12 +427,21 @@ public final class GrpcWorkerServer implements AutoCloseable {
     return this;
   }
 
-  /**
-   * Binds the port and starts accepting streams. Idempotent, and throws instead of leaking a second
-   * server when the port cannot be bound.
-   *
-   * @throws IOException when the port cannot be bound
-   */
+  /** Registers a callback invoked when a live session widens its subscription on the uplink. */
+  public GrpcWorkerServer onSubscriptionWidened(@Nullable BiConsumer<String, SessionTarget> hook) {
+    lifecycleLock.lock();
+    try {
+      if (server != null || closed) {
+        throw new IllegalStateException("register subscription hook before start()");
+      }
+      this.subscriptionWidened = hook;
+    } finally {
+      lifecycleLock.unlock();
+    }
+    return this;
+  }
+
+  /** Binds the port and starts accepting streams. Idempotent. */
   public void start() throws IOException {
     lifecycleLock.lock();
     try {
@@ -661,23 +451,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
       if (server != null) {
         return;
       }
-      // gRPC's default application executor is one shared unbounded cached pool for every channel
-      // and server in the JVM. Under a report burst that pool grows a thread per concurrent
-      // callback; a Worker with hundreds of App sessions would pay the context switches, not the
-      // detection work.
       int threads = Math.max(4, Runtime.getRuntime().availableProcessors() * 2);
-      ExecutorService existingCalls = callExecutor;
       ExecutorService calls =
-        existingCalls != null
-          ? existingCalls
+        callExecutor != null
+          ? callExecutor
           : Executors.newFixedThreadPool(threads, new ZetaThreadFactory("zeta-grpc-worker"));
-      // A session's backlog drain blocks on that peer's flow control, so it uses its own pool
-      // instead of occupying callback threads needed by other sessions' reports (design decisions:
-      // transport).
-      ExecutorService existingDrains = drainExecutor;
       ExecutorService drains =
-        existingDrains != null
-          ? existingDrains
+        drainExecutor != null
+          ? drainExecutor
           : Executors.newFixedThreadPool(
               Math.min(DRAIN_THREADS_MAX, Math.max(DRAIN_THREADS_MIN, threads / 2)),
               new ZetaThreadFactory("zeta-grpc-drain")
@@ -686,15 +467,23 @@ public final class GrpcWorkerServer implements AutoCloseable {
         defaultFanoutShards(),
         new ZetaThreadFactory("zeta-grpc-fanout")
       );
+      ScheduledExecutorService linger = lingerScheduler;
+      if (linger == null && ownsLingerScheduler) {
+        ScheduledThreadPoolExecutor created = new ScheduledThreadPoolExecutor(
+          1,
+          new ZetaThreadFactory("zeta-grpc-linger")
+        );
+        created.setRemoveOnCancelPolicy(true);
+        linger = created;
+      }
 
       Server bound = null;
-      // Published before the server can dispatch a callback: close() releases exactly what these
-      // fields name, so a callback must never observe a started server with no executor.
       callExecutor = calls;
       drainExecutor = drains;
       fanoutExecutor = fanout;
+      lingerScheduler = linger;
       for (TenantEndpoint endpoint : tenants.values()) {
-        endpoint.sessions.attachFanoutExecutor(fanout);
+        endpoint.sessions.attachExecutors(fanout, linger);
       }
       accepting = !acceptStopped;
       try {
@@ -720,8 +509,13 @@ public final class GrpcWorkerServer implements AutoCloseable {
         }
         server = null;
         boundPort = -1;
-        // A bind or TLS-watcher start failure leaves no active server, so shut down owned pools
-        // and clear state so the endpoint does not look accepting or half-built to the next start().
+        for (TenantEndpoint endpoint : tenants.values()) {
+          endpoint.sessions.attachExecutors(null, null);
+        }
+        if (ownsLingerScheduler && linger != null) {
+          linger.shutdownNow();
+          lingerScheduler = null;
+        }
         if (ownsCallExecutor) {
           calls.shutdownNow();
           callExecutor = null;
@@ -736,7 +530,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
         throw e;
       }
 
-      log.info("Worker stream endpoint listening on {} (tenants={})", boundPort, tenants.keySet());
+      log.info("Worker stream endpoint listening on {} (group={}, tenants={})", boundPort, group, tenants.keySet());
     } finally {
       lifecycleLock.unlock();
     }
@@ -749,30 +543,25 @@ public final class GrpcWorkerServer implements AutoCloseable {
 
   /** Offers one frame to every session of the sole tenant. */
   public int broadcast(WireFrame frame) {
-    return requireSoleTenant().sessions.broadcast(frame);
-  }
-
-  /** Offers one frame to every session of the sole tenant except one instance. */
-  public int broadcast(WireFrame frame, @Nullable String excludeInstanceId) {
-    return requireSoleTenant().sessions.broadcast(frame, excludeInstanceId);
+    return requireSoleTenant().sessions.sendAll(frame, null);
   }
 
   /** Offers one frame to every session of the given tenant. */
   public int broadcast(String tenant, WireFrame frame) {
-    return requireTenant(tenant).sessions.broadcast(frame);
+    return requireTenant(tenant).sessions.sendAll(frame, null);
   }
 
   /** Offers one frame to every session of the given tenant except one instance. */
   public int broadcast(String tenant, WireFrame frame, @Nullable String excludeInstanceId) {
-    return requireTenant(tenant).sessions.broadcast(frame, excludeInstanceId);
+    return requireTenant(tenant).sessions.sendAll(frame, excludeInstanceId);
   }
 
-  /** Returns the session index of the sole tenant, for wiring and observability. */
+  /** Returns the session registry of the sole tenant. */
   public SessionRegistry sessions() {
     return requireSoleTenant().sessions;
   }
 
-  /** Returns the session index of the given tenant, for wiring and observability. */
+  /** Returns the session registry of the given tenant. */
   public SessionRegistry sessions(String tenant) {
     return requireTenant(tenant).sessions;
   }
@@ -792,24 +581,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
     return soleTenant;
   }
 
-  /**
-   * Stops accepting new streams and stops dispatching inbound frames, while every established
-   * downlink keeps running.
-   *
-   * <p>This is the first half of a coordinated shutdown: the port stops admitting Apps, but the
-   * live downlinks stay writable so the planes behind this endpoint — the cool-down wheels and the
-   * decision drain — can still deliver their remaining decisions to a connected peer. Inbound traffic
-   * is cut here as well, because the ingest path feeds exactly those planes: an uplink that keeps
-   * delivering reports during the drain would promote keys whose HOT is then dropped, and abort the
-   * promotion into a registry the shutdown already left.
-   *
-   * <p>Completing the sessions belongs to {@link #close()}, which runs after those planes have
-   * drained (design decisions: worker pipeline). The uplink admission flag is flipped under the
-   * uplink lock so a stream that is entering {@code uplink()} right now either observes it or is
-   * already registered for the close sweep.
-   *
-   * <p>Idempotent, and safe before {@link #start()}.
-   */
+  /** Stops accepting new streams and inbound frames while keeping established downlinks writable. */
   public void stopAccepting() {
     Server current;
     lifecycleLock.lock();
@@ -827,17 +599,14 @@ public final class GrpcWorkerServer implements AutoCloseable {
     }
   }
 
-  /**
-   * Stops accepting new streams, completes every live session and every live uplink, and waits
-   * briefly for the server to terminate. All tenant registries drain within one shared
-   * {@link #FANOUT_DRAIN_TIMEOUT_MS} deadline.
-   */
+  /** Drains pending batches, completes every session and uplink, and shuts down owned executors. */
   @Override
   public void close() {
     Server current;
     ExecutorService calls;
     ExecutorService drains;
     ExecutorService fanout;
+    ScheduledExecutorService linger;
     lifecycleLock.lock();
     try {
       if (closed) {
@@ -849,10 +618,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
       calls = callExecutor;
       drains = drainExecutor;
       fanout = fanoutExecutor;
+      linger = lingerScheduler;
       server = null;
       callExecutor = null;
       drainExecutor = null;
       fanoutExecutor = null;
+      lingerScheduler = null;
     } finally {
       lifecycleLock.unlock();
     }
@@ -869,6 +640,9 @@ public final class GrpcWorkerServer implements AutoCloseable {
     }
     for (TenantEndpoint endpoint : tenants.values()) {
       endpoint.sessions.closeAll();
+    }
+    if (ownsLingerScheduler && linger != null) {
+      linger.shutdownNow();
     }
     closeUplinks();
     boolean interrupted = false;
@@ -893,27 +667,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
     if (reloadableTls != null) {
       reloadableTls.close();
     }
-    // Restored only after both waits: re-asserting it here would make the executor wait throw
-    // immediately and leave the pool to its own termination timeout.
     if (interrupted) {
       Thread.currentThread().interrupt();
     }
   }
 
-  /**
-   * Ends every live uplink.
-   *
-   * <p>Completing the downlinks is not enough: the peer closes the uplink when it observes that, but
-   * an App behind a partition or frozen mid-callback never observes anything, and the server then
-   * waits out its whole termination grace before forcing the stream down. Closing the inbound half
-   * here is what makes the wait proportional to the streams that can actually finish.
-   *
-   * <p>The sweep closes the door before it takes the snapshot, so no stream is registered after it
-   * and left to nobody. Each call is ended exactly once: {@link UplinkCall#finished} is the single
-   * gate between this sweep and the stream's own terminal callback, which gRPC may run concurrently
-   * on its callback thread — a {@code ServerCallStreamObserver} is not thread-safe, and
-   * {@code onError} beside {@code onCompleted} is a protocol violation, not a harmless race.
-   */
   private void closeUplinks() {
     List<UplinkCall> live;
     synchronized (uplinkLock) {
@@ -926,11 +684,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
     }
   }
 
-  /**
-   * Stops one pool and waits briefly for its threads.
-   *
-   * @return {@code true} when the wait was interrupted
-   */
   private static boolean shutdown(@Nullable ExecutorService executor) {
     if (executor == null) {
       return false;
@@ -952,31 +705,25 @@ public final class GrpcWorkerServer implements AutoCloseable {
       .addMethod(TransportMethods.UPLINK, ServerCalls.asyncClientStreamingCall(this::uplink))
       .addMethod(TransportMethods.DOWNLINK, ServerCalls.asyncServerStreamingCall(this::downlink))
       .build();
-    return ServerInterceptors.intercept(service, new TenantGate(tenants));
+    return ServerInterceptors.intercept(service, new TenantGate(group, tenants));
   }
 
   private StreamObserver<WireFrame> uplink(StreamObserver<TransportMethods.Ack> responseObserver) {
-    // The callbacks of one client-streaming call are serialized by gRPC on the call executor, so the
-    // consumed counter below needs no synchronization.
     String tenant = Objects.requireNonNull(TransportMethods.PEER_APP_NAME.get(), "missing peer app name");
+    String instanceId = Objects.requireNonNull(TransportMethods.PEER_INSTANCE_ID.get(), "missing peer instance id");
+    TenantEndpoint endpoint = Objects.requireNonNull(tenants.get(tenant), "unknown authenticated tenant");
     ServerCallStreamObserver<TransportMethods.Ack> call =
       (ServerCallStreamObserver<TransportMethods.Ack>) responseObserver;
-    // Disabled before admission check so a refused stream receives no implicit prefetch grant.
     call.disableAutoInboundFlowControl();
     UplinkCall handle = new UplinkCall(call);
     boolean admitted;
     synchronized (uplinkLock) {
-      // Admission and the close sweep share this lock, so this stream is either in the sweep's
-      // snapshot or refused here — never registered afterwards, where nobody would close it and the
-      // graceful wait would run to its deadline.
       admitted = accepting && !uplinksClosed;
       if (admitted) {
         uplinks.add(handle);
       }
     }
     if (!admitted) {
-      // Refused before any inbound frame is granted: no prefetch, no registration, and a peer that
-      // learns the Worker is going away instead of streaming into a half that is never read.
       call.onError(SHUTTING_DOWN.asRuntimeException());
       return IgnoredUplink.INSTANCE;
     }
@@ -990,11 +737,15 @@ public final class GrpcWorkerServer implements AutoCloseable {
       public void onNext(WireFrame frame) {
         try {
           if (!accepting) {
-            // Shutdown is draining the planes this frame feeds; dispatching it would submit a
-            // promotion nobody will deliver. The flow-control refill below still runs.
             return;
           }
           byte tag = frame.tag();
+          if (tag == WireFrame.TAG_SUBSCRIBE) {
+            if (handleSubscribe(tenant, instanceId, endpoint, frame)) {
+              accepted++;
+            }
+            return;
+          }
           BiConsumer<String, WireFrame> handler = tag > 0 && tag < WireFrame.TAG_COUNT ? handlers[tag] : null;
           if (handler == null) {
             log.debug("No handler for wire frame tag {}; frame dropped", tag);
@@ -1007,9 +758,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
             log.warn("Wire frame tag {} handler failed for app={}; frame dropped", tag, tenant, e);
           }
         } finally {
-          // Refill at half the window: a per-frame request is the dispatch cost this window exists
-          // to remove, and waiting for the window to empty would leave the deframer idle while the
-          // handler runs. The outstanding count still never exceeds UPLINK_PREFETCH.
           if (++consumed >= UPLINK_REFILL) {
             consumed = 0;
             handle.request(UPLINK_REFILL);
@@ -1032,18 +780,38 @@ public final class GrpcWorkerServer implements AutoCloseable {
     };
   }
 
-  /**
-   * Removes one uplink from the sweep's set.
-   *
-   * @param handle the stream that ended
-   */
+  private boolean handleSubscribe(String tenant, String instanceId, TenantEndpoint endpoint, WireFrame frame) {
+    WireCodec.SubscribeMessage message;
+    try {
+      message = WireCodec.decodeSubscribe(frame);
+    } catch (IllegalArgumentException e) {
+      log.warn("Dropped malformed TAG_SUBSCRIBE frame for app={}, instance={}: {}", tenant, instanceId, e.getMessage());
+      return false;
+    }
+    if (!message.additive()) {
+      log.warn("Dropped non-additive TAG_SUBSCRIBE frame on uplink for app={}, instance={}", tenant, instanceId);
+      return false;
+    }
+    SessionTarget widened = endpoint.sessions.updateSubscription(instanceId, message.subscription(), true);
+    if (widened != null) {
+      BiConsumer<String, SessionTarget> hook = subscriptionWidened;
+      if (hook != null) {
+        try {
+          hook.accept(tenant, widened);
+        } catch (RuntimeException e) {
+          log.warn("Subscription-widened hook failed for app={}, instance={}", tenant, instanceId, e);
+        }
+      }
+    }
+    return true;
+  }
+
   private void deregister(UplinkCall handle) {
     synchronized (uplinkLock) {
       uplinks.remove(handle);
     }
   }
 
-  /** Logs an uplink failure: a verdict the peer will repeat is a warning, the rest is chatter. */
   private static void logUplinkClosed(Throwable failure) {
     Status.Code code = Status.fromThrowable(failure).getCode();
     if (code == Status.Code.RESOURCE_EXHAUSTED) {
@@ -1053,25 +821,40 @@ public final class GrpcWorkerServer implements AutoCloseable {
     }
   }
 
-  private void downlink(TransportMethods.Empty ignored, StreamObserver<WireFrame> responseObserver) {
+  private void downlink(WireFrame subscribeFrame, StreamObserver<WireFrame> responseObserver) {
     ExecutorService drains = this.drainExecutor;
     if (drains == null || !accepting) {
-      // The server was closed (or is closing) while this stream was being established: there is no
-      // executor left to drain a backlog, and a session nobody can drain would hold a stream open
-      // forever.
       responseObserver.onError(SHUTTING_DOWN.asRuntimeException());
       return;
     }
 
+    WireCodec.SubscribeMessage subscribe;
+    try {
+      subscribe = WireCodec.decodeSubscribe(subscribeFrame);
+    } catch (IllegalArgumentException e) {
+      responseObserver.onError(Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asRuntimeException());
+      return;
+    }
+    if (subscribe.additive()) {
+      responseObserver.onError(
+        Status.INVALID_ARGUMENT.withDescription(
+          "Initial DOWNLINK TAG_SUBSCRIBE must not set additive flag"
+        ).asRuntimeException()
+      );
+      return;
+    }
+
     String tenant = Objects.requireNonNull(TransportMethods.PEER_APP_NAME.get(), "missing peer app name");
+    String instanceId = Objects.requireNonNull(TransportMethods.PEER_INSTANCE_ID.get(), "missing peer instance id");
     TenantEndpoint endpoint = Objects.requireNonNull(tenants.get(tenant), "unknown authenticated tenant");
-    String instanceId = TransportMethods.PEER_INSTANCE_ID.get();
     ServerCallStreamObserver<WireFrame> observer = (ServerCallStreamObserver<WireFrame>) responseObserver;
     Function<String, WireFrame> greetingSource = greeting;
+    Supplier<WireFrame> greetingSupplier = greetingSource == null ? null : () -> greetingSource.apply(tenant);
     SessionRegistry.Session session = endpoint.sessions.openIfAccepting(
       instanceId,
       observer,
-      greetingSource == null ? null : greetingSource.apply(tenant),
+      subscribe.subscription(),
+      greetingSupplier,
       tuning.outboundCapacity(),
       tuning.outboundQueueBytes(),
       drains,
@@ -1091,18 +874,23 @@ public final class GrpcWorkerServer implements AutoCloseable {
       return;
     }
 
-    log.debug("App session opened: app={}, instance={}", tenant, instanceId);
-    BiConsumer<String, FrameSender> hook = sessionOpened;
+    var openedSub = session.subscription();
+    log.debug(
+      "App session opened: app={}, group={}, instance={}, wildcard={}, prefixes={}",
+      tenant,
+      group,
+      instanceId,
+      openedSub.isWildcard(),
+      openedSub.prefixes().size()
+    );
+    BiConsumer<String, SessionTarget> hook = sessionOpened;
     if (hook != null) {
       try {
-        // Bound to this session alone: the hook pushes state one peer needs, and a broadcast
-        // would repeat it for every other instance on every connect.
-        hook.accept(tenant, endpoint.sessions.senderFor(session));
+        hook.accept(tenant, endpoint.sessions.targetFor(session));
       } catch (RuntimeException e) {
         log.warn("Session-open hook failed for app={}, instance={}", tenant, instanceId, e);
       }
     }
-    // The stream stays open until the client cancels; the session's cancel handler deregisters it.
   }
 
   /** Per-tenant credential policy pairing validated bearer tokens with mTLS client identity rules. */
@@ -1116,7 +904,6 @@ public final class GrpcWorkerServer implements AutoCloseable {
     }
   }
 
-  /** Per-tenant authentication tokens, client identity allowlist, and isolated fan-out session index. */
   private static final class TenantEndpoint {
 
     private final SessionRegistry sessions;
@@ -1127,11 +914,12 @@ public final class GrpcWorkerServer implements AutoCloseable {
       List<String> authTokens,
       List<String> allowedClientIdentities,
       int fanoutShards,
-      int maxBatchBytes
+      int maxBatchBytes,
+      long batchLingerMillis
     ) {
       this.acceptedTokens = new AtomicReference<>(encodeTokens(authTokens));
       this.allowedIdentities = new AtomicReference<>(ClientIdentityMatcher.compile(allowedClientIdentities));
-      this.sessions = new SessionRegistry(fanoutShards, maxBatchBytes);
+      this.sessions = new SessionRegistry(fanoutShards, maxBatchBytes, batchLingerMillis);
     }
 
     private void updateAuthTokens(List<String> tokens) {
@@ -1167,14 +955,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
     }
   }
 
-  /**
-   * One registered uplink synchronizing all {@link ServerCallStreamObserver} operations.
-   *
-   * <p>A {@code ServerCallStreamObserver} is not thread-safe: {@link #closeUplinks()} may invoke
-   * {@code onError} on the shutdown thread concurrently with {@code request}, {@code onNext}, or
-   * {@code onCompleted} on the gRPC callback thread. Serializing every observer call on this handle
-   * outside {@link #uplinkLock} ensures at most one terminal signal and prevents concurrent access.
-   */
+  /** Serializes all {@link ServerCallStreamObserver} calls for one uplink outside {@link #uplinkLock}. */
   private static final class UplinkCall {
 
     private final ServerCallStreamObserver<TransportMethods.Ack> call;
@@ -1193,7 +974,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
       try {
         call.request(count);
       } catch (IllegalStateException ignored) {
-        // The peer cancelled or closed the call.
+        // Peer cancelled or closed the call.
       }
     }
 
@@ -1222,16 +1003,11 @@ public final class GrpcWorkerServer implements AutoCloseable {
       try {
         call.onError(SHUTTING_DOWN.asRuntimeException());
       } catch (RuntimeException ignored) {
-        // Already completed, or cancelled by its peer.
+        // Already completed or cancelled by its peer.
       }
     }
   }
 
-  /**
-   * The observer returned for a stream refused at admission on an already closing endpoint. Its call
-   * is ended before it is returned, so every callback arrives on a closed stream and none is
-   * expected to do any work.
-   */
   private static final class IgnoredUplink implements StreamObserver<WireFrame> {
 
     private static final IgnoredUplink INSTANCE = new IgnoredUplink();
@@ -1247,14 +1023,10 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   /**
-   * Rejects any RPC whose call metadata omits a non-blank tenant or instance id, names an unknown
-   * tenant, or fails that tenant's auth-token check in {@code startCall}, and binds both
-   * {@link TransportMethods#PEER_APP_NAME} and {@link TransportMethods#PEER_INSTANCE_ID}.
-   *
-   * <p>Gating {@code startCall} prevents a rejected peer from entering {@link #UPLINK_PREFETCH},
-   * opening a downlink session, or deframing a single message before seeing its refusal status.
+   * Validates tenant, pool group, instance id, bearer token, and optional mTLS leaf identity in
+   * {@code startCall} before granting prefetch or opening a downlink session.
    */
-  private record TenantGate(Map<String, TenantEndpoint> tenants) implements ServerInterceptor {
+  private record TenantGate(String expectedGroup, Map<String, TenantEndpoint> tenants) implements ServerInterceptor {
     @Override
     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
       ServerCall<ReqT, RespT> call,
@@ -1262,10 +1034,17 @@ public final class GrpcWorkerServer implements AutoCloseable {
       ServerCallHandler<ReqT, RespT> next
     ) {
       String tenant = headers.get(TransportMethods.APP_NAME);
+      String group = headers.get(TransportMethods.GROUP);
       String instance = headers.get(TransportMethods.INSTANCE_ID);
       Status refusal;
-      if (tenant == null || tenant.isBlank() || instance == null || instance.isBlank()) {
-        refusal = Status.INVALID_ARGUMENT.withDescription("appName and instanceId must not be blank");
+      if (
+        tenant == null || tenant.isBlank() || group == null || group.isBlank() || instance == null || instance.isBlank()
+      ) {
+        refusal = Status.INVALID_ARGUMENT.withDescription("appName, group, and instanceId must not be blank");
+      } else if (!expectedGroup.equals(group)) {
+        refusal = Status.PERMISSION_DENIED.withDescription(
+          "this Worker serves group '" + expectedGroup + "', not '" + group + "'"
+        );
       } else {
         TenantEndpoint endpoint = tenants.get(tenant);
         if (endpoint == null) {
@@ -1277,6 +1056,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
           if (refusal == null) {
             Context context = Context.current()
               .withValue(TransportMethods.PEER_APP_NAME, tenant)
+              .withValue(TransportMethods.PEER_GROUP, group)
               .withValue(TransportMethods.PEER_INSTANCE_ID, instance);
             return Contexts.interceptCall(context, call, headers, next);
           }

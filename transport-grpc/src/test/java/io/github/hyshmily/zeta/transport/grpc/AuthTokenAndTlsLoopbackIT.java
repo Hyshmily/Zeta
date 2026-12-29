@@ -22,11 +22,13 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLoopbackTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.app.GrpcTransport;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import java.nio.file.Path;
 import java.util.List;
@@ -51,7 +53,8 @@ class AuthTokenAndTlsLoopbackIT {
     30_000L,
     10_000L,
     true,
-    7_500L
+    7_500L,
+    0L
   );
 
   @Test
@@ -60,9 +63,21 @@ class AuthTokenAndTlsLoopbackIT {
     TransportProperties.Tls clientTls = tls(true, "", "", "ca.pem");
     AtomicInteger reports = new AtomicInteger();
     CountDownLatch greeted = new CountDownLatch(1);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of("shared-secret"), serverTls)) {
-      server.on(WireFrame.Tag.REPORT, frame -> reports.incrementAndGet());
-      server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of("shared-secret"),
+          serverTls,
+          null
+        )
+      )
+    ) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> reports.incrementAndGet());
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
       server.start();
 
       try (
@@ -70,7 +85,9 @@ class AuthTokenAndTlsLoopbackIT {
           "localhost",
           server.port(),
           "order",
+          ZetaAppProperties.DEFAULT_GROUP,
           "app-1",
+          PrefixSubscription.WILDCARD,
           frame -> greeted.countDown(),
           TUNING,
           null,
@@ -104,9 +121,21 @@ class AuthTokenAndTlsLoopbackIT {
     serverLogger.addAppender(appender);
     clientLogger.setAdditive(false);
     serverLogger.setAdditive(false);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of("token-b"), null)) {
-      server.on(WireFrame.Tag.REPORT, frame -> reports.incrementAndGet());
-      server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of("token-b"),
+          null,
+          null
+        )
+      )
+    ) {
+      server.on(WireFrame.Tag.REPORT, (tenant, frame) -> reports.incrementAndGet());
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
       server.start();
 
       try (
@@ -114,7 +143,9 @@ class AuthTokenAndTlsLoopbackIT {
           "localhost",
           server.port(),
           "order",
+          ZetaAppProperties.DEFAULT_GROUP,
           "app-1",
+          PrefixSubscription.WILDCARD,
           frame -> greeted.countDown(),
           TUNING,
           null,
@@ -146,15 +177,39 @@ class AuthTokenAndTlsLoopbackIT {
   @Test
   void mutualTlsConnectsWithClientCertAndRejectsWorkerMissingKeyPair() throws Exception {
     TransportProperties.Tls incomplete = tls(true, "", "", "ca.pem");
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, "order", List.of(), incomplete))
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of(),
+          incomplete,
+          null
+        )
+      )
+    )
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("cert-chain");
 
     TransportProperties.Tls serverMtls = tls(true, "server-cert.pem", "server-key.pem", "ca.pem");
     TransportProperties.Tls clientMtls = tls(true, "client-cert.pem", "client-key.pem", "ca.pem");
     CountDownLatch greeted = new CountDownLatch(1);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, "order", List.of(), serverMtls)) {
-      server.onSessionOpened(() -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        GrpcWorkerServer.Config.singleTenant(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          "order",
+          List.of(),
+          serverMtls,
+          null
+        )
+      )
+    ) {
+      server.onSessionOpened(tenant -> new WireFrame(new byte[] { WireFrame.TAG_HEARTBEAT, 1 }), null);
       server.start();
 
       try (
@@ -162,7 +217,9 @@ class AuthTokenAndTlsLoopbackIT {
           "localhost",
           server.port(),
           "order",
+          ZetaAppProperties.DEFAULT_GROUP,
           "app-1",
+          PrefixSubscription.WILDCARD,
           frame -> greeted.countDown(),
           TUNING,
           null,
@@ -184,7 +241,22 @@ class AuthTokenAndTlsLoopbackIT {
       "alpha",
       new GrpcWorkerServer.TenantAccess(List.of(), List.of("cn:zeta-test-app"))
     );
-    assertThatThrownBy(() -> new GrpcWorkerServer(0, TUNING, oneWayTls, null, singlePolicy))
+    assertThatThrownBy(() ->
+      new GrpcWorkerServer(
+        new GrpcWorkerServer.Config(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          oneWayTls,
+          null,
+          singlePolicy,
+          null,
+          null,
+          null,
+          null
+        )
+      )
+    )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("requires mTLS");
 
@@ -208,7 +280,22 @@ class AuthTokenAndTlsLoopbackIT {
     clientLogger.addAppender(clientAppender);
     serverLogger.setAdditive(false);
     clientLogger.setAdditive(false);
-    try (GrpcWorkerServer server = new GrpcWorkerServer(0, TUNING, serverMtls, null, tenants)) {
+    try (
+      GrpcWorkerServer server = new GrpcWorkerServer(
+        new GrpcWorkerServer.Config(
+          0,
+          ZetaAppProperties.DEFAULT_GROUP,
+          TUNING,
+          serverMtls,
+          null,
+          tenants,
+          null,
+          null,
+          null,
+          null
+        )
+      )
+    ) {
       AtomicInteger alphaReports = new AtomicInteger();
       AtomicInteger betaReports = new AtomicInteger();
       CountDownLatch alphaGreeted = new CountDownLatch(1);
@@ -229,7 +316,9 @@ class AuthTokenAndTlsLoopbackIT {
           "localhost",
           server.port(),
           "alpha",
+          ZetaAppProperties.DEFAULT_GROUP,
           "alpha-1",
+          PrefixSubscription.WILDCARD,
           frame -> alphaGreeted.countDown(),
           TUNING,
           null,
@@ -241,7 +330,9 @@ class AuthTokenAndTlsLoopbackIT {
           "localhost",
           server.port(),
           "beta",
+          ZetaAppProperties.DEFAULT_GROUP,
           "beta-1",
+          PrefixSubscription.WILDCARD,
           frame -> betaGreeted.countDown(),
           TUNING,
           null,

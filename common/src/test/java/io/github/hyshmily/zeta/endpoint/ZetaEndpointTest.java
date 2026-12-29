@@ -40,13 +40,14 @@ import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.Item;
 import io.github.hyshmily.zeta.hotkeydetector.heavykeeper.TopK;
 import io.github.hyshmily.zeta.policy.DefaultKeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.KeyPolicyStore;
+import io.github.hyshmily.zeta.policy.SubscriptionMode;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.scheduler.KeepWarm;
 import io.github.hyshmily.zeta.sharding.ConsistentHashRing;
 import io.github.hyshmily.zeta.sharding.HealthView;
-import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.TimeSource;
 import java.time.Duration;
@@ -70,7 +71,6 @@ class ZetaEndpointTest {
   private AccessCounter accessCounter;
   private KeyReporter keyReporter;
   private WorkerListener workerListener;
-  private SyncReceiver syncReceiver;
   private HeatDirectory heatDirectory;
   private KeyPolicyStore policyStore;
   private KeepWarm keepWarm;
@@ -88,7 +88,6 @@ class ZetaEndpointTest {
     accessCounter = mock(AccessCounter.class);
     keyReporter = mock(KeyReporter.class);
     workerListener = mock(WorkerListener.class);
-    syncReceiver = mock(SyncReceiver.class);
     heatDirectory = new HeatDirectory(64, 60_000L, Runnable::run, healthView, ring);
     policyStore = new KeyPolicyStore(cacheProps, new ZetaWarmProperties());
     DefaultKeyPolicyRegistry.create(policyStore).pattern("users:*", rule ->
@@ -114,8 +113,11 @@ class ZetaEndpointTest {
   }
 
   private ZetaEndpoint fullEndpoint(KeyRedactor redactor) {
+    SubscriptionTracker tracker = new SubscriptionTracker(SubscriptionMode.AUTO, List.of(), redactor);
+    tracker.resolve(Set.of(), Set.of("orders:"), Set.of(), false, false, false, null);
     return ZetaEndpoint.builder()
       .appName("orders")
+      .group("payments")
       .identity(NodeIdentity.resolve("inst-1", 7))
       .keyRedactor(redactor)
       .hotKeyDetector(hotKeyDetector)
@@ -123,7 +125,7 @@ class ZetaEndpointTest {
       .accessCounter(accessCounter)
       .hotKeyReporter(keyReporter)
       .workerListener(workerListener)
-      .syncReceiver(syncReceiver)
+      .subscriptionTracker(tracker)
       .heatDirectory(heatDirectory)
       .policyStore(policyStore)
       .keepWarm(keepWarm)
@@ -150,8 +152,6 @@ class ZetaEndpointTest {
     for (int i = 0; i < 4; i++) {
       heatDirectory.grant(new WorkerDecision("hot:" + i, DecisionStamp.hot(i + 1L, "w1", 2L), i + 1L));
     }
-    when(syncReceiver.foreignAppDrops()).thenReturn(2L);
-    when(workerListener.foreignAppDrops()).thenReturn(6L);
     when(workerListener.coolDispatchRejections()).thenReturn(1L);
     when(healthView.getLastAnyHeartbeatTime()).thenReturn(0L);
 
@@ -159,6 +159,7 @@ class ZetaEndpointTest {
 
     assertThat(info)
       .containsEntry("appName", "orders")
+      .containsEntry("group", "payments")
       .containsEntry("instanceId", "inst-1")
       .containsEntry("nodeId", 7L);
     assertThat(info).doesNotContainKey("jvmId");
@@ -195,8 +196,23 @@ class ZetaEndpointTest {
       .containsEntry("warmingNodes", List.of("w2"))
       .containsEntry("msSinceLastAnyHeartbeat", -1L)
       .containsEntry("leases", 4)
-      .containsEntry("foreignAppDrops", 8L)
-      .containsEntry("coolDispatchRejections", 1L);
+      .containsEntry("coolDispatchRejections", 1L)
+      .doesNotContainKey("foreignAppDrops");
+    assertThat((Map<String, Object>) cluster.get("subscription"))
+      .containsEntry("mode", "AUTO")
+      .containsEntry("wildcard", false)
+      .containsEntry("prefixes", List.of("orders:"))
+      .containsEntry("escalated", false);
+
+    Map<String, Object> redactedCluster = (Map<String, Object>) fullEndpoint(KeyRedactor.of(false))
+      .info(null)
+      .get("cluster");
+    List<String> redactedPrefixes = (List<String>) ((Map<String, Object>) redactedCluster.get("subscription")).get(
+      "prefixes"
+    );
+    assertThat(redactedPrefixes)
+      .singleElement()
+      .satisfies(prefix -> assertThat(prefix).startsWith("k#").doesNotContain("orders:"));
   }
 
   @Test

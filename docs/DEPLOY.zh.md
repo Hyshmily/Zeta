@@ -30,7 +30,7 @@
 - **身份与 Epoch 持久化**：
   - `zeta.worker.node-id` 解析顺序：显式属性 → `INSTANCE_ID` → 非临时 `HOSTNAME` → 随机 `worker-<uuid8>`。
   - 在 `/var/lib/zeta` 挂载持久卷，保证 NTP 时钟回拨或毫秒内重启时 `epoch` 严格单调递增。
-  - 将 `ZETA_APP_NAME`（或 `zeta.app-name`）设为与所有 App 实例完全一致的值；保留 `"default"` 会在启动时打印 WARN。若需在单 Worker 单 gRPC 端口上托管多个租户，保持顶层 `zeta.app-name: default` 并配置 `zeta.worker.tenants.<appName>`（见 [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)）。
+  - 将 `ZETA_APP_NAME`（或 `zeta.app-name`）设为与所有 App 实例完全一致的值；保留 `"default"` 会在启动时打印 WARN。通过 `ZETA_GROUP`（或 `zeta.group`，默认 `"default"`）按业务或命名空间拆分物理 Worker 池（与 `zeta.app-name` 租户隔离正交）。若需在单池单 Worker 单 gRPC 端口上托管多个租户，保持顶层 `zeta.app-name: default` 并配置 `zeta.worker.tenants.<appName>`（见 [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)）。
 
 ---
 
@@ -42,6 +42,7 @@
 docker run -d --name zeta-worker \
   -p 9090:9090 \
   -e ZETA_APP_NAME=order-service \
+  -e ZETA_GROUP=default \
   -e ZETA_WORKER_NODE_ID=worker-1 \
   -v zeta_worker_epoch:/var/lib/zeta \
   ghcr.io/hyshmily/zeta-worker:2.0.0
@@ -133,6 +134,21 @@ zeta:
 helm install zeta-worker deploy/helm/zeta-worker -n orders --set appName=order-service
 kubectl -n monitoring apply -f deploy/observability/prometheus-alerts.yaml
 ```
+
+### 按业务/命名空间拆分 Worker 池（`zeta.group` / `ZETA_GROUP`）
+
+每个 Worker 池服务独立的 `zeta.group`（默认 `"default"`），在限制单池连接数 `N` 与事件速率 `M` 的同时保持池内同 Key 唯一 Worker 一致性哈希收敛，并与 `zeta.app-name` / `zeta.worker.tenants` 租户隔离正交。握手校验（`x-zeta-group-bin`）在 App 误连其他池时以 `PERMISSION_DENIED` 快速失败：
+
+```bash
+# 通过 Helm 部署独立的 orders 池（接入 App 同步设置 zeta.group: orders）
+helm install zeta-worker-orders deploy/helm/zeta-worker -n orders \
+  --set appName=order-service --set group=orders
+
+# 原生清单覆盖池分组
+kubectl -n orders set env statefulset/zeta-worker ZETA_GROUP=orders
+```
+
+App 通过 `dns://zeta-worker-orders`、静态列表或 `discovery://zeta-worker?group=orders&group-meta=zeta.group` 指向对应池（`zeta.group` 为 `"default"` 时匹配缺失或 `"default"` 的 `group-meta`；非 `"default"` 时要求严格精确匹配）。
 
 ---
 
@@ -324,7 +340,7 @@ zeta:
 若不想构建自定义 JAR，可直接运行官方镜像 `ghcr.io/hyshmily/zeta-worker:2.0.0`，通过 Consul Agent、Kubernetes-to-Nacos 同步控制器（如 `nacos-sync`）或注册 Sidecar 从进程外完成注册：
 
 - **地址与端口**：Worker Pod/宿主机 IP 与 gRPC 流端口 `9090`。
-- **元数据**：`"zeta.grpc.port": "9090"`（与 App 侧 `port-meta` 参数保持一致）。
+- **元数据**：`"zeta.grpc.port": "9090"`（与 App 侧 `port-meta` 参数保持一致），拆池时可选配 `"zeta.group": "<pool>"`（与 `group-meta` 默认键 `zeta.group` 对应）。
 - **就绪探针**：HTTP GET `:8080/actuator/health/readiness`（`WorkerGracefulShutdown` 停机阶段自动切为 `REFUSING_TRAFFIC`）。
 
 ### 4.3 App 侧服务发现（`discovery://` 与自定义 `WorkerDiscovery`）
@@ -338,7 +354,7 @@ zeta:
     - "discovery://zeta-worker?port-meta=zeta.grpc.port&default-port=9090"
 ```
 
-`DiscoveryClientWorkerDiscovery` 读取 `port-meta` 元数据键（默认 `zeta.grpc.port`，缺失时回退 `default-port=9090`），自动监听 Spring Cloud `HeartbeatEvent` 与 `InstanceRegisteredEvent` 触发推送刷新，并保留 `zeta.transport.discovery-refresh`（默认 `30s`）作为轮询兜底。空列表或查询异常不会断开已有活跃连接。
+`DiscoveryClientWorkerDiscovery` 读取 `port-meta` 元数据键（默认 `zeta.grpc.port`，缺失时回退 `default-port=9090`）与可选 `group` / `group-meta` 过滤条件（默认 `zeta.group`，与 `AppProperties.getGroup()` 一致），自动监听 Spring Cloud `HeartbeatEvent` 与 `InstanceRegisteredEvent` 触发推送刷新，并保留 `zeta.transport.discovery-refresh`（默认 `30s`）作为轮询兜底。空列表或查询异常不会断开已有活跃连接。
 
 **自定义 `WorkerDiscovery` SPI（非 Spring Cloud 场景）**：接入原生 Nacos `NamingService`、Consul 客户端或 Kubernetes EndpointSlice Watch 时，注册 `@Bean WorkerDiscovery`（完整契约见 [EXTENSIONS §6](EXTENSIONS.zh.md#6-自定义-worker-服务发现workerdiscovery-spi)）即可自动激活集群模式，无需配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）：
 

@@ -20,24 +20,21 @@ import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
 
 /**
- * The resolved stream tuning both ends of a connection need: frame limits, the two per-session
- * outbound bounds, the HTTP/2 flow-control window and the keep-alive cadence.
+ * Resolved stream tuning shared by both ends of a connection: frame cap, per-session outbound
+ * bounds, HTTP/2 flow-control window, keep-alive cadence, and Worker downlink micro-batch linger.
  *
- * <p>Keep-alive is deliberately one value rather than a client interval plus a server permit. The
- * server rejects pings that arrive sooner than its permit, and a client's ping interval is measured
- * from its last read, which precedes the server's receipt — equal values would trip the limiter on
- * ordinary clock skew. {@link #permitKeepAliveMillis()} is therefore derived below
- * {@link #keepAliveMillis()} by a fixed margin, leaving room for that offset while still refusing a
- * peer that pings far faster than this deployment declares.
+ * <p>{@link #permitKeepAliveMillis()} stays strictly below {@link #keepAliveMillis()} so ordinary
+ * clock skew between client read time and server receipt never trips {@code too_many_pings}.
  *
- * @param maxInboundMessageBytes the largest frame either end accepts
+ * @param maxInboundMessageBytes largest frame either end accepts
  * @param outboundCapacity       frames a Worker session may queue in each of its control and sync queues
  * @param outboundQueueBytes     payload bytes a Worker session may queue in its sync queue
- * @param flowControlWindowBytes per-stream HTTP/2 window; bounds bytes buffered before delivery
+ * @param flowControlWindowBytes per-stream HTTP/2 window bounding bytes buffered before delivery
  * @param keepAliveMillis        interval between keep-alive pings on an idle connection
- * @param keepAliveTimeoutMillis how long a ping may stay unanswered before the connection is closed
+ * @param keepAliveTimeoutMillis how long a ping may stay unanswered before tearing down the connection
  * @param keepAliveWithoutCalls  whether pings are sent while no call is active
- * @param permitKeepAliveMillis  the fastest ping interval the server accepts from a client
+ * @param permitKeepAliveMillis  fastest ping interval the server accepts from a client
+ * @param batchLingerMillis      Worker downlink coalesce linger in milliseconds ({@code 0} disables linger)
  */
 @Internal
 public record TransportTuning(
@@ -48,23 +45,17 @@ public record TransportTuning(
   long keepAliveMillis,
   long keepAliveTimeoutMillis,
   boolean keepAliveWithoutCalls,
-  long permitKeepAliveMillis
+  long permitKeepAliveMillis,
+  long batchLingerMillis
 ) {
-  /** Divisor of the margin the server leaves below the client's ping interval. */
+  private static final long MAX_PERMIT_KEEP_ALIVE_MS = 7_500L;
+  private static final long MAX_BATCH_LINGER_MS = 100L;
   private static final long PERMIT_DENOMINATOR = 4L;
 
   /**
-   * Ceiling on the Worker's keep-alive permit interval so a peer running the minimum 10 s
-   * keep-alive is never rejected with {@code GOAWAY too_many_pings} during rolling upgrades.
-   */
-  private static final long MAX_PERMIT_KEEP_ALIVE_MS = 7_500L;
-
-  /**
-   * Validates the record's invariants for direct constructions, mirroring the property bounds so a
-   * hand-built tuning cannot configure a server grpc-netty clamps differently from what it says.
+   * Validates record invariants for direct construction.
    *
-   * @throws IllegalArgumentException when a value is outside its supported range or the permit
-   *                                  reaches the ping interval
+   * @throws IllegalArgumentException when a value lies outside its supported range
    */
   public TransportTuning {
     if (maxInboundMessageBytes < 1024 || maxInboundMessageBytes > WireFrame.MAX_FRAME_BYTES) {
@@ -95,10 +86,15 @@ public record TransportTuning(
           keepAliveMillis
       );
     }
+    if (batchLingerMillis < 0L || batchLingerMillis > MAX_BATCH_LINGER_MS) {
+      throw new IllegalArgumentException(
+        "batchLingerMillis must be in [0, " + MAX_BATCH_LINGER_MS + "], got " + batchLingerMillis
+      );
+    }
   }
 
   /**
-   * Resolves the tuning a deployment configured.
+   * Resolves stream tuning from bound {@code zeta.transport} properties.
    *
    * @param properties the bound {@code zeta.transport} block
    * @return the resolved tuning
@@ -114,7 +110,8 @@ public record TransportTuning(
       keepAlive,
       properties.keepAliveTimeoutMillis(),
       true,
-      Math.min(MAX_PERMIT_KEEP_ALIVE_MS, derivedPermit)
+      Math.min(MAX_PERMIT_KEEP_ALIVE_MS, derivedPermit),
+      properties.batchLingerMillis()
     );
   }
 }

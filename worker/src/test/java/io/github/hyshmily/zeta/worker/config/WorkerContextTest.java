@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.reporting.KeyReporter;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.transport.FrameSender;
@@ -131,7 +132,7 @@ class WorkerContextTest {
     properties.setEpochFile(tempDir.resolve("epoch-worker-a").toString());
     WorkerAutoConfiguration config = new WorkerAutoConfiguration(properties);
 
-    WorkerIdentity identity = config.workerIdentity();
+    WorkerIdentity identity = config.workerIdentity(new ZetaAppProperties());
     assertThat(identity.nodeId()).isEqualTo("worker-a");
   }
 

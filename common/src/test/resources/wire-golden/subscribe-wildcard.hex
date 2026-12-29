@@ -1,0 +1,4 @@
+# WireCodec golden vector: subscribe-wildcard (positive, v9)
+# tag: 7 (TAG_SUBSCRIBE), flags: 0x01 (WILDCARD), count: 0
+
+07 01 00

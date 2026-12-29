@@ -53,6 +53,7 @@ import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
 import io.github.hyshmily.zeta.testkit.ZetaFixture;
 import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.util.NodeIdentity;
 import io.github.hyshmily.zeta.util.clock.StampClock;
@@ -115,6 +116,22 @@ class ZetaAutoConfigurationTest {
   private final ApplicationContextRunner runner = new ApplicationContextRunner()
     .withPropertyValues("zeta.detector.top-k=200")
     .withConfiguration(AutoConfigurations.of(ZetaRuntimeAutoConfiguration.class, ZetaAutoConfiguration.class));
+
+  @Test
+  void subscriptionTrackerActivatesOnlyWhenAClusterPlaneIsActive() {
+    new ApplicationContextRunner()
+      .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
+      .run(ctx -> assertThat(ctx).doesNotHaveBean(SubscriptionTracker.class));
+
+    new ApplicationContextRunner()
+      .withPropertyValues("zeta.workers[0]=worker-1:9090", "zeta.cluster.subscriptions[0]=orders:")
+      .withConfiguration(AutoConfigurations.of(ALL_AUTO_CONFIGS))
+      .run(ctx -> {
+        assertThat(ctx).hasSingleBean(SubscriptionTracker.class);
+        SubscriptionTracker tracker = ctx.getBean(SubscriptionTracker.class);
+        assertThat(tracker.current().prefixes()).containsExactly("orders:");
+      });
+  }
 
   @Test
   void allBeansAreCreatedByDefaultAndConditionReportMatches() {
@@ -503,7 +520,7 @@ class ZetaAutoConfigurationTest {
         assertThat(heatView.isClusterHealthy()).isFalse();
         assertThat(heatView.aliveWorkers()).isZero();
 
-        healthView.onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L, null));
+        healthView.onHeartbeat(new WorkerHeartbeatMessage(1L, "worker-1", 1L));
 
         assertThat(heatView.isClusterHealthy()).isTrue();
         assertThat(heatView.aliveWorkers()).isEqualTo(1);

@@ -24,12 +24,13 @@ import io.github.hyshmily.zeta.sharding.HealthView;
 import io.github.hyshmily.zeta.sync.local.SyncReceiver;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.sync.worker.WorkerListener;
-import io.github.hyshmily.zeta.transport.AppIsolationFilter;
 import io.github.hyshmily.zeta.transport.ReportSink;
+import io.github.hyshmily.zeta.transport.SubscriptionTracker;
 import io.github.hyshmily.zeta.transport.SyncSink;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.WorkerDiscovery;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
@@ -56,12 +57,9 @@ import org.springframework.context.annotation.ConfigurationCondition;
 import org.springframework.core.type.AnnotatedTypeMetadata;
 
 /**
- * App-side gRPC stream transport: one connection per discovered Worker, outbound report and sync
- * sinks, and the downlink dispatcher feeding heat leases, health view, and routing ring.
- *
- * <p>Ordered after {@link ZetaRuntimeAutoConfiguration} and before
- * {@link ZetaClusterAutoConfiguration} so sinks are registered before cluster-plane bean conditions
- * run. Activation delegates to {@link ZetaClusterProperties#isAnyClusterPlaneActive}.
+ * App-side gRPC stream transport: one connection per discovered Worker in the configured pool
+ * group, outbound report and sync sinks, live subscription propagation, and the downlink
+ * dispatcher feeding heat leases, health view, and routing ring.
  */
 @Internal
 @AutoConfiguration(after = ZetaRuntimeAutoConfiguration.class, before = ZetaClusterAutoConfiguration.class)
@@ -70,6 +68,8 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
 @EnableConfigurationProperties(TransportProperties.class)
 @Slf4j
 public class ZetaGrpcTransportAutoConfiguration {
+
+  private static final String DISCOVERY_URI_SCHEME = "discovery://";
 
   /** Activates the App stream transport whenever any cluster plane is active or discovery exists. */
   static final class TransportActivationCondition implements ConfigurationCondition {
@@ -85,12 +85,10 @@ public class ZetaGrpcTransportAutoConfiguration {
     }
   }
 
-  private static final String DISCOVERY_URI_SCHEME = "discovery://";
-
-  /** Creates a discovery resolver from a {@code discovery://} URI without coupling the outer class to Spring Cloud. */
+  /** Creates a discovery resolver from a {@code discovery://} URI without coupling to Spring Cloud. */
   @FunctionalInterface
   interface DiscoveryClientFactory {
-    WorkerDiscovery create(String uri, int defaultPort);
+    WorkerDiscovery create(String uri, int defaultPort, String group);
   }
 
   /** Creates the default discovery resolver from {@code zeta.workers} unless overridden. */
@@ -102,28 +100,26 @@ public class ZetaGrpcTransportAutoConfiguration {
     ObjectProvider<DiscoveryClientFactory> discoveryClientFactories
   ) {
     int defaultPort = transport.getPort() > 0 ? transport.getPort() : TransportProperties.DEFAULT_PORT;
-    return resolveDiscovery(appProperties.getWorkers(), defaultPort, discoveryClientFactories::getIfAvailable);
+    return resolveDiscovery(
+      appProperties.getWorkers(),
+      defaultPort,
+      appProperties.getGroup(),
+      discoveryClientFactories::getIfAvailable
+    );
   }
 
-  /**
-   * Creates the downlink dispatcher that caches optional cluster-plane references once before
-   * streams open.
-   */
+  /** Creates the downlink dispatcher caching optional cluster-plane references before streams open. */
   @Bean
   DownlinkDispatcher grpcDownlinkDispatcher(
     ObjectProvider<WorkerListener> listeners,
     ObjectProvider<SyncReceiver> syncReceivers,
     ObjectProvider<HealthView> healthViews,
-    ObjectProvider<ConsistentHashRing> rings,
-    ZetaAppProperties appProperties
+    ObjectProvider<ConsistentHashRing> rings
   ) {
-    return new DownlinkDispatcher(listeners, syncReceivers, healthViews, rings, appProperties.getAppName());
+    return new DownlinkDispatcher(listeners, syncReceivers, healthViews, rings);
   }
 
-  /**
-   * Creates the link container without opening channels; {@link #grpcLinksBootstrap} starts it
-   * after singleton initialization completes.
-   */
+  /** Creates the link container without opening channels; {@link #grpcLinksBootstrap} starts it. */
   @Bean(destroyMethod = "close")
   @ConditionalOnMissingBean
   public GrpcAppLinks grpcAppLinks(
@@ -132,6 +128,7 @@ public class ZetaGrpcTransportAutoConfiguration {
     NodeIdentity identity,
     WorkerDiscovery discovery,
     DownlinkDispatcher downlink,
+    ObjectProvider<SubscriptionTracker> subscriptionTrackers,
     ObjectProvider<SslBundles> sslBundles
   ) {
     if (appProperties.isDefaultAppName()) {
@@ -141,11 +138,16 @@ public class ZetaGrpcTransportAutoConfiguration {
         ZetaAppProperties.DEFAULT_APP_NAME
       );
     }
+    SubscriptionTracker tracker = subscriptionTrackers.getIfAvailable();
+    Supplier<PrefixSubscription> subscriptionSupplier =
+      tracker != null ? tracker::current : () -> PrefixSubscription.WILDCARD;
     long refreshMillis = discovery.isDynamic() ? transport.discoveryRefreshMillis() : 0L;
     return GrpcAppLinks.create(
       appProperties.getAppName(),
+      appProperties.getGroup(),
       identity,
       discovery,
+      subscriptionSupplier,
       downlink,
       downlink::acceptHeartbeat,
       TransportTuning.of(transport),
@@ -158,12 +160,15 @@ public class ZetaGrpcTransportAutoConfiguration {
   }
 
   /**
-   * Resolves the dispatcher and starts links from {@link SmartLifecycle} so stream delivery begins
-   * after every {@code SmartInitializingSingleton} completes. On shutdown, only inbound delivery
-   * stops; outbound streams close during singleton destruction after flush callbacks run.
+   * Resolves the dispatcher, hooks runtime subscription widening, and opens Worker links after
+   * singleton initialization completes.
    */
   @Bean
-  public SmartLifecycle grpcLinksBootstrap(GrpcAppLinks links, DownlinkDispatcher downlink) {
+  public SmartLifecycle grpcLinksBootstrap(
+    GrpcAppLinks links,
+    DownlinkDispatcher downlink,
+    ObjectProvider<SubscriptionTracker> subscriptionTrackers
+  ) {
     return new SmartLifecycle() {
       private volatile boolean running;
 
@@ -173,6 +178,10 @@ public class ZetaGrpcTransportAutoConfiguration {
           return;
         }
         downlink.resolve();
+        SubscriptionTracker tracker = subscriptionTrackers.getIfAvailable();
+        if (tracker != null) {
+          tracker.setListener(links::updateSubscription);
+        }
         links.start();
         running = true;
       }
@@ -180,6 +189,10 @@ public class ZetaGrpcTransportAutoConfiguration {
       @Override
       public void stop() {
         running = false;
+        SubscriptionTracker tracker = subscriptionTrackers.getIfAvailable();
+        if (tracker != null) {
+          tracker.setListener(null);
+        }
         downlink.stopAccepting();
       }
 
@@ -195,15 +208,10 @@ public class ZetaGrpcTransportAutoConfiguration {
     };
   }
 
-  /**
-   * Parses {@code zeta.workers}: either static {@code host[:port]} entries, a single
-   * {@code dns://<service>[?port=<portName>]} URI, or a single
-   * {@code discovery://<serviceId>[?port-meta=<key>&default-port=<port>]} URI. Mixing shapes or
-   * repeating dynamic URIs fails startup.
-   */
   private static WorkerDiscovery resolveDiscovery(
     List<String> workers,
     int defaultPort,
+    String group,
     Supplier<@Nullable DiscoveryClientFactory> discoveryClientLookup
   ) {
     if (workers == null || workers.isEmpty()) {
@@ -246,7 +254,7 @@ public class ZetaGrpcTransportAutoConfiguration {
               "' requires org.springframework.cloud:spring-cloud-commons on the classpath and a DiscoveryClient bean."
           );
         }
-        return factory.create(dynamicEntry, defaultPort);
+        return factory.create(dynamicEntry, defaultPort, group);
       }
       return DnsWorkerDiscovery.fromUri(dynamicEntry, defaultPort);
     }
@@ -257,10 +265,7 @@ public class ZetaGrpcTransportAutoConfiguration {
     return value.regionMatches(true, 0, scheme, 0, scheme.length());
   }
 
-  /**
-   * Isolated Spring Cloud bridge loaded only when {@code DiscoveryClient} is present on the
-   * classpath, keeping the outer auto-configuration class free of Spring Cloud bytecode references.
-   */
+  /** Isolated Spring Cloud bridge loaded only when {@code DiscoveryClient} is on the classpath. */
   @Configuration(proxyBeanMethods = false)
   @ConditionalOnClass(name = "org.springframework.cloud.client.discovery.DiscoveryClient")
   static class SpringCloudDiscoveryConfiguration {
@@ -269,7 +274,7 @@ public class ZetaGrpcTransportAutoConfiguration {
     DiscoveryClientFactory zetaDiscoveryClientFactory(
       ObjectProvider<org.springframework.cloud.client.discovery.DiscoveryClient> clients
     ) {
-      return (uri, defaultPort) -> {
+      return (uri, defaultPort, group) -> {
         org.springframework.cloud.client.discovery.DiscoveryClient client = clients.getIfAvailable();
         if (client == null) {
           throw new IllegalStateException(
@@ -278,7 +283,7 @@ public class ZetaGrpcTransportAutoConfiguration {
               "' requires a Spring Cloud DiscoveryClient bean, but none is registered in the context."
           );
         }
-        return DiscoveryClientWorkerDiscovery.fromUri(uri, client, defaultPort);
+        return DiscoveryClientWorkerDiscovery.fromUri(uri, client, defaultPort, group);
       };
     }
 
@@ -320,7 +325,6 @@ public class ZetaGrpcTransportAutoConfiguration {
   /** Routes one downlink frame to the cluster plane that owns its tag. */
   static final class DownlinkDispatcher implements Consumer<WireFrame> {
 
-    private final AppIsolationFilter isolation;
     private final ObjectProvider<HealthView> healthViews;
     private final ObjectProvider<ConsistentHashRing> rings;
     private final ObjectProvider<WorkerListener> listeners;
@@ -336,17 +340,14 @@ public class ZetaGrpcTransportAutoConfiguration {
       ObjectProvider<WorkerListener> listeners,
       ObjectProvider<SyncReceiver> syncReceivers,
       ObjectProvider<HealthView> healthViews,
-      ObjectProvider<ConsistentHashRing> rings,
-      @Nullable String appName
+      ObjectProvider<ConsistentHashRing> rings
     ) {
       this.listeners = listeners;
       this.syncReceivers = syncReceivers;
       this.healthViews = healthViews;
       this.rings = rings;
-      this.isolation = new AppIsolationFilter(appName);
     }
 
-    /** Resolves optional cluster planes once before streams open. */
     void resolve() {
       workerListener = listeners.getIfAvailable();
       syncReceiver = syncReceivers.getIfAvailable();
@@ -354,12 +355,10 @@ public class ZetaGrpcTransportAutoConfiguration {
       ring = rings.getIfAvailable();
     }
 
-    /** Stops delivering downlink frames without closing outbound channels. */
     void stopAccepting() {
       accepting = false;
     }
 
-    /** Evicts a Worker dropped from discovery so health and routing shrink immediately. */
     void onWorkerRemoved(String nodeId) {
       HealthView view = healthView;
       if (view == null) {
@@ -369,13 +368,12 @@ public class ZetaGrpcTransportAutoConfiguration {
       rebuildRing(view);
     }
 
-    /** Records an already-decoded heartbeat without decoding its frame a second time. */
     void acceptHeartbeat(WorkerHeartbeatMessage heartbeat) {
       if (!accepting) {
         return;
       }
       HealthView view = healthView;
-      if (view == null || isolation.dropIfForeign(heartbeat.appName(), log, "worker heartbeat")) {
+      if (view == null) {
         return;
       }
       view.onHeartbeat(heartbeat);
@@ -410,9 +408,10 @@ public class ZetaGrpcTransportAutoConfiguration {
           if (healthView == null) {
             return;
           }
-          WorkerHeartbeatMessage heartbeat = WireCodec.decodeHeartbeat(frame);
-          if (heartbeat != null) {
-            acceptHeartbeat(heartbeat);
+          try {
+            acceptHeartbeat(WireCodec.decodeHeartbeat(frame));
+          } catch (IllegalArgumentException e) {
+            log.debug("Dropped malformed downlink heartbeat frame: {}", e.getMessage());
           }
         }
         default -> log.debug("Unhandled downlink wire frame tag {}", frame.tag());

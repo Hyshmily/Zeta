@@ -271,10 +271,8 @@ class ZetaReadWriteVerbsTest {
     zeta.invalidateAll(List.of("remote"), InvalidatePolicy.remoteOnly());
     fixture.drainTasks();
     assertThat(zeta.<String>peek("remote")).isEqualTo("keep");
-    WireCodec.BatchSync remote = (WireCodec.BatchSync) RecordingSyncSink.decode(fixture.syncSink().only());
-    assertThat(remote.entries())
-      .extracting(e -> e.key())
-      .containsExactly("remote");
+    WireCodec.SingleSync remote = (WireCodec.SingleSync) RecordingSyncSink.decode(fixture.syncSink().only());
+    assertThat(remote.event().key()).isEqualTo("remote");
   }
 
   @Test

@@ -383,13 +383,41 @@ case that re-stamps a sub-message. The frame is all-or-nothing — an out-of-ran
 entry, or bytes left over after the last entry reject the whole frame — so a truncated batch can
 never be applied halfway. Owner: `SyncEvent`, `WireCodec`, `SyncReceiver`.
 
+**Prefix-grouped sync batches, wildcard delimiter partitioning, and surrogate-/blank-safe `LCP` routing.**
+Wire `v9` adds `[routePrefix:nullableStr]` to `INVALIDATE_BATCH (5)` and `REFRESH_BATCH (6)`
+headers, set automatically to the exact **longest common prefix (LCP)** of the chunk (`null` →
+`RouteKind.ALL`). For any key `k` in chunk `B` with `L = LCP(B)` and subscriber prefix `S`,
+`k.startsWith(S)` implies either `L.startsWith(S)` or `S.startsWith(L)`, so two-way `sendPrefix(L)`
+has zero false negatives. Three concrete failures shaped this design:
+
+1. **Wildcard writer LCP collapse:** A `WILDCARD` gateway/BFF flushing mixed keys
+   `[orders:1, users:2, inv:3]` collapsed `LCP` to `""` (`RouteKind.ALL`), defeating prefix filtering
+   on all 500 domain pods. `CacheSyncPublisher` therefore partitions batches for both narrow and
+   wildcard writers: narrow writers group by `sub.matchedPrefix(key)`; wildcard writers extract
+   `delimiterPrefix(key)` up to the first `:` or `/` (capped at `MAX_PARTITION_GROUPS = 16`,
+   spilling overflow to the remainder group; zero-alloc fast path when all entries share group 0).
+2. **UTF-16 surrogate & blank LCP false negatives:** `ByteWriter` replaces lone surrogates with `'?'`,
+   so naive char-level `LCP("😀", "😁")` yielded lone high surrogate `"\uD83D"` → `"?"`, which is
+   not a prefix of `"😀"` (silent missed invalidation!). Whitespace `LCP("  a", "  b") = "  "` also
+   fails `CacheKeysPolicy.invalidCacheKey`. `WireCodec.computeLcp` strips any trailing high surrogate
+   and maps empty or blank LCPs to `null` (`RouteKind.ALL`); `decodeSync` rejects blank non-null
+   `routePrefix`.
+3. **Budget overshoot, 1-entry batch amplification, and truncated batch fan-out:**
+   `CacheSyncPublisher` reserves `ByteWriter.encodedNullableStringSize(chunkLcp)` incrementally in
+   `chunkFull` (`headerBytes = 30L + utf8(originInstance)` with no `appName`) so chunks never exceed
+   `SyncEntry.MAX_BATCH_BYTES`; 1-entry `INVALIDATE_BATCH` chunks collapse to single `INVALIDATE`
+   (`RouteKind.KEY`, matching `REFRESH` and avoiding duplicate key encoding); and
+   `WireCodec.peekSyncRoute` validates batch `count` (`1..MAX_BATCH_ENTRIES` and `<= remaining / 9`)
+   before fan-out so truncated frames never reach receivers.
+   Owner: `CacheSyncPublisher`, `WireCodec`, `ByteWriter`.
+
 **Both batch encodings share one codec path.** `WireCodec.encodeSyncBatch` and `decodeBatch` carry
 `SyncType.INVALIDATE` under wire code 5 and `SyncType.REFRESH` under
 `SYNC_WIRE_REFRESH_BATCH = 6`; the payload shape is identical (up to
 `SyncEntry.MAX_BATCH_ENTRIES = 1000` entries and `MAX_BATCH_BYTES = 128 KiB`, all-or-nothing,
-stamped with the highest entry version). `sync-refresh-batch.hex` is the golden vector for the
-refresh encoding, paired with `sync-invalidate-batch.hex` for invalidation. Owner: `WireCodec`,
-`SyncEntry`.
+stamped with the highest entry version, routed via `routePrefix` LCP). `sync-refresh-batch.hex` is
+the golden vector for the refresh encoding, paired with `sync-invalidate-batch.hex` for
+invalidation. Owner: `WireCodec`, `SyncEntry`.
 
 **Same-version priority is INVALIDATE > REFRESH, in arrival order too.** The publisher's
 `BroadcastClaim` treats an equal-version INVALIDATE as an upgrade over a REFRESH. The batch fold
@@ -577,22 +605,13 @@ re-checks `staleAgainstInvalidation` inside the same `asMap().compute`, so an ol
 loses the lock and is removed or observes the tombstone and is refused. Frames that declare no
 origin instance are still processed. Owner: `SyncReceiver.onFrame`.
 
-**Foreign-app isolation: session for the transport, field for the plane.** A decision and a
-heartbeat are broadcast only to the sessions of this Worker's single tenant — the endpoint refuses a
-`Hello` that names another one for the downlink and a foreign `app-name` header for the uplink, so
-the flat `instance -> session` index only ever holds sessions that served the same `app-name` — and
-a sync frame is forwarded by the receiving Worker to its own same-tenant sessions, excluding the
-sender's instance, so the stream never delivers another tenant's traffic. Under the shared broker
-the isolation was a routing key for decisions (`send.<appName>` on a direct exchange) and a header
-check for sync on the global `zeta.sync.exchange` fanout; the routing key went with the exchange.
-The plane keeps its own check even though the session already names the tenant: a Worker configured
-with the wrong `zeta.app-name` must not promote keys in another application's cache. Every frame
-carries the sender's application name, and the gate drops every frame whose name is not the local
-`zeta.app-name` — including a blank or absent one, which it reports as `<unlabelled>`, because a
-peer that omits the header would otherwise bypass isolation entirely. Only an instance that declares
-no `zeta.app-name` of its own disables the gate. Drops are counted and surfaced as
-`foreignAppDrops`/`lastForeignApp`; the drop is logged at DEBUG because a misconfigured app name
-silently discards all traffic while the process looks healthy. Owner: `AppIsolationFilter`,
+**Foreign-app and pool isolation lives at `startCall`, not per frame (`v9`).** `TenantGate`
+authenticates `x-zeta-app-name-bin` and `x-zeta-group-bin` (plus optional bearer token and mTLS
+client identity) once at `startCall` before prefetch or session open, so every `UPLINK` and
+`DOWNLINK` stream belongs exclusively to one tenant and Worker pool. Wire `v9` drops per-frame
+`appName`, `AppIsolationFilter`, `foreignAppDrops`, and `zeta.isolation.foreign.dropped`. A Worker
+relays each `TAG_SYNC` frame only to matching same-tenant sessions inside its own pool, excluding
+the origin instance when exact exclusion applies. Owner: `GrpcWorkerServer.TenantGate`,
 `SessionRegistry`, `SyncReceiver`, `WorkerListener`.
 
 **The REFRESH receiver does not share the read path's SingleFlight.** Peer `REFRESH` loads run on

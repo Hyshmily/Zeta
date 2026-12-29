@@ -39,19 +39,14 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 class WorkerHeartbeatProducerTest {
 
   @Test
-  void sendsTheIncarnationAndTheTenant() {
+  void sendsTheIncarnation() {
     RecordingMembershipSink sink = new RecordingMembershipSink();
-    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      sink,
-      new WorkerIdentity("worker-1", 7L),
-      "tenant-a"
-    );
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(sink, new WorkerIdentity("worker-1", 7L));
 
     producer.sendHeartbeat(WorkerState.ACTIVE);
 
     WorkerHeartbeatMessage message = sink.only();
     assertThat(message.epoch()).isEqualTo(7L);
-    assertThat(message.appName()).isEqualTo("tenant-a");
     assertThat(message.workerId()).isEqualTo("worker-1");
     assertThat(WireCodec.decodeHeartbeat(WireCodec.encodeHeartbeat(message)))
       .as("the heartbeat survives its frame unchanged")
@@ -60,17 +55,13 @@ class WorkerHeartbeatProducerTest {
 
   /**
    * The frame a session-open hook unicasts is the same frame the periodic broadcast sends. Its trace
-   * id differs by design — one is stamped per send — so the comparison is on the incarnation and the
-   * tenant, which is what the receiver records.
+   * id differs by design — one is stamped per send — so the comparison is on the incarnation, which
+   * is what the receiver records.
    */
   @Test
   void theUnicastFrameCarriesTheSameIncarnation() {
     RecordingMembershipSink sink = new RecordingMembershipSink();
-    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      sink,
-      new WorkerIdentity("worker-1", 7L),
-      "tenant-a"
-    );
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(sink, new WorkerIdentity("worker-1", 7L));
 
     WorkerHeartbeatMessage unicast = WireCodec.decodeHeartbeat(producer.heartbeatFrame(WorkerState.ACTIVE));
     producer.sendHeartbeat(WorkerState.ACTIVE);
@@ -79,7 +70,6 @@ class WorkerHeartbeatProducerTest {
     assertThat(unicast).isNotNull();
     assertThat(unicast.workerId()).isEqualTo(broadcast.workerId());
     assertThat(unicast.epoch()).isEqualTo(broadcast.epoch());
-    assertThat(unicast.appName()).isEqualTo(broadcast.appName());
   }
 
   /** A transport failure is fire-and-forget: it must not escape the scheduled task. */
@@ -91,11 +81,7 @@ class WorkerHeartbeatProducerTest {
         throw new RuntimeException("transport down");
       }
     });
-    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      sink,
-      new WorkerIdentity("worker-1", 7L),
-      "tenant-a"
-    );
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(sink, new WorkerIdentity("worker-1", 7L));
 
     producer.sendHeartbeat(WorkerState.ACTIVE);
     producer.sendHeartbeat(WorkerState.ACTIVE);
@@ -111,11 +97,7 @@ class WorkerHeartbeatProducerTest {
   @Test
   void sendsOneHeartbeatPerCall() {
     RecordingMembershipSink sink = new RecordingMembershipSink().receivers(0);
-    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(
-      sink,
-      new WorkerIdentity("worker-1", 7L),
-      "tenant-a"
-    );
+    WorkerHeartbeatProducer producer = new WorkerHeartbeatProducer(sink, new WorkerIdentity("worker-1", 7L));
 
     producer.sendHeartbeat(WorkerState.ACTIVE);
     producer.sendHeartbeat(WorkerState.ACTIVE);

@@ -141,9 +141,9 @@ class WorkerAutoConfigurationTest {
         assertThat(context).hasBean("zetaWorkerEndpoint");
         GrpcWorkerServer server = context.getBean(GrpcWorkerServer.class);
         assertThat(server.port()).isPositive();
-        assertThat(server.verifyAuthToken("tok-1")).isTrue();
-        assertThat(server.verifyAuthToken("tok-2")).isTrue();
-        assertThat(server.verifyAuthToken("tok-3")).isFalse();
+        assertThat(server.verifyAuthToken("order", "tok-1")).isTrue();
+        assertThat(server.verifyAuthToken("order", "tok-2")).isTrue();
+        assertThat(server.verifyAuthToken("order", "tok-3")).isFalse();
 
         WorkerProperties props = context.getBean(WorkerProperties.class);
         assertThat(props.getBroadcastRate().getHot()).isEqualTo(1_200);

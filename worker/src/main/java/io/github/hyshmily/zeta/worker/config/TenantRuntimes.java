@@ -355,7 +355,7 @@ public final class TenantRuntimes implements AutoCloseable {
     try {
       for (TenantPlan tenantPlan : plan.tenants()) {
         String tenant = tenantPlan.tenant();
-        FrameSender sender = customFrameSender != null ? customFrameSender : frame -> server.broadcast(tenant, frame);
+        FrameSender sender = customFrameSender != null ? customFrameSender : server.sessions(tenant);
         runtimes.put(
           tenant,
           TenantRuntime.create(

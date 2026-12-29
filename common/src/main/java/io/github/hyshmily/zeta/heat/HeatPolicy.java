@@ -63,6 +63,14 @@ package io.github.hyshmily.zeta.heat;
  * }</pre>
  */
 public interface HeatPolicy {
+  /** Shared default policy returned by {@link #defaults()}. */
+  HeatPolicy DEFAULT = new HeatPolicy() {};
+
+  /** Returns the shared default heat policy. */
+  static HeatPolicy defaults() {
+    return DEFAULT;
+  }
+
   /**
    * Called after a valid HOT lease is installed, on the ordered decision dispatcher thread.
    *

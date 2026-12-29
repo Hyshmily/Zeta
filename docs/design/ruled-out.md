@@ -399,8 +399,8 @@ HTTP/2 gives each direction of a stream its own flow-control window, so a report
 either way. What the split actually buys is that the two directions differ in kind: the uplink pulls
 a bounded number of messages, a memory bound, while the downlink queues under a per-session frame
 and byte budget and drops, a loss policy. Merging would also let one status code answer for two
-planes, where an uplink refusal on the metadata gate and a downlink refusal on `Hello` are currently
-distinguishable in the log. Owner: `TransportMethods`, `SessionRegistry`.
+planes, where an uplink refusal on the metadata gate and a downlink refusal on `TAG_SUBSCRIBE` /
+`TenantGate` metadata are distinguishable in the log. Owner: `TransportMethods`, `SessionRegistry`.
 
 **A typed header map as the wire contract.** Every frame carried a topic string plus a
 `Map<String,Object>` whose values were tagged (`VAL_STRING`, `VAL_LONG`, `VAL_FALSE`, …) so a plane
@@ -633,17 +633,54 @@ linked into the timer wheel. Merging would move the detector's add under the reg
 which is the one lock the design keeps out of the report path. Owner: `SlidingWindowDetector`,
 `HotKeyRegistry`.
 
-**Micro-batching decisions into one frame.** `DecisionDispatcher` sends one decision per
-`WorkerBroadcaster.send`, which encodes exactly one frame. Draining with `queue.drainTo(batch)` and
-aggregating a chunk into one frame
-would cut frames and syscalls by one to two orders of magnitude during a mass-heat event — and it
-would also break the unit the rest of the plane is built on: the per-decision result is what the
-dropped-decision counter and the supersede check key on, and the receiver's `DecisionStamp.version >=`
-guard is per key. A batch message would need per-entry results, a new wire type, and receiver-side
-per-entry ordering discipline — a protocol change to save syscalls on a thread that is idle between
-bursts. The bounded single drain thread is the cheaper bound. Revisit if a profile shows the send
-syscalls, not the decision pipeline, dominating a mass-heat burst. Owner: `DecisionDispatcher`,
-`WorkerBroadcaster`.
+**Per-frame `appName` and `AppIsolationFilter` (`v8` → `v9`).** _Reversed._ Previous `v8` shape:
+every `TAG_REPORT`, `TAG_SYNC`, `TAG_DECISION`, `TAG_HEARTBEAT`, and `TAG_HOT_SNAPSHOT` frame carried
+a nullable UTF-8 `appName` string, Workers checked `WireCodec.matchesSyncTenant` on sync relay, and
+Apps ran `AppIsolationFilter` on both `SyncReceiver` and `WorkerListener` (reporting
+`foreignAppDrops` and `zeta.isolation.foreign.dropped`). Concrete failure/waste: redundant bytes and
+string encoding/decoding on every frame even though `GrpcWorkerServer.TenantGate` already
+authenticates `x-zeta-app-name-bin` at `startCall`, plus a contract contradiction where Javadoc
+claimed unlabelled peers stayed decodable while `AppIsolationFilter` dropped them. In `v9`,
+`TenantGate.interceptCall` authenticates `x-zeta-app-name-bin`, `x-zeta-group-bin`, and
+`x-zeta-instance-id-bin` once at `startCall` before prefetch or session open, and per-frame
+`appName` / `AppIsolationFilter` / `foreignAppDrops` / `zeta.isolation.foreign.dropped` are removed.
+Owner: `GrpcWorkerServer.TenantGate`, `WireCodec`, `TransportMethods`.
+
+**Single-stage per-`SubscriptionBucket` fan-out (without permanent `DeliveryShard`s).** _Ruled out
+during Phase 1 design._ Draining directly from each `SubscriptionBucket` to `Session.offer()` keeps
+one `TAG_BATCH` encode per bucket, but P0 JFR (`#8`) measured `Session.write` at `~2.25–2.66 µs`
+per session per outer frame on the calling thread (`~350k–440k offer()/s` cap per core). With 2,000
+homogeneous pods (all `*` or all `["orders:"]`), one bucket thread leaves 15 fanout cores idle and
+regresses severely vs 16-shard fan-out; it also allowed a 3-way `moveSession` race and split
+`HotSnapshot` chunks across buckets. Replaced by the 2-stage `SubscriptionBucket -> DeliveryShard`
+pipeline with direct single-session `HotSnapshot` bypass. Owner: `SessionRegistry`.
+
+**Worker-side client subsetting in place of Worker pool splitting (`zeta.group`).** _Ruled out._
+Subsetting connections so each App talks to only `k < W` Workers inside one pool breaks Zeta's
+consistent-hash key convergence: different subsets route the same key to different Workers,
+splitting sliding windows and suppressing promotions (or requiring Workers to inter-relay like a
+broker). Splitting physical Worker pools via `zeta.group` (enforced fail-closed via
+`x-zeta-group-bin` at `startCall`) bounds both `N` connections and `M` event rate per pool while
+preserving full `N×M` unique-Worker key convergence inside each pool. Owner: `ZetaAppProperties`,
+`GrpcWorkerServer.TenantGate`, `DiscoveryClientWorkerDiscovery`.
+
+**Pure auto-derivation of `PrefixSubscription` from `KeyPolicyStore` alone.** _Ruled out._
+Deriving subscriptions solely from `KeyPolicyStore` silently subscribes pure programmatic
+`zeta.get("users:42", ...)`, foreground `@ZetaCached(key=...)`, `HeatListener`, and `SyncListener`
+Apps to `∅` (or misses ad-hoc keys alongside registered patterns), dropping HOT/COOL decisions and
+cross-node invalidations until hard TTL expiry. Replaced by `SubscriptionMode` (`AUTO` default with
+bounded static analysis, custom-listener wildcard safety, and durable `ClientResponseObserver`
+escalation; `STRICT`; `ALL`). Owner: `SubscriptionMode`, `SubscriptionTracker`, `GrpcTransport`.
+
+**Micro-batching decisions into one frame.** _Partially superseded at the transport layer._ Replacing
+`WorkerDecision` with a key-less decision-layer batch remains ruled out (the per-decision
+`DecisionStamp.version >=` guard, `DecisionDispatcher` accounting, and supersede checks stay per
+key). However, P0 real-socket profiling (`docs/design/transport-and-reporting.md`) showed `0ms`
+transport drain kept `AvgBatch` at `1.00–2.95` and saturated `~8.4–9.8` cores in
+`NettyServerStream$Sink.writeFrame` / `unpark` / `WEPoll.wakeup` (`ByteWriter` was only `1.76%`).
+Transport-level `TAG_BATCH` micro-batching inside `SubscriptionBucket` (`zeta.transport.batch-linger`,
+default `2ms`, bypassing heartbeat/snapshot/direct sends) captures batching gains while keeping the
+decision layer per-key. Owner: `SessionRegistry`, `TransportProperties`.
 
 **Repeating a COOL to improve its odds.** A chained COOL repeat (first repeat scheduled on send,
 each fired step scheduling the next, stopping when a newer decision supersedes the key) was the

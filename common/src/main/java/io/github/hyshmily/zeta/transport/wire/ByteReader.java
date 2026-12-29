@@ -25,10 +25,8 @@ import org.jspecify.annotations.Nullable;
 /**
  * A cursor over one frame's bytes, in the layout {@link ByteWriter} writes.
  *
- * <p>Reads are unchecked by design: a truncated frame runs past the array end and the resulting
- * {@link IndexOutOfBoundsException} drops the frame at the one transport guard. The single
- * structural check is a string's declared length, because that length also moves the cursor — a
- * negative or oversized value would silently misalign every field behind it instead of failing.
+ * <p>Every bounds, truncation, varint, and string-length violation throws
+ * {@link IllegalArgumentException}.
  */
 @Internal
 public final class ByteReader {
@@ -46,8 +44,12 @@ public final class ByteReader {
    *
    * @param buffer the frame bytes
    * @param offset the first byte to read
+   * @throws IllegalArgumentException when {@code offset} lies outside {@code [0, buffer.length]}
    */
   public ByteReader(byte[] buffer, int offset) {
+    if (offset < 0 || offset > buffer.length) {
+      throw new IllegalArgumentException("Invalid reader offset: " + offset);
+    }
     this.buffer = buffer;
     this.position = offset;
   }
@@ -61,12 +63,25 @@ public final class ByteReader {
     return buffer.length - position;
   }
 
+  /** Returns the current cursor offset inside the backing buffer. */
+  int position() {
+    return position;
+  }
+
+  /** Advances the cursor by {@code count} unread bytes. */
+  void skip(int count) {
+    require(count);
+    position += count;
+  }
+
   /**
    * Reads one byte.
    *
    * @return the byte, sign-extended
+   * @throws IllegalArgumentException when no unread byte remains
    */
   public byte readByte() {
+    require(1);
     return buffer[position++];
   }
 
@@ -74,8 +89,10 @@ public final class ByteReader {
    * Reads one eight-byte big-endian long.
    *
    * @return the value
+   * @throws IllegalArgumentException when fewer than eight bytes remain
    */
   public long readLong() {
+    require(Long.BYTES);
     long value = (long) BIG_ENDIAN_LONG.get(buffer, position);
     position += Long.BYTES;
     return value;
@@ -85,15 +102,19 @@ public final class ByteReader {
    * Reads one unsigned varint.
    *
    * @return the value
-   * @throws IllegalArgumentException when the encoding is longer than an int permits
+   * @throws IllegalArgumentException when the encoding is truncated or longer than an int permits
    */
   public int readVarInt() {
+    require(1);
     byte first = buffer[position++];
     if (first >= 0) {
       return first;
     }
     int result = first & 0x7F;
     for (int shift = 7; shift < Integer.SIZE; shift += 7) {
+      if (position >= buffer.length) {
+        throw new IllegalArgumentException("Truncated varint");
+      }
       byte next = buffer[position++];
       // The fifth group carries only four payload bits: anything above them would be shifted out of
       // the int and silently truncate the value.
@@ -112,15 +133,19 @@ public final class ByteReader {
    * Reads one unsigned varlong.
    *
    * @return the value
-   * @throws IllegalArgumentException when the encoding is longer than a long permits
+   * @throws IllegalArgumentException when the encoding is truncated or longer than a long permits
    */
   public long readVarLong() {
+    require(1);
     byte first = buffer[position++];
     if (first >= 0) {
       return first;
     }
     long result = first & 0x7FL;
     for (int shift = 7; shift < Long.SIZE; shift += 7) {
+      if (position >= buffer.length) {
+        throw new IllegalArgumentException("Truncated varlong");
+      }
       byte next = buffer[position++];
       // The tenth group carries a single payload bit: the rest would shift past bit 63 and be lost.
       if (shift == 63 && (next & 0xFE) != 0) {
@@ -158,6 +183,12 @@ public final class ByteReader {
       throw new IllegalArgumentException("Malformed nullable string length: " + encoded);
     }
     return encoded == 0 ? null : readStringBytes(encoded - 1);
+  }
+
+  private void require(int count) {
+    if (count < 0 || position > buffer.length - count) {
+      throw new IllegalArgumentException("Truncated wire frame");
+    }
   }
 
   private String readStringBytes(int length) {
