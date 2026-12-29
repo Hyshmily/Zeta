@@ -115,6 +115,12 @@ public class WorkerProperties {
   @NotNull
   private Duration shutdownDrainDelay = Duration.ZERO;
 
+  /**
+   * Join warm-up duration before promoting keys or sending {@code ACTIVE} heartbeats. {@code null}
+   * defaults to {@code 2 × effective window}; {@code 0s} disables warm-up.
+   */
+  private @Nullable Duration warmupDuration;
+
   /** Sustained per-lane decision broadcast rates in decisions per second. */
   @Valid
   @NotNull
@@ -161,10 +167,17 @@ public class WorkerProperties {
     return shutdownDrainDelay != null && !shutdownDrainDelay.isNegative() && isAtLeast(shutdownDrainDelay, 0L);
   }
 
+  /** Validates {@link #warmupDuration} is unset, {@code 0}, or positive and fits in milliseconds. */
+  @JsonIgnore
+  @AssertTrue(message = "zeta.worker.warmup-duration must be >= 0")
+  public boolean isWarmupDurationValid() {
+    return warmupDuration == null || (!warmupDuration.isNegative() && isAtLeast(warmupDuration, 0L));
+  }
+
   /** Validates tenant keys match {@code ^[A-Za-z0-9_-]+$}, specs are non-null, and overrides are valid. */
   @JsonIgnore
   @AssertTrue(
-    message = "zeta.worker.tenants keys must match ^[A-Za-z0-9_-]+$, entries must be non-null, tenant window must be >= 100ms, tenant auth-tokens must contain no null/blank entries, and tenant allowed-client-identities must use valid identity patterns"
+    message = "zeta.worker.tenants keys must match ^[A-Za-z0-9_-]+$, entries must be non-null, tenant window must be >= 100ms, tenant warmup-duration must be >= 0, tenant auth-tokens must contain no null/blank entries, and tenant allowed-client-identities must use valid identity patterns"
   )
   public boolean isTenantsValid() {
     if (tenants == null) {
@@ -177,6 +190,12 @@ public class WorkerProperties {
         return false;
       }
       if (spec.getWindow() != null && !isAtLeast(spec.getWindow(), MIN_INTERVAL_MS)) {
+        return false;
+      }
+      if (
+        spec.getWarmupDuration() != null &&
+        (spec.getWarmupDuration().isNegative() || !isAtLeast(spec.getWarmupDuration(), 0L))
+      ) {
         return false;
       }
       if (spec.getAuthTokens() != null && !TransportProperties.areAuthTokensValid(spec.getAuthTokens())) {
@@ -307,6 +326,8 @@ public class WorkerProperties {
     private @Nullable Boolean detectionEnabled;
 
     private @Nullable Duration window;
+
+    private @Nullable Duration warmupDuration;
 
     @Valid
     private @Nullable BroadcastRate broadcastRate;

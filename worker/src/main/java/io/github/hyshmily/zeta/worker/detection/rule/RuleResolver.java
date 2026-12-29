@@ -418,6 +418,11 @@ public class RuleResolver {
       return hasSurgeRules;
     }
 
+    /** @return smallest promotable window count across exact and non-exact rules */
+    public long globalFloor() {
+      return globalFloor;
+    }
+
     /** @return whether this view indexes an effective {@code EXACT} rule for {@code key} */
     public boolean hasExactRule(String key) {
       return exactRules != null && exactRules.containsKey(key);

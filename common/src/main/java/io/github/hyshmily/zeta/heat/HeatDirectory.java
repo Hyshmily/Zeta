@@ -653,10 +653,7 @@ public final class HeatDirectory {
     }
 
     if (!owner.equals(sender)) {
-      Set<String> nodes = ring.getNodes();
-      if (!nodes.contains(owner) || !nodes.contains(sender)) {
-        ring.rebuildIfPossible(healthView);
-      }
+      ring.rebuildIfPossible(healthView);
     }
   }
 
@@ -672,7 +669,7 @@ public final class HeatDirectory {
       return false;
     }
 
-    return ownerNode.equals(ring.locateNode(key, healthView));
+    return ring.isOwner(key, ownerNode, healthView);
   }
 
   /**

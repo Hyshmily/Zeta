@@ -15,12 +15,15 @@
  */
 package io.github.hyshmily.zeta.worker.detection;
 
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
+import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
+import java.util.function.BooleanSupplier;
 
 /**
  * The detection entry point: window first, rules only when the sum is worth resolving.
@@ -32,6 +35,11 @@ import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
  * integer compare against the smallest {@code hotCount} the floor can gate; an effective
  * {@code EXACT} rule is checked by its own O(1) index first and its own threshold decides. Only a key
  * between the floor and its rule's threshold pays for a resolution.
+ *
+ * <p>
+ * During {@link WorkerState#WARMING}, reports warm the window table, share totals, and surge
+ * baselines under the normal admission gate and cap without summing or promoting. During
+ * {@link WorkerState#DRAINING}, only already-hot keys and share denominators update.
  *
  * <p>
  * The pipeline owns no detection state: the window, the rules, the HOT set and the cool-down wheels
@@ -93,54 +101,66 @@ public class DetectionPipeline {
   }
 
   /**
-   * Feeds one reported count with the batch's precomputed window slice.
-   *
-   * <p>
-   * The caller owns the enablement gate: {@code ReportConsumer} calls this only while {@link #enabled()} is
-   * {@code true}, so the report path pays no second switch. The promotion instant is not the batch
-   * sample: {@link HotKeyRegistry#promote} reads the clock under its stripe lock, so a large batch or
-   * a pause during the walk cannot backdate an entry's lifetime.
+   * Feeds one reported count as {@link WorkerState#ACTIVE} with the batch's precomputed window slice.
    *
    * @param key      the cache key
-   * @param count    the accesses reported for it; callers drop non-positive
-   *                 counts before this point
+   * @param count    the positive access count
    * @param nowSlice the slice sampled once for the whole batch
    */
   public void onReport(String key, long count, long nowSlice) {
-    onReport(rules.current(), key, count, nowSlice);
+    onReport(rules.current(), key, count, nowSlice, WorkerState.ACTIVE);
   }
 
   /**
-   * Feeds one reported count against a batch-captured {@link RuleResolver.View} and precomputed
-   * window slice, eliminating per-key volatile view reads and duplicate exact-rule lookups.
+   * Feeds one reported count as {@link WorkerState#ACTIVE} against a batch-captured
+   * {@link RuleResolver.View} and precomputed window slice.
    */
   public void onReport(RuleResolver.View view, String key, long count, long nowSlice) {
+    onReport(view, key, count, nowSlice, WorkerState.ACTIVE);
+  }
+
+  /**
+   * Feeds one reported count against a batch-captured {@link RuleResolver.View}, window slice, and
+   * lifecycle state.
+   */
+  public void onReport(RuleResolver.View view, String key, long count, long nowSlice, WorkerState state) {
+    if (state == WorkerState.DRAINING) {
+      if (view.hasShareRules()) {
+        RuleBinding binding = view.resolveBinding(key);
+        if (binding.hasShare()) {
+          binding.recordTraffic(nowSlice, count);
+        }
+      }
+      if (registry.isHot(key)) {
+        detector.recordCountAtSlice(key, count, nowSlice);
+      }
+      return;
+    }
+
+    boolean promoteAllowed = state == WorkerState.ACTIVE;
     if (!view.hasShareRules() && !view.hasSurgeRules()) {
       if (registry.isHot(key)) {
-        // The count still feeds the cool-down window; the sum is re-read under the key lock when
-        // the cooling check runs, so computing it here would only be discarded.
         detector.recordCountAtSlice(key, count, nowSlice);
         return;
       }
 
-      // The window sum never exceeds the batch that just entered it, so the maximum only repairs
-      // the two paths that drop the add: a refused admission at the tracked-key cap and a write
-      // that arrived after its slice had slid out of the window.
       RuleBinding exact = view.exactRule(key);
-      long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, exact != null), count);
-      // Effective EXACT rules are indexed before the floor so a low EXACT threshold cannot pull
-      // every warm key into the match cache.
-      RuleBinding binding = view.resolveIfEligible(key, sum, exact);
-      if (binding == null) {
+      if (!promoteAllowed) {
+        detector.recordWarmingCountAtSlice(key, count, nowSlice, exact != null);
         return;
       }
-      promote(key, binding);
+      // The window sum never exceeds the batch that just entered it, so the maximum only repairs
+      // a refused admission at the tracked-key cap or a write older than the window.
+      long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, exact != null), count);
+      RuleBinding binding = view.resolveIfEligible(key, sum, exact);
+      if (binding != null) {
+        promote(key, binding);
+      }
       return;
     }
 
     RuleBinding binding = view.resolveBinding(key);
     if (binding.hasShare()) {
-      // Count every report (including already-hot and single-hit keys) in the rule's traffic total.
       binding.recordTraffic(nowSlice, count);
     }
     double baseline = binding.hasSurge() ? binding.recordSurge(key, nowSlice, count) : 0.0d;
@@ -150,6 +170,10 @@ public class DetectionPipeline {
     }
 
     boolean bypassGate = binding.rule().type() == MatchType.EXACT;
+    if (!promoteAllowed) {
+      detector.recordWarmingCountAtSlice(key, count, nowSlice, bypassGate);
+      return;
+    }
     long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, bypassGate), count);
     if (sum < binding.rule().hotCount()) {
       return;
@@ -162,24 +186,70 @@ public class DetectionPipeline {
     promote(key, binding);
   }
 
-  private void promote(String key, RuleBinding binding) {
-    HE promoted = registry.promote(key, binding);
-    if (promoted != null) {
-      // From here the dispatcher owns delivery and returns the seat if the HOT is refused, dropped
-      // before it reaches the wire, or the submission itself fails (design decisions: decision
-      // delivery). The entry carries the key and version, so the decision needs no second map lookup.
-      dispatcher.submit(promoted);
+  /**
+   * Walks live windows above the current rule-set floor once after {@code WARMING -> ACTIVE} and
+   * promotes every eligible key without waiting for a follow-up report.
+   *
+   * @return the number of keys promoted during this sweep
+   */
+  public long promoteWarmKeys() {
+    return promoteWarmKeys(() -> true);
+  }
+
+  /**
+   * Walks live windows above the current rule-set floor after {@code WARMING -> ACTIVE}, stopping
+   * immediately if {@code keepPromoting} turns {@code false}.
+   *
+   * @param keepPromoting guard checked before and during the walk
+   * @return the number of keys promoted during this sweep
+   */
+  public long promoteWarmKeys(BooleanSupplier keepPromoting) {
+    if (!enabled || !keepPromoting.getAsBoolean()) {
+      return 0L;
     }
+    long nowSlice = detector.sliceIndex(TimeSource.monotonicMillis());
+    RuleResolver.View view = rules.current();
+    long[] promotedCount = new long[1];
+    detector.forEachWindowAbove(nowSlice, view.globalFloor(), (key, sum) -> {
+      if (!keepPromoting.getAsBoolean() || registry.isHot(key)) {
+        return;
+      }
+      RuleBinding binding;
+      if (!view.hasShareRules() && !view.hasSurgeRules()) {
+        binding = view.resolveIfEligible(key, sum);
+        if (binding == null) {
+          return;
+        }
+      } else {
+        binding = view.resolveBinding(key);
+        if (sum < binding.rule().hotCount()) {
+          return;
+        }
+        long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
+        double baseline = binding.hasSurge() ? binding.currentSurgeBaseline(key, nowSlice) : 0.0d;
+        if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
+          return;
+        }
+        binding.recordMatch();
+      }
+      if (promote(key, binding)) {
+        promotedCount[0]++;
+      }
+    });
+    return promotedCount[0];
+  }
+
+  private boolean promote(String key, RuleBinding binding) {
+    HE promoted = registry.promote(key, binding);
+    if (promoted == null) {
+      return false;
+    }
+    dispatcher.submit(promoted);
+    return true;
   }
 
   /**
    * Periodic housekeeping: reclaim idle windows, then re-link overdue cool-down checks.
-   *
-   * <p>
-   * A rejected admission at the tracked-key cap arms the reclaimer's relief signal, so the next scan
-   * uses the detector's window-aligned idle boundary instead of the configured retention: a key is
-   * locked out for at most one sweep interval. The configured retention remains the explicit memory
-   * bound.
    *
    * @return the number of overdue cool-down checks the repair pass re-linked
    */

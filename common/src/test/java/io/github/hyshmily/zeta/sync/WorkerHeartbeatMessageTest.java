@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import org.junit.jupiter.api.Test;
 
@@ -37,10 +38,17 @@ class WorkerHeartbeatMessageTest {
     assertThat(hb.workerId()).isEqualTo("w-1");
     assertThat(hb.epoch()).isEqualTo(2L);
     assertThat(hb.appName()).isNull();
-    assertThat(hb.draining()).isFalse();
+    assertThat(hb.state()).isEqualTo(WorkerState.ACTIVE);
 
-    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(4L, "w-2", 5L, "order", true);
-    assertThat(draining.draining()).isTrue();
+    WorkerHeartbeatMessage draining = new WorkerHeartbeatMessage(4L, "w-2", 5L, "order", WorkerState.DRAINING);
+    assertThat(draining.state()).isEqualTo(WorkerState.DRAINING);
+
+    WorkerHeartbeatMessage warming = new WorkerHeartbeatMessage(5L, "w-3", 6L, "order", WorkerState.WARMING);
+    assertThat(warming.state()).isEqualTo(WorkerState.WARMING);
+
+    assertThatThrownBy(() -> new WorkerHeartbeatMessage(6L, "w-4", 7L, "order", null))
+      .isInstanceOf(NullPointerException.class)
+      .hasMessageContaining("state");
   }
 
   /** A padded id is one Worker on the wire, whichever end trimmed it. */

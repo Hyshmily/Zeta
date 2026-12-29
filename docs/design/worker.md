@@ -107,15 +107,30 @@ reflection hints for `WorkerProperties` nested types and `ZetaWorkerEndpoint`. F
 blind threshold tuning, unredacted candidate key leaks, and missing reflection metadata under AOT.
 Owner: `TenantRuntime`, `WorkerDetectionMetrics`, `ZetaWorkerEndpoint`, `WorkerRuntimeHints`.
 
-**`WorkerGracefulShutdown` broadcasts draining heartbeats before stopping acceptors.** Calling
-`server.stopAccepting()` directly on `SIGTERM` left Apps routing fresh reports to a shutting-down
-pod until CoreDNS / EndpointSlices converged. `WorkerGracefulShutdown` (phase `Integer.MAX_VALUE`)
-publishes `ReadinessState.REFUSING_TRAFFIC`, invokes `TenantRuntimes.markDraining()` to immediately
-broadcast `draining=true` heartbeats across every tenant, and waits
-`zeta.worker.shutdown-drain-delay` before `WorkerScheduling` and `grpcServerLifecycle` stop. Failure
-prevented: lost reports and failed handshakes during Kubernetes rolling updates while keeping live
-leases valid through handover. Owner: `WorkerGracefulShutdown`, `TenantRuntimes`,
-`WorkerHeartbeatProducer`.
+**Per-tenant `WorkerLifecycle` serializes `WARMING -> ACTIVE` and `* -> DRAINING` transitions.**
+New Workers start in `WARMING` (when `zeta.worker.warmup-duration` resolves `> 0`; default
+`2 × effective window`, `0s` disabled) and arm their countdown lazily on the first opened App
+session or first valid accepted report (`armWarmup()`) — not at JVM boot, so Kubernetes
+`discovery-refresh: 30s` cannot burn warm-up before Apps connect. `/actuator/health/readiness`
+remains `200 UP` during `WARMING` because headless Services omit `NotReady` pods from
+EndpointSlices/CoreDNS and would deadlock warm-up; it flips to `503 REFUSING_TRAFFIC` only on
+`DRAINING`. All transitions run under `transitionLock` splitting volatile `state` (wire) from
+`promoteEnabled`: `WARMING -> ACTIVE` sets `state = ACTIVE`, enqueues `Heartbeat(ACTIVE)`
+synchronously, and only then sets `promoteEnabled = true` (`ReportConsumer` reads `state` then
+`promoteEnabled`, downgrading `(ACTIVE, false)` to `WARMING`), preventing post-activation `HOT`
+frames from overtaking `Heartbeat(ACTIVE)` on shard FIFOs (which 2.0.0 Apps would silently drop
+while still `UNBOUND`). `promoteWarmKeys()` and `onActivated` hooks offload onto
+`workerSweepScheduler` (skipping promotion when the built-in server has zero sessions) so the
+1-thread `workerControlScheduler` stays O(1) and cannot miss heartbeat RTO floors. During
+`WARMING`, `DetectionPipeline` warms windows via `recordWarmingCountAtSlice` (skipping `sumRange`
+while keeping `AdmissionGate` and `max-tracked-keys` enforced against cold-flood OOMs), updates
+share/surge trackers, and skips promotions; during `DRAINING`, only already-hot keys and share
+denominators update. `markDraining()` and `close()` clear `promoteEnabled`, transition to
+`DRAINING`, and cancel any pending warm-up timer. Previous shape: `WorkerHeartbeatProducer` held a
+standalone `volatile boolean draining`, emitted `ACTIVE` heartbeats immediately on boot, and had
+no start-up warm-up state (the removed boot-anchored `ready-grace-ms` failed because Apps dropped
+reports to unready Workers). Owner: `WorkerLifecycle`, `WorkerHeartbeatProducer`, `ReportConsumer`,
+`DetectionPipeline`, `WorkerGracefulShutdown`, `TenantRuntimes`.
 
 **One detection path.** `ReportConsumer` validates and fences a report batch, then feeds every
 `(key, count)` to `DetectionPipeline`: the shared `SlidingWindowDetector` adds the count, the rule
@@ -677,7 +692,10 @@ above `hot-qps=50`, falsely promoting all 50 steady keys and permanently pinning
 they never fell below `cool-qps=20` (`surge-spike` before fix: Precision `0.3169`, Recall `1.0000`,
 F1 `0.4813`, False-HOT `20/250 (8.0000%)`). Returning `Double.POSITIVE_INFINITY` until one baseline
 window completes closes the cold-start defect (`surge-spike` after fix: Precision `0.9730`, Recall
-`1.0000`, F1 `0.9863`, False-HOT `0/250 (0.0000%)`, `20/20` HOT/COOL decisions). Owner:
+`1.0000`, F1 `0.9863`, False-HOT `0/250 (0.0000%)`, `20/20` HOT/COOL decisions). `SurgeTracker.currentBaseline(key, nowSlice)` computes the same window-rollover and
+`DECAY_POWERS` idle decay read-only (via `slots.getIfPresent`, without mutating or allocating a
+slot) so `DetectionPipeline.promoteWarmKeys()` evaluates warm keys accurately upon activation
+instead of reading stale un-decayed baselines or window-0 `Infinity`. Owner:
 `SurgeTracker`, `HotKeyRule`, `RuleBinding`, `RuleResolver`.
 
 ### Measured Detection Accuracy (Rule 15 — 9-Scenario Offline Audit)

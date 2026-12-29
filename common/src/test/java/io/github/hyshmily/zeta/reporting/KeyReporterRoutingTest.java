@@ -138,8 +138,12 @@ class KeyReporterRoutingTest {
 
   @Test
   void aSingleAdmittedTargetRoutesWithoutConsultingTheRing() throws Exception {
+    ClusterHealth snapshotHealth = new ClusterHealth(30_000);
+    registerWorker(snapshotHealth, "worker-1");
+    ConsistentHashRing real = new ConsistentHashRing(1);
+    ConsistentHashRing.RingSnapshot snapshot = real.reconcile(snapshotHealth);
     ConsistentHashRing failingRing = mock(ConsistentHashRing.class);
-    when(failingRing.rebuildIfPossible(any())).thenReturn(Set.of("worker-1"));
+    when(failingRing.reconcile(any())).thenReturn(snapshot);
     when(failingRing.locateNode(anyString())).thenThrow(new AssertionError("single target must not hash"));
     DefaultKeyReporter single = new DefaultKeyReporter(
       testPublisher,

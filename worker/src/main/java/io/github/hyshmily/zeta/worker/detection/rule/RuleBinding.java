@@ -117,6 +117,11 @@ public final class RuleBinding {
     return surgeTracker != null ? surgeTracker.record(key, nowSlice, count) : 0.0d;
   }
 
+  /** Returns the read-only EWMA baseline for a surge-gated rule without mutating tracker state. */
+  public double currentSurgeBaseline(String key, long nowSlice) {
+    return surgeTracker != null ? surgeTracker.currentBaseline(key, nowSlice) : 0.0d;
+  }
+
   /** Returns total rule traffic at {@code nowSlice}, or {@code 0} when share mode is disabled. */
   public long trafficSum(long nowSlice) {
     return trafficWindow != null ? trafficWindow.sum(nowSlice) : 0L;

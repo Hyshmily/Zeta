@@ -806,20 +806,42 @@ receives now arrives the moment its downlink opens, so a newly scaled or reconne
 Worker's incarnation without waiting for the next ping. Owner: `ClusterHealth`,
 `WorkerHeartbeatProducer`, `GrpcWorkerServer.onSessionOpened`.
 
-**Mandatory trailing 1-byte heartbeat flags (`draining`) separate alive from routable.**
-During rolling restarts, closing a Worker's gRPC listener before Apps notice causes dropped
-in-flight reports, yet marking the Worker dead prematurely would invalidate live `HeatLease`s and
-trigger unnecessary cold-warming churn. `WireCodec.encodeHeartbeat` appends a mandatory 1-byte
-`flags` field (`[tag][appName][messageId][epoch][workerId][flags]`, with
-`HEARTBEAT_FLAG_DRAINING = 1`); `decodeHeartbeat` rejects unknown flag bits and trailing bytes
-(golden fixtures `heartbeat.hex`, `heartbeat-draining.hex`, `bad-heartbeat-unknown-flags.hex`).
-`HealthView` splits **alive** (`isAlive` / `isCurrentIncarnation`) from **routable** (`isRoutable` /
-`getRoutableWorkerIds` / `matchesRoutableWorkers`). `ConsistentHashRing` reconciles against the
-routable set so new reports immediately shift away from a draining Worker while its existing
-`HeatLease`s stay valid until exit or heartbeat timeout. Failure prevented: report loss during
-rolling pod termination and lease-thrashing storms caused by treating graceful shutdown as a node
-crash. Owner: `WireCodec`, `WorkerHeartbeatMessage`, `HealthView`, `ClusterHealth`,
-`ConsistentHashRing`.
+**Mutually exclusive trailing 1-byte heartbeat state (`WorkerState`) with monotonic intra-epoch ordering.**
+During rolling restarts and scale-outs, closing a Worker's listener before Apps notice drops
+in-flight reports, while routing new shards immediately to a cold-booted Worker floods Apps with
+false-COOLs or missed hotspots until windows fill. `WireCodec.encodeHeartbeat` carries a mandatory
+trailing 1-byte state field (`[tag][appName][messageId][epoch][workerId][state]`) mapped by explicit
+`switch` (`ACTIVE = 0x00`, `DRAINING = 0x01`, `WARMING = 0x02`, never `.ordinal()`);
+`decodeHeartbeat` rejects any other byte (`bad-heartbeat-unknown-flags.hex` uses `0x03`, positive
+fixtures `heartbeat.hex`, `heartbeat-draining.hex`, `heartbeat-warming.hex`), preserving
+`TransportMethods.SERVICE` at `v8` so 2.0.0 Apps safely drop `0x02` and bind on the first `0x00`
+heartbeat. `ClusterHealth.onHeartbeat` enforces strictly monotonic `WorkerState`
+(`WARMING(0) < ACTIVE(1) < DRAINING(2)`) within the same epoch, closing the 2.0.0 race where a
+queued periodic `ACTIVE` heartbeat could land after `WorkerGracefulShutdown`'s `DRAINING` heartbeat
+and flip the Worker back to routable. Previous shape: a 1-bit `HEARTBEAT_FLAG_DRAINING = 1` flag
+with unconditional `record.draining = hb.draining()` overwrites. `WorkerHealthRecord` replaces
+`volatile boolean draining` with `volatile WorkerState state` (keeping 64 B under compressed oops,
+72 B uncompressed) rather than bit-packing into `aliveState`. Owner: `WorkerState`,
+`WorkerHeartbeatMessage`, `WireCodec`, `HealthView`, `ClusterHealth`.
+
+**Single unified `ConsistentHashRing.RingSnapshot` for zero-tearing dual-reporting and O(N) state flips.**
+Maintaining separate `active` and `candidate` rings doubles hash/binary-search work and allows
+mid-flush tearing between ring reconciliation and per-key routing. One immutable `RingSnapshot`
+stores sorted `ACTIVE ∪ WARMING` arrays (`hashes[]`, `indexes[]`, `nodes[]`) plus a nullable
+`boolean[] warming` mask and `hasActive`: one `hash(key)` + binary search resolves both the
+primary (`ACTIVE` when `hasActive`, else `WARMING` for cold bootstrap) and optional `WARMING`
+shadow target, capping per-key report amplification at `<= 2x` even on `N -> N+k` scale-outs.
+`WARMING -> ACTIVE` flips reuse `hashes[]`/`indexes[]`/`nodes[]` in O(N) without rehashing virtual
+nodes. `DefaultKeyReporter.admit()` captures one `RingSnapshot` per flush (eliminating tearing and
+per-key volatile reads), orders `ACTIVE` buckets ahead of `WARMING` buckets, and enqueues dual-report
+`WARMING` shards non-blocking (`offer(batch, 0L)`) with per-bucket `dualReportedKeys` accounting only
+when `hasActive && hasWarming` — preventing a slow warming Worker from stalling active traffic while
+cold bootstrap (`0 ACTIVE`) gives warming targets the full offer budget and `0` dual-report count.
+Failures prevented: mid-flush ring/admission mismatch drops, `> 2x` report storms during multi-pod
+scale-out, active-Worker head-of-line blocking behind a warming Worker, and cold-bootstrap stalls.
+Previous shape: a single flat ring containing only non-draining alive nodes with per-key
+`ring.locateNode(key)` reads in `DefaultKeyReporter.Shards`. Owner: `ConsistentHashRing`,
+`ConsistentHashRing.RingSnapshot`, `DefaultKeyReporter`, `KeyReporter`.
 
 **Unified multi-tenant `GrpcWorkerServer` (`PEER_APP_NAME`).** Deploying one Worker pod and port per
 microservice multiplies idle JVM overhead and Service configuration. `GrpcWorkerServer` stores

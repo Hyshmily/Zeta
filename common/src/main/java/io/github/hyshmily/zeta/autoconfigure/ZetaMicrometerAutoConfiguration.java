@@ -218,6 +218,22 @@ public class ZetaMicrometerAutoConfiguration {
           hv,
           HealthView::aliveWorkerCount
         );
+        gauge(
+          registry,
+          "zeta.cluster.workers.warming",
+          "Alive Worker nodes currently warming up",
+          "workers",
+          hv,
+          HealthView::warmingWorkerCount
+        );
+        gauge(
+          registry,
+          "zeta.cluster.workers.draining",
+          "Alive Worker nodes currently draining",
+          "workers",
+          hv,
+          HealthView::drainingWorkerCount
+        );
       });
       workerListenerProvider.ifAvailable(wl -> {
         counter(
@@ -352,6 +368,14 @@ public class ZetaMicrometerAutoConfiguration {
       "reason",
       "stale"
     );
+    counter(registry, "zeta.reporter.dual.keys", "Keys dual-reported to warming shadow Workers", "keys", reporter, r ->
+      routingStat(r, KeyReporter.RoutingStats::dualReportedKeys)
+    );
+  }
+
+  private static long routingStat(KeyReporter reporter, ToLongFunction<KeyReporter.RoutingStats> extractor) {
+    KeyReporter.RoutingStats stats = reporter.routingStats();
+    return stats == null ? 0L : extractor.applyAsLong(stats);
   }
 
   private static long dispatcherStat(KeyReporter reporter, ToLongFunction<KeyReporter.DispatcherStats> extractor) {

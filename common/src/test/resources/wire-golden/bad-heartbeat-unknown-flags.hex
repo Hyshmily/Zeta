@@ -1,8 +1,8 @@
 # WireCodec golden vector: bad-heartbeat-unknown-flags (negative)
 # tag: 4 (TAG_HEARTBEAT)
-# payload: appName="order", id=3, epoch=17, workerId="worker-1", flags=0x02 (unknown bit)
+# payload: appName="order", id=3, epoch=17, workerId="worker-1", state=0x03 (unknown state code)
 # expected: decodeHeartbeat returns null
 
 04 06 6F 72 64 65 72 00 00 00 00 00 00 00 03 00
 00 00 00 00 00 00 11 08 77 6F 72 6B 65 72 2D 31
-02
+03

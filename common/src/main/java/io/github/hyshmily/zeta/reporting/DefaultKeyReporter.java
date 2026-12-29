@@ -69,6 +69,9 @@ public class DefaultKeyReporter implements KeyReporter {
   /** Keys dropped because the dispatcher queue was full or shutting down. */
   private final AtomicLong droppedCounter = new AtomicLong();
 
+  /** Keys duplicated to a warming shadow Worker alongside an active primary. */
+  private final AtomicLong dualReportedCounter = new AtomicLong();
+
   private final AtomicReference<State> state = new AtomicReference<>(State.NEW);
 
   /** Active dispatcher instance created on {@link #start()} and shut down on {@link #stop()}. */
@@ -247,12 +250,18 @@ public class DefaultKeyReporter implements KeyReporter {
     if (dispatcher == null) {
       return null;
     }
-    return new RoutingStats(unroutableDropCounter.get(), workerDeadDropCounter.get(), droppedCounter.get());
+    return new RoutingStats(
+      unroutableDropCounter.get(),
+      workerDeadDropCounter.get(),
+      droppedCounter.get(),
+      dualReportedCounter.get()
+    );
   }
 
   /**
-   * Performs per-flush admission: validates non-empty running state, reconciles the hash ring once,
-   * and captures current epochs for all alive Workers.
+   * Performs per-flush admission: validates non-empty running state, reconciles the hash ring once
+   * into an immutable {@link ConsistentHashRing.RingSnapshot}, and captures current epochs for all
+   * routable Workers (placing {@code ACTIVE} targets ahead of {@code WARMING} targets).
    *
    * @param keyCount the flush's key count
    * @return the captured {@link Admission}, or {@code null} if the flush must be dropped
@@ -263,33 +272,59 @@ public class DefaultKeyReporter implements KeyReporter {
       return null;
     }
 
-    Set<String> aliveNodes = ring.rebuildIfPossible(healthView);
-    if (aliveNodes.isEmpty()) {
+    ConsistentHashRing.RingSnapshot snapshot = ring.reconcile(healthView);
+    if (snapshot.isEmpty()) {
       dropWithoutWorker(keyCount, "No alive Worker nodes for routing");
       return null;
     }
 
-    int nodeCount = aliveNodes.size();
-    long[] epochs = new long[nodeCount];
-    String[] targets = new String[nodeCount];
-    // One clock sample for the whole admission: the two-argument form samples the clock again for
-    // every node, so a handful of Workers cost a handful of clock reads per flush for one answer.
-    int count = 0;
+    Set<String> activeNodes = snapshot.activeNodes();
+    Set<String> warmingNodes = snapshot.warmingNodes();
+    int capacity = activeNodes.size() + warmingNodes.size();
+    String[] targets = new String[capacity];
+    boolean[] warming = new boolean[capacity];
+    long[] epochs = new long[capacity];
     long now = TimeSource.monotonicMillis();
-    for (String node : aliveNodes) {
-      long epoch = healthView.aliveEpochOf(node, now);
-      if (epoch != HealthView.UNKNOWN_EPOCH) {
-        targets[count] = node;
-        epochs[count] = epoch;
-        count++;
-      }
-    }
-    if (count == 0) {
+    int activeCount = collectTargets(activeNodes, false, now, targets, epochs, warming, 0);
+    int totalCount = collectTargets(warmingNodes, true, now, targets, epochs, warming, activeCount);
+    if (totalCount == 0) {
       dropWithoutWorker(keyCount, "No Worker node has a routable epoch");
       return null;
     }
-    // The parallel arrays are local to this admission and never mutated after publication.
-    return new Admission(current, TimeSource.currentTimeMillis(), targets, epochs, count);
+    int warmingCount = totalCount - activeCount;
+    boolean dualReport = activeCount > 0 && warmingCount > 0;
+    return new Admission(
+      current,
+      snapshot,
+      TimeSource.currentTimeMillis(),
+      targets,
+      epochs,
+      warming,
+      totalCount,
+      dualReport
+    );
+  }
+
+  private int collectTargets(
+    Set<String> nodes,
+    boolean isWarming,
+    long now,
+    String[] targets,
+    long[] epochs,
+    boolean[] warming,
+    int offset
+  ) {
+    int count = offset;
+    for (String node : nodes) {
+      long epoch = healthView.routableEpochOf(node, now);
+      if (epoch != HealthView.UNKNOWN_EPOCH) {
+        targets[count] = node;
+        epochs[count] = epoch;
+        warming[count] = isWarming;
+        count++;
+      }
+    }
+    return count;
   }
 
   /**
@@ -308,7 +343,7 @@ public class DefaultKeyReporter implements KeyReporter {
    * {@link #shardCounts(TideSnapshot, Admission)} is the counts path. Both land in the same
    * structure-of-arrays bucket, so the dispatcher and the wire never reintroduce a boxed entry.
    */
-  private Map<String, ShardBucket> shardCounts(Map<String, Long> counts, Admission admission) {
+  private Shards shardCounts(Map<String, Long> counts, Admission admission) {
     Shards shards = new Shards(admission, counts.size());
     for (Map.Entry<String, Long> entry : counts.entrySet()) {
       Long count = entry.getValue();
@@ -317,47 +352,56 @@ public class DefaultKeyReporter implements KeyReporter {
       }
       shards.add(entry.getKey(), count);
     }
-    return shards.buckets();
+    return shards;
   }
 
   /**
    * Shards a flat tide snapshot across multiple admitted targets without boxing a single count.
    */
-  private Map<String, ShardBucket> shardCounts(TideSnapshot batch, Admission admission) {
+  private Shards shardCounts(TideSnapshot batch, Admission admission) {
     String[] keys = batch.keys();
     long[] counts = batch.counts();
     Shards shards = new Shards(admission, batch.size());
     for (int i = 0, n = batch.size(); i < n; i++) {
       shards.add(keys[i], counts[i]);
     }
-    return shards.buckets();
+    return shards;
   }
 
   /**
-   * One flush's shards: a bucket prebuilt for every admitted target, so routing a key is one map
-   * read of the ring's answer instead of a membership test plus a lookup. A flush with a single
-   * admitted target skips the ring entirely — FNV-1a, the virtual-node walk and the map read all
-   * answer the same target.
+   * One flush's shards, ordered with {@code ACTIVE} buckets before {@code WARMING} buckets so
+   * enqueue order always favors active traffic. Every key routes against the admission's captured
+   * {@link ConsistentHashRing.RingSnapshot}, preventing mid-flush ring tearing.
    */
-  private final class Shards {
+  private final class Shards implements ConsistentHashRing.TargetConsumer {
 
-    private final Map<String, ShardBucket> buckets;
+    private final ConsistentHashRing.RingSnapshot snapshot;
+    private final Map<String, Integer> bucketIndex;
+    private final ShardBucket[] orderedBuckets;
     private final Predicate<String> admitted;
     private final @Nullable ShardBucket sole;
+    private final boolean dualReport;
+
+    private @Nullable String currentKey;
+    private long currentCount;
 
     Shards(Admission admission, int keyCount) {
       int targetCount = admission.count();
       int perShard = Math.max(1, keyCount / Math.max(1, targetCount));
-      this.buckets = new HashMap<>(CollectionSizing.capacity(targetCount));
+      this.snapshot = admission.snapshot();
+      this.dualReport = admission.dualReport();
+      this.orderedBuckets = new ShardBucket[targetCount];
+      this.bucketIndex = new HashMap<>(CollectionSizing.capacity(targetCount));
       for (int i = 0; i < targetCount; i++) {
-        buckets.put(admission.targets()[i], new ShardBucket(perShard));
+        orderedBuckets[i] = new ShardBucket(perShard);
+        bucketIndex.put(admission.targets()[i], i);
       }
-      this.admitted = buckets::containsKey;
-      this.sole = targetCount == 1 ? buckets.get(admission.targets()[0]) : null;
+      this.admitted = bucketIndex::containsKey;
+      this.sole = targetCount == 1 ? orderedBuckets[0] : null;
     }
 
-    Map<String, ShardBucket> buckets() {
-      return buckets;
+    ShardBucket[] orderedBuckets() {
+      return orderedBuckets;
     }
 
     void add(String key, long count) {
@@ -365,38 +409,82 @@ public class DefaultKeyReporter implements KeyReporter {
         return;
       }
       ShardBucket bucket = sole;
-      if (bucket == null) {
-        bucket = route(key);
-      }
       if (bucket != null) {
         bucket.add(key, count);
+        return;
+      }
+      if (dualReport) {
+        routeDual(key, count);
+      } else {
+        ShardBucket primary = routePrimary(key);
+        if (primary != null) {
+          primary.add(key, count);
+        }
       }
     }
 
-    private @Nullable ShardBucket route(String key) {
+    private void routeDual(String key, long count) {
+      currentKey = key;
+      currentCount = count;
       try {
-        // The prebuilt table is the admission test: a miss means the fast answer is not an admitted
-        // target, so walk the ring again for a live admitted node.
-        ShardBucket bucket = buckets.get(ring.locateNode(key));
-        if (bucket != null) {
-          return bucket;
-        }
-        String fallback = ring.locateNode(key, admitted);
-        if (fallback == null) {
-          noteUnroutable(key, "locateNode returned null");
-          return null;
-        }
-        ShardBucket fallbackBucket = buckets.get(fallback);
-        if (fallbackBucket == null) {
-          // A custom ring can name a node this flush did not admit into the prebuilt table. Dropping
-          // silently would leave RoutingStats claiming the key was routed.
-          noteUnroutable(key, "locateNode returned unadmitted node: " + fallback);
-        }
-        return fallbackBucket;
+        snapshot.locateTargets(key, this);
       } catch (RuntimeException e) {
-        noteUnroutable(key, "locateNode failed: " + e.getMessage());
+        noteUnroutable(key, "locateTargets failed: " + e.getMessage());
+      } finally {
+        currentKey = null;
+      }
+    }
+
+    @Override
+    public void accept(String primary, @Nullable String warming) {
+      String key = currentKey;
+      if (key == null) {
+        return;
+      }
+      Integer primaryIdx = bucketIndex.get(primary);
+      if (primaryIdx == null) {
+        ShardBucket fallback = routePrimaryFallback(key);
+        if (fallback != null) {
+          fallback.add(key, currentCount);
+        }
+      } else {
+        orderedBuckets[primaryIdx].add(key, currentCount);
+      }
+      if (warming != null) {
+        Integer warmingIdx = bucketIndex.get(warming);
+        // An unadmitted newly joined warming node is skipped until the next tide.
+        if (warmingIdx != null && !warmingIdx.equals(primaryIdx)) {
+          orderedBuckets[warmingIdx].add(key, currentCount);
+        }
+      }
+    }
+
+    private @Nullable ShardBucket routePrimary(String key) {
+      try {
+        String primary = snapshot.locatePrimary(key);
+        Integer index = primary == null ? null : bucketIndex.get(primary);
+        if (index != null) {
+          return orderedBuckets[index];
+        }
+        return routePrimaryFallback(key);
+      } catch (RuntimeException e) {
+        noteUnroutable(key, "locatePrimary failed: " + e.getMessage());
         return null;
       }
+    }
+
+    private @Nullable ShardBucket routePrimaryFallback(String key) {
+      String fallback = snapshot.locatePrimary(key, admitted);
+      if (fallback == null) {
+        noteUnroutable(key, "locatePrimary returned null");
+        return null;
+      }
+      Integer index = bucketIndex.get(fallback);
+      if (index == null) {
+        noteUnroutable(key, "locatePrimary returned unadmitted node: " + fallback);
+        return null;
+      }
+      return orderedBuckets[index];
     }
   }
 
@@ -466,27 +554,34 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
-   * Offers all sharded batches to the admitted {@link Dispatcher} under one shared whole-flush
-   * timeout budget, degrading to non-blocking offers once the budget is exhausted.
+   * Offers all sharded batches to the admitted {@link Dispatcher}: {@code ACTIVE} buckets enqueue
+   * first under the shared whole-flush timeout budget, then {@code WARMING} dual-report buckets
+   * enqueue non-blocking ({@code offer(batch, 0)}) so a slow warming Worker never stalls active
+   * traffic. During cold bootstrap ({@code !admission.dualReport()}), warming buckets are the
+   * primary targets and share the full offer budget with zero dual-report count.
    *
-   * @param sharded   per-target key arrays
-   * @param admission the admitted dispatcher, flush timestamp and Worker epochs
+   * @param shards    per-target shard buckets ordered active-first
+   * @param admission the admitted dispatcher, ring snapshot, flush timestamp and Worker epochs
    */
-  private void enqueueShards(Map<String, ShardBucket> sharded, Admission admission) {
+  private void enqueueShards(Shards shards, Admission admission) {
     long timestamp = admission.timestamp();
     Dispatcher current = admission.dispatcher();
     long enqueuedAt = TimeSource.monotonicMillis();
+    ShardBucket[] buckets = shards.orderedBuckets();
     long deadlineNanos =
       queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
 
     for (int i = 0, n = admission.count(); i < n; i++) {
-      String target = admission.targets()[i];
-      ShardBucket bucket = sharded.get(target);
-      if (bucket == null || bucket.size == 0) {
+      ShardBucket bucket = buckets[i];
+      if (bucket.size == 0) {
         continue;
       }
+      boolean nonBlockingWarming = admission.dualReport() && admission.warming()[i];
+      if (nonBlockingWarming) {
+        dualReportedCounter.addAndGet(bucket.size);
+      }
       enqueueTarget(
-        target,
+        admission.targets()[i],
         admission.epochs()[i],
         timestamp,
         current,
@@ -494,7 +589,7 @@ public class DefaultKeyReporter implements KeyReporter {
         bucket.counts,
         bucket.size,
         enqueuedAt,
-        deadlineNanos
+        nonBlockingWarming ? 0L : deadlineNanos
       );
     }
   }
@@ -638,7 +733,16 @@ public class DefaultKeyReporter implements KeyReporter {
    * @param epochs     captured epochs parallel to {@code targets}, valid over {@code [0, count)}
    * @param count      number of admitted Workers (positive)
    */
-  private record Admission(Dispatcher dispatcher, long timestamp, String[] targets, long[] epochs, int count) {}
+  private record Admission(
+    Dispatcher dispatcher,
+    ConsistentHashRing.RingSnapshot snapshot,
+    long timestamp,
+    String[] targets,
+    long[] epochs,
+    boolean[] warming,
+    int count,
+    boolean dualReport
+  ) {}
 
   /**
    * One target Worker's shard while it is being assembled: parallel arrays that grow by doubling.

@@ -142,7 +142,9 @@ public class WorkerAutoConfiguration {
     GrpcWorkerServer server,
     ObjectProvider<FrameSender> frameSenderProvider,
     CoolingWheels wheels,
-    ObjectProvider<MeterRegistry> meterRegistryProvider
+    ObjectProvider<MeterRegistry> meterRegistryProvider,
+    @Qualifier("workerControlScheduler") ScheduledExecutorService controlScheduler,
+    @Qualifier("workerSweepScheduler") ScheduledExecutorService sweepScheduler
   ) {
     FrameSender provided = frameSenderProvider.getIfAvailable();
     FrameSender customSender = provided instanceof ServerFrameSender ? null : provided;
@@ -153,7 +155,9 @@ public class WorkerAutoConfiguration {
       server,
       customSender,
       wheels,
-      meterRegistryProvider.getIfAvailable()
+      meterRegistryProvider.getIfAvailable(),
+      controlScheduler,
+      sweepScheduler
     );
   }
 
@@ -623,7 +627,11 @@ public class WorkerAutoConfiguration {
             runtime.dispatcher().setSnapshotPublisher(runtime.snapshots()::publishAll);
           }
           server.onSessionOpened(
-            tenant -> runtimes.require(tenant).heartbeat().heartbeatFrame(),
+            tenant -> {
+              TenantRuntime runtime = runtimes.require(tenant);
+              runtime.lifecycle().armWarmup();
+              return runtime.heartbeat().heartbeatFrame();
+            },
             (tenant, sender) -> runtimes.require(tenant).dispatcher().submitSnapshot(sender)
           );
           try {

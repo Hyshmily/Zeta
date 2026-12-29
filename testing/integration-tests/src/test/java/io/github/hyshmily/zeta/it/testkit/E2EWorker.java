@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.it.testkit;
 
+import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.worker.GrpcWorkerServer;
@@ -38,6 +39,7 @@ import io.github.hyshmily.zeta.worker.dispatch.WorkerBroadcaster;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerHeartbeatProducer;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
+import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.micrometer.core.instrument.Counter;
@@ -79,6 +81,7 @@ public final class E2EWorker implements AutoCloseable {
   private final WorkerBroadcaster broadcaster;
   private final DecisionDispatcher dispatcher;
   private final DetectionPipeline pipeline;
+  private final WorkerLifecycle lifecycle;
   private final WorkerIdentity identity;
   private final HotKeyRegistry registry;
   private final ReportConsumer consumer;
@@ -158,11 +161,32 @@ public final class E2EWorker implements AutoCloseable {
       wheels::scheduledCount
     );
     this.pipeline = new DetectionPipeline(detector, rules, registry, dispatcher, spec.retentionMs, spec.enabled);
-    this.consumer = new ReportConsumer(pipeline, identity.epoch(), metrics, spec.appName);
-    this.heartbeatProducer = new WorkerHeartbeatProducer(server::broadcast, identity, spec.appName);
     this.heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(
       new ZetaThreadFactory("zeta-e2e-worker-heartbeat")
     );
+    java.util.concurrent.atomic.AtomicReference<WorkerLifecycle> lifecycleRef =
+      new java.util.concurrent.atomic.AtomicReference<>();
+    WorkerState initialState = spec.warmupDurationMs == 0L ? WorkerState.ACTIVE : WorkerState.WARMING;
+    this.heartbeatProducer = new WorkerHeartbeatProducer(server::broadcast, identity, spec.appName, () -> {
+      WorkerLifecycle current = lifecycleRef.get();
+      return current != null ? current.state() : initialState;
+    });
+    this.lifecycle = new WorkerLifecycle(
+      spec.appName,
+      spec.warmupDurationMs,
+      heartbeatScheduler,
+      callExecutor,
+      heartbeatProducer::sendHeartbeat,
+      () -> {
+        WorkerLifecycle current = lifecycleRef.get();
+        if (current != null && server.sessions().size() > 0) {
+          metrics.countWarmupPromoted(pipeline.promoteWarmKeys(current::isPromoteEnabled));
+        }
+      }
+    );
+    lifecycleRef.set(this.lifecycle);
+    this.metrics.bindLifecycleState(this.lifecycle::state);
+    this.consumer = new ReportConsumer(pipeline, identity.epoch(), metrics, spec.appName, null, this.lifecycle);
     this.snapshotPublisher = new HotSnapshotPublisher(
       registry,
       broadcaster,
@@ -180,7 +204,10 @@ public final class E2EWorker implements AutoCloseable {
       server.broadcast(frame, route.originInstance());
     });
     dispatcher.setSnapshotPublisher(snapshotPublisher::publishAll);
-    server.onSessionOpened(heartbeatProducer::heartbeatFrame, dispatcher::submitSnapshot);
+    server.onSessionOpened(() -> {
+      lifecycle.armWarmup();
+      return heartbeatProducer.heartbeatFrame();
+    }, dispatcher::submitSnapshot);
   }
 
   /** Starts the dispatcher, cooling wheels, periodic heartbeats, and gRPC endpoint in Spring phase order. */
@@ -208,7 +235,7 @@ public final class E2EWorker implements AutoCloseable {
 
   /** Marks this Worker as draining and broadcasts an immediate draining heartbeat. */
   public void markDraining() {
-    heartbeatProducer.markDraining();
+    lifecycle.markDraining();
   }
 
   /** Runs the full two-phase Worker shutdown sequence and releases the meter registry. */
@@ -231,6 +258,10 @@ public final class E2EWorker implements AutoCloseable {
   public long counter(String name, String tagKey, String tagValue) {
     Counter counter = meterRegistry.find(name).tag(tagKey, tagValue).counter();
     return counter == null ? 0L : Math.round(counter.count());
+  }
+
+  public WorkerLifecycle lifecycle() {
+    return lifecycle;
   }
 
   public WorkerHeartbeatProducer heartbeatProducer() {
@@ -319,6 +350,7 @@ public final class E2EWorker implements AutoCloseable {
       return;
     }
     try {
+      lifecycle.close();
       heartbeatScheduler.shutdownNow();
       server.stopAccepting();
       coolingScheduler.stop();
@@ -338,6 +370,7 @@ public final class E2EWorker implements AutoCloseable {
     long maxDecisionAgeMs = 30_000L;
     long maxTrackedKeys = 10_000L;
     long retentionMs = 60_000L;
+    long warmupDurationMs = 0L;
     int coolQueueCapacity = 1_024;
     int hotQueueCapacity = 1_024;
     int maxActiveHotKeys = 1_000;
@@ -386,6 +419,11 @@ public final class E2EWorker implements AutoCloseable {
 
     public Spec maxActiveHotKeys(int maxActiveHotKeys) {
       this.maxActiveHotKeys = maxActiveHotKeys;
+      return this;
+    }
+
+    public Spec warmupDurationMs(long warmupDurationMs) {
+      this.warmupDurationMs = warmupDurationMs;
       return this;
     }
   }

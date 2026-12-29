@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
+import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import org.jspecify.annotations.Nullable;
 
@@ -532,7 +533,7 @@ public class SlidingWindowDetector {
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public long addCountAtSlice(String key, long count, long nowSlice) {
-    return recordCount(count, key, nowSlice, true, false);
+    return recordCount(count, key, nowSlice, true, false, false);
   }
 
   /**
@@ -546,7 +547,20 @@ public class SlidingWindowDetector {
    * @return the sum of the last {@link #windowSize} slices after adding {@code count}
    */
   public long addCountAtSlice(String key, long count, long nowSlice, boolean bypassGate) {
-    return recordCount(count, key, nowSlice, true, bypassGate);
+    return recordCount(count, key, nowSlice, true, bypassGate, false);
+  }
+
+  /**
+   * Records an access count during {@code WARMING}: skips the {@code sumRange} read while keeping
+   * the 4-bit admission gate and tracked-key cap enforced so cold floods cannot exhaust memory.
+   *
+   * @param key        the cache key; must not be {@code null}
+   * @param count      the positive number of accesses to record
+   * @param nowSlice   the batch's absolute slice number, from {@link #sliceIndex(long)}
+   * @param bypassGate {@code true} to bypass the admission gate (for effective {@code EXACT} rules)
+   */
+  public void recordWarmingCountAtSlice(String key, long count, long nowSlice, boolean bypassGate) {
+    recordCount(count, key, nowSlice, false, bypassGate, false);
   }
 
   /**
@@ -566,7 +580,7 @@ public class SlidingWindowDetector {
    * @throws NullPointerException if {@code key} is {@code null}
    */
   public void recordCountAtSlice(String key, long count, long nowSlice) {
-    recordCount(count, key, nowSlice, false, false);
+    recordCount(count, key, nowSlice, false, true, true);
   }
 
   /**
@@ -591,10 +605,18 @@ public class SlidingWindowDetector {
    * @param nowSlice   the caller's absolute slice number
    * @param needSum    whether the caller needs the sliding-window sum
    * @param bypassGate whether to skip the 4-bit admission gate when creating a window
+   * @param bypassCap  whether to bypass the tracked-key admission cap (already-hot keys only)
    * @return the sum over the last {@code windowSize} slices, or {@code 0} when the admission was
    *         refused or {@code needSum} is {@code false}
    */
-  private long recordCount(long count, String key, long nowSlice, boolean needSum, boolean bypassGate) {
+  private long recordCount(
+    long count,
+    String key,
+    long nowSlice,
+    boolean needSum,
+    boolean bypassGate,
+    boolean bypassCap
+  ) {
     // A slot holds a 32-bit saturating count, so the batch's long count is clamped once here and
     // every add below takes the int.
     int delta = (int) Math.min(count, Integer.MAX_VALUE);
@@ -602,26 +624,26 @@ public class SlidingWindowDetector {
     if (window == null) {
       int threshold = admitThreshold;
       AdmissionGate gate = admissionGate;
-      // Only the promotion path is gated, and only for deltas within the threshold: already-hot
+      // Only capped paths are gated, and only for deltas within the threshold: already-hot
       // reports feed LOW_QPS cool-down, exact-rule keys bypass absorption, and large deltas enter
       // directly so collision noise never inflates them.
-      if (needSum && !bypassGate && threshold > 0 && gate != null && delta <= threshold) {
+      if (!bypassCap && !bypassGate && threshold > 0 && gate != null && delta <= threshold) {
         int outcome = gate.record(key, delta, nowSlice, threshold);
         if (outcome < 0) {
-          return -outcome;
+          return needSum ? -outcome : 0L;
         }
         // Only the winning transition to ADMITTED carries priorAbsorbed (outcome > 0); concurrent
         // callers observing ADMITTED receive 0.
-        return admitAndRecord(delta + outcome, key, nowSlice, true);
+        return admitAndRecord(delta + outcome, key, nowSlice, needSum, false);
       }
-      return admitAndRecord(delta, key, nowSlice, needSum);
+      return admitAndRecord(delta, key, nowSlice, needSum, bypassCap);
     }
     long lastSlice = window.lastSlice;
     if (lastSlice < nowSlice && lastSlice != KeyWindow.EVICTED) {
       lastSlice = advance(window, nowSlice);
     }
     if (lastSlice == KeyWindow.EVICTED) {
-      return admitAndRecord(delta, key, nowSlice, needSum);
+      return admitAndRecord(delta, key, nowSlice, needSum, bypassCap);
     }
     return addToExisting(delta, nowSlice, lastSlice, needSum, window);
   }
@@ -814,20 +836,21 @@ public class SlidingWindowDetector {
    * already-hot report has a registry seat and must be recorded even at the cap, or the cool-down
    * reads zero for a key that is still being served.
    *
-   * @param delta    the count to install in a fresh window or add on a lost race, including any
-   *                 {@link AdmissionGate} prior count carried by the winning transition
-   * @param key      the key being admitted
-   * @param nowSlice the caller's absolute slice number
-   * @param needSum  whether to return the sliding-window sum
+   * @param delta     the count to install in a fresh window or add on a lost race, including any
+   *                  {@link AdmissionGate} prior count carried by the winning transition
+   * @param key       the key being admitted
+   * @param nowSlice  the caller's absolute slice number
+   * @param needSum   whether to return the sliding-window sum
+   * @param bypassCap whether to skip the tracked-key admission cap
    * @return the sliding-window sum, or {@code 0} when the cap refused the admission or
    *         {@code needSum} is {@code false}
    */
-  private long admitAndRecord(int delta, String key, long nowSlice, boolean needSum) {
+  private long admitAndRecord(int delta, String key, long nowSlice, boolean needSum, boolean bypassCap) {
     // An already-hot report carries its own seat: its window feeds the LOW_QPS cool-down, and a
     // refused window reads as silence and cools a key that is still being served. The hot set is
     // capped by the registry's seats, so admitting these windows cannot grow the table without
-    // bound; only a promotion candidate pays the tracked-key sample.
-    if (needSum && !reclaimer.tryAdmit(key, nowSlice, sampledEvictor)) {
+    // bound; candidate and warming reports pay the tracked-key sample.
+    if (!bypassCap && !reclaimer.tryAdmit(key, nowSlice, sampledEvictor)) {
       // A sampled tombstone is already gone, so the replacement is a new admission: it passes the
       // same soft-cap sample and saturation gate as a first touch.
       return 0L;
@@ -1243,6 +1266,31 @@ public class SlidingWindowDetector {
     List<ApproachingKey> ordered = new ArrayList<>(heap);
     ordered.sort(APPROACHING_WORSE_FIRST.reversed());
     return List.copyOf(ordered);
+  }
+
+  /**
+   * Walks live windows whose sum at {@code nowSlice} is at least {@code floor}, invoking
+   * {@code consumer} without allocating a collection or sorting.
+   *
+   * @param nowSlice absolute slice at which window sums are sampled
+   * @param floor    inclusive minimum window sum ({@code <= 0} matches nothing)
+   * @param consumer callback receiving {@code (key, windowSum)}
+   */
+  public void forEachWindowAbove(long nowSlice, long floor, ObjLongConsumer<String> consumer) {
+    if (floor <= 0L) {
+      return;
+    }
+    windows.forEach((key, window) -> {
+      long lastSlice = window.lastSlice;
+      if (lastSlice == KeyWindow.EVICTED || nowSlice - lastSlice > windowSize) {
+        return;
+      }
+      long silenceSlices = Math.max(0L, nowSlice - lastSlice);
+      long sum = sumWindow(window, lastSlice, (int) (windowSize + 1 - silenceSlices));
+      if (sum >= floor) {
+        consumer.accept(key, sum);
+      }
+    });
   }
 
   /**

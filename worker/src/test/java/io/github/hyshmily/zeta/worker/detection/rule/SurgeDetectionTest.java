@@ -116,8 +116,11 @@ class SurgeDetectionTest {
     // Late write for window 0 leaves active window 1 intact.
     assertThat(tracker.record("k", 0L, 999L)).isEqualTo(100.0d);
     // Jump ahead 3 windows (2 idle windows of gap => 0.75^2 decay after rolling 20 into 100 -> 80).
-    assertThat(tracker.record("k", 64L, 5L)).isEqualTo((0.25d * 20.0d + 0.75d * 100.0d) * 0.75d * 0.75d);
-    // Jump past max decay steps clears baseline completely.
+    double expectedDecayed = (0.25d * 20.0d + 0.75d * 100.0d) * 0.75d * 0.75d;
+    assertThat(tracker.currentBaseline("k", 64L)).isEqualTo(expectedDecayed);
+    assertThat(tracker.record("k", 64L, 5L)).isEqualTo(expectedDecayed);
+    // Read-only past max decay steps returns 0.0 without mutating the slot.
+    assertThat(tracker.currentBaseline("k", 16L * 100L)).isZero();
     assertThat(tracker.record("k", 16L * 100L, 5L)).isZero();
   }
 

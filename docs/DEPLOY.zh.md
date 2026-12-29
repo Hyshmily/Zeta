@@ -103,8 +103,8 @@ ZETA_APP_NAME=order-service \
 - `allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`、`capabilities.drop: [ALL]`
 - `/tmp` 挂载独立 `emptyDir`，`/etc/zeta` 只读挂载 ConfigMap，`/var/lib/zeta` 挂载持久化 PVC
 - `persistentVolumeClaimRetentionPolicy: { whenDeleted: Retain, whenScaled: Retain }`
-- 配置 `terminationGracePeriodSeconds: 45`、`lifecycle.preStop` `sleep 5`、`readinessProbe.periodSeconds: 5` 与 `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"`，使 `WorkerGracefulShutdown` 在排空 gRPC 前先置 `REFUSING_TRAFFIC`、立即广播 draining 心跳标记（`draining=true`，App 哈希环将新上报切离正在退出的 Worker，既有 `HeatLease` 保持有效）并等待 CoreDNS / EndpointSlices 摘除 Pod
-- `startupProbe`、`livenessProbe` 与 `readinessProbe` 均配置 `timeoutSeconds: 3`（详见 [MONITOR §1](MONITOR.zh.md#1-端点暴露与健康探针)）
+- 配置 `terminationGracePeriodSeconds: 45`、`lifecycle.preStop` `sleep 5`、`readinessProbe.periodSeconds: 5` 与 `ZETA_WORKER_SHUTDOWN_DRAIN_DELAY: "3s"`，使 `WorkerGracefulShutdown` 在排空 gRPC 前先置 `REFUSING_TRAFFIC`、立即广播 draining 心跳（`WorkerState.DRAINING`，App 哈希环将新上报切离正在退出的 Worker，既有 `HeatLease` 保持有效）并等待 CoreDNS / EndpointSlices 摘除 Pod
+- `startupProbe`、`livenessProbe` 与 `readinessProbe` 均配置 `timeoutSeconds: 3`（加入预热 `WARMING` 期 `readinessProbe` 保持 `200 UP` 以确保 CoreDNS / EndpointSlices 将新 Pod 暴露给 App 接收双写上报；详见 [MONITOR §1](MONITOR.zh.md#1-端点暴露与健康探针)）
 - Headless Service 同时暴露 `stream`（`9090`）与 `management`（`8080`），并附带 Prometheus 抓取注解
 - `NetworkPolicy` 默认允许同命名空间 Pod（`podSelector: {}`）访问 `9090`，以及 `monitoring` 命名空间访问 `8080`
 

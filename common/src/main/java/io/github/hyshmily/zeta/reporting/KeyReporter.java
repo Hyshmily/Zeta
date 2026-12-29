@@ -79,13 +79,19 @@ public interface KeyReporter {
   /**
    * A point-in-time read of the routing-drop counters.
    *
-   * @param unroutableKeys keys for which no captured target was resolved; the built-in ring
-   *                       retries an uncaptured owner on the admitted-target walk, so only a
-   *                       custom ring outside that set still lands here
-   * @param workerDeadKeys keys dropped because no Worker was alive
-   * @param refusedKeys    keys in batches the queue or shared offer budget refused
+   * @param unroutableKeys   keys for which no captured target was resolved; the built-in ring
+   *                         retries an uncaptured owner on the admitted-target walk, so only a
+   *                         custom ring outside that set still lands here
+   * @param workerDeadKeys   keys dropped because no Worker was alive
+   * @param refusedKeys      keys in batches the queue or shared offer budget refused
+   * @param dualReportedKeys keys duplicated to a warming shadow Worker alongside an active primary
    */
-  record RoutingStats(long unroutableKeys, long workerDeadKeys, long refusedKeys) {}
+  record RoutingStats(long unroutableKeys, long workerDeadKeys, long refusedKeys, long dualReportedKeys) {
+    /** Creates routing counters without dual-reported key counts. */
+    public RoutingStats(long unroutableKeys, long workerDeadKeys, long refusedKeys) {
+      this(unroutableKeys, workerDeadKeys, refusedKeys, 0L);
+    }
+  }
 
   /**
    * A point-in-time read of the dispatcher's counters.

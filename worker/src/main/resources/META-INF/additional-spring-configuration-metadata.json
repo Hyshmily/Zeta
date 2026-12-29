@@ -61,6 +61,11 @@
       "defaultValue": "0s"
     },
     {
+      "name": "zeta.worker.warmup-duration",
+      "type": "java.time.Duration",
+      "description": "Join warm-up duration before emitting ACTIVE heartbeats or promoting keys, armed on the first opened App session or first valid accepted report. Unset defaults to 2x effective window; 0s disables warm-up."
+    },
+    {
       "name": "zeta.worker.broadcast-rate.hot",
       "type": "java.lang.Integer",
       "description": "Sustained HOT decisions broadcast per second.",

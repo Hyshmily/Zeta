@@ -47,9 +47,10 @@ import org.jspecify.annotations.Nullable;
  * @param retentionMs               idle-window reclamation threshold
  * @param sweepIntervalMs           periodic window-reclamation and timer-repair cadence
  * @param coolingThreads            number of striped cool-down wheels (power of two)
- * @param maxHotKeys                HOT seat capacity
- * @param maxHotBroadcastsPerSecond HOT lane sustained send rate
+ * @param maxHotKeys                 HOT seat capacity
+ * @param maxHotBroadcastsPerSecond  HOT lane sustained send rate
  * @param maxCoolBroadcastsPerSecond COOL lane sustained send rate
+ * @param warmupDurationMs           join warm-up duration in milliseconds ({@code 0} disables warm-up)
  */
 @Slf4j
 public record DetectionSettings(
@@ -62,7 +63,8 @@ public record DetectionSettings(
   int coolingThreads,
   int maxHotKeys,
   int maxHotBroadcastsPerSecond,
-  int maxCoolBroadcastsPerSecond
+  int maxCoolBroadcastsPerSecond,
+  long warmupDurationMs
 ) {
   /** Internal slice count every window shares (power-of-two divisor of the default 1000ms window). */
   public static final int INTERNAL_SLICES = 8;
@@ -136,6 +138,7 @@ public record DetectionSettings(
       spec.getDetectionEnabled() != null ? spec.getDetectionEnabled() : base.isDetectionEnabled()
     );
     merged.setWindow(spec.getWindow() != null ? spec.getWindow() : base.getWindow());
+    merged.setWarmupDuration(spec.getWarmupDuration() != null ? spec.getWarmupDuration() : base.getWarmupDuration());
     merged.setHeartbeatInterval(base.getHeartbeatInterval());
     merged.setShutdownDrainDelay(base.getShutdownDrainDelay());
 
@@ -227,7 +230,8 @@ public record DetectionSettings(
       coolingThreads,
       maxHotKeys,
       maxHotBroadcastsPerSecond,
-      maxCoolBroadcastsPerSecond
+      maxCoolBroadcastsPerSecond,
+      warmupDurationMs
     );
   }
 
@@ -333,10 +337,12 @@ public record DetectionSettings(
       }
 
       long retentionMs = MIN_RETENTION_MS;
+      long warmupDurationMs = 0L;
       RuleSet ruleSet = null;
       if (window != null) {
         retentionMs = Math.max(MIN_RETENTION_MS, window.windowMs());
         checkIntervalMs = window.windowMs();
+        warmupDurationMs = resolveWarmupDuration(props.getWarmupDuration(), window);
         ruleSet = resolveRuleSet(props.getDefaults(), configuredRules);
       }
 
@@ -359,7 +365,8 @@ public record DetectionSettings(
         coolingThreads,
         props.getMaxHotKeys(),
         rate.getHot(),
-        rate.getCool()
+        rate.getCool(),
+        warmupDurationMs
       );
       if (emitWarnings) {
         settings.warn();
@@ -664,6 +671,24 @@ public record DetectionSettings(
       return new CoolParameters(coolCount, lowQpsForMs, checkIntervalMs);
     }
 
+    private long resolveWarmupDuration(@Nullable Duration raw, WindowGeometry resolvedWindow) {
+      if (raw == null) {
+        long windowMs = resolvedWindow.windowMs();
+        return windowMs <= Long.MAX_VALUE / 2L ? windowMs * 2L : Long.MAX_VALUE;
+      }
+      try {
+        long ms = raw.toMillis();
+        if (ms < 0L) {
+          errors.add("warmup-duration must be >= 0");
+          return 0L;
+        }
+        return ms;
+      } catch (ArithmeticException e) {
+        errors.add("warmup-duration exceeds the maximum supported millisecond value");
+        return 0L;
+      }
+    }
+
     private long millis(@Nullable Duration value, String name) {
       if (value == null) {
         errors.add(name + " is required");
@@ -687,6 +712,13 @@ public record DetectionSettings(
   void warn() {
     if (!enabled) {
       return;
+    }
+    if (warmupDurationMs > 0L && warmupDurationMs < window.windowMs()) {
+      log.warn(
+        "zeta.worker.warmup-duration ({}ms) is shorter than effective window ({}ms); windows may be incomplete on activation",
+        warmupDurationMs,
+        window.windowMs()
+      );
     }
     if (maxTrackedKeys > 0L && maxHotKeys > maxTrackedKeys) {
       log.warn(
