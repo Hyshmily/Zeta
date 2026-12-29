@@ -95,18 +95,20 @@ zeta:
       "users:*":
         prewarm: CLUSTER
         keep-warm: ANY
+      "catalog:{0}:{1}":
+        prewarm: OFF
 ```
 
-| 配置项                       | 默认值   | 校验与说明                                                                                                                                                                                                                                                                                                                                               |
-| ---------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `zeta.cache.max-size`        | `100000` | `>= 1`。全局单张 L1 Caffeine 表的最大条目数。如需切换为按权重驱逐，注册 `@Bean` [`ZetaCacheCustomizer`](EXTENSIONS.zh.md#5-定制-l1-caffeinezetacachecustomizer-与-zetacachebuilder) 调用 `builder.maximumWeight(long, ToIntBiFunction<String, Object>)`；定制器在 Zeta 应用 `zeta.cache.max-size` 兜底前执行，可覆盖按条数限制而不会在 Caffeine 内冲突。 |
-| `zeta.cache.hard-ttl`        | `5m`     | `Duration`、裸毫秒数或 `permanent`。留空解析为 `5m`；有限值须落在 `[1, 2147483647000]` ms（`TtlPolicy.TTL_MAX_MS`）；`off` 与非正值在绑定期直接失败。                                                                                                                                                                                                    |
-| `zeta.cache.ttl-jitter`      | `0.05`   | `[0.0, 1.0]`。单向提前抖动比例（偏移落在 `[-(ttl * ratio), 0]`）；`0` 关闭抖动。                                                                                                                                                                                                                                                                         |
-| `zeta.warm.enabled`          | `true`   | 后台预热与保活续期（Keep-Warm）总开关。                                                                                                                                                                                                                                                                                                                  |
-| `zeta.warm.prewarm`          | `OFF`    | 全局冷预热触发器（`OFF` / `LOCAL` / `CLUSTER` / `ANY`）。仅注册 Loader 不会自动开启预热。                                                                                                                                                                                                                                                                |
-| `zeta.warm.keep-warm`        | `OFF`    | 全局保活续期（Keep-Warm）触发器（`OFF` / `LOCAL` / `CLUSTER` / `ANY`），与 `softTtl` 相互独立。                                                                                                                                                                                                                                                          |
-| `zeta.warm.keep-warm-jitter` | `0.15`   | 有限值 `[0.0, 0.5]`。在安全提前量之上叠加的单向提前抖动比例，用于打散同时到期的续期任务（钳制 `>= 200ms`）；`0.0` 关闭抖动。                                                                                                                                                                                                                             |
-| `zeta.warm.overrides`        | `{}`     | 按精确 Key 或尾部 `*` 前缀覆盖触发器（仅限 `prewarm` / `keep-warm`），优先级高于编程式配置与全局默认值。见 [API §4](API.zh.md#4-模式策略与后台预热zetakeypolicyconfigurer)。                                                                                                                                                                             |
+| 配置项                       | 默认值   | 校验与说明                                                                                                                                                                                                                                                                                                                                                       |
+| ---------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `zeta.cache.max-size`        | `100000` | `>= 1`。全局单张 L1 Caffeine 表的最大条目数。如需切换为按权重驱逐，注册 `@Bean` [`ZetaCacheCustomizer`](EXTENSIONS.zh.md#5-定制-l1-caffeinezetacachecustomizer-与-zetacachebuilder) 调用 `builder.maximumWeight(long, ToIntBiFunction<String, Object>)`；定制器在 Zeta 应用 `zeta.cache.max-size` 兜底前执行，可覆盖按条数限制而不会在 Caffeine 内冲突。         |
+| `zeta.cache.hard-ttl`        | `5m`     | `Duration`、裸毫秒数或 `permanent`。留空解析为 `5m`；有限值须落在 `[1, 2147483647000]` ms（`TtlPolicy.TTL_MAX_MS`）；`off` 与非正值在绑定期直接失败。                                                                                                                                                                                                            |
+| `zeta.cache.ttl-jitter`      | `0.05`   | `[0.0, 1.0]`。单向提前抖动比例（偏移落在 `[-(ttl * ratio), 0]`）；`0` 关闭抖动。                                                                                                                                                                                                                                                                                 |
+| `zeta.warm.enabled`          | `true`   | 后台预热与保活续期（Keep-Warm）总开关。                                                                                                                                                                                                                                                                                                                          |
+| `zeta.warm.prewarm`          | `OFF`    | 全局冷预热触发器（`OFF` / `LOCAL` / `CLUSTER` / `ANY`）。仅注册 Loader 不会自动开启预热。                                                                                                                                                                                                                                                                        |
+| `zeta.warm.keep-warm`        | `OFF`    | 全局保活续期（Keep-Warm）触发器（`OFF` / `LOCAL` / `CLUSTER` / `ANY`），与 `softTtl` 相互独立。                                                                                                                                                                                                                                                                  |
+| `zeta.warm.keep-warm-jitter` | `0.15`   | 有限值 `[0.0, 0.5]`。在安全提前量之上叠加的单向提前抖动比例，用于打散同时到期的续期任务（钳制 `>= 200ms`）；`0.0` 关闭抖动。                                                                                                                                                                                                                                     |
+| `zeta.warm.overrides`        | `{}`     | 按精确 Key、复合模板（YAML 中务必加引号，如 `"catalog:{0}:{1}"`）或尾部 `*` 前缀覆盖触发器（仅限 `prewarm` / `keep-warm`）。模板键按骨架规范化（`"catalog:{categoryId}:{page}"`、`"catalog:{0}:{1}"` 与 `"catalog:{}:{}"` 等价，重复声明会在启动期失败）。优先级高于编程式配置与全局默认值。见 [API §4](API.zh.md#4-模式策略与后台预热zetakeypolicyconfigurer)。 |
 
 ---
 
@@ -141,7 +143,7 @@ zeta:
 
 ## 5. 熔断保护（Circuit Breaker）
 
-按解析出的 Key 模式（精确 Key、最长匹配前缀或 `_default`）独立分片统计。因启用后会改变未命中失败语义，默认关闭。
+按解析出的 Key 模式（精确 Key、规范化模板如 `"catalog:{0}:{1}"`、最长匹配前缀或 `_default`）独立分片统计。因启用后会改变未命中失败语义，默认关闭。
 
 ```yaml
 zeta:

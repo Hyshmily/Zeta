@@ -5,9 +5,12 @@
 Two App instances (`app-1` on `:8081`, `app-2` on `:8082`) and two Zeta Workers (`worker-1`, `worker-2`)
 running locally via Docker Compose. Low Worker thresholds (`hot-qps: 20`, `cool-qps: 5`, `cool-for: 10s`)
 let the demo complete `HOT -> peer prewarm -> Keep-Warm -> cross-node invalidation -> COOL` in seconds.
-The App demonstrates pattern TTL inheritance (`ZetaKeyPolicyConfigurer`), batch `zeta.getAll` (`GET /items?ids=a,b`),
-`HeatListener`, `SyncListener`, `ZetaErrorListener`, shared stream auth tokens (`zeta.transport.auth-tokens`),
-readiness/liveness probes, and hardened non-root layered containers.
+The App demonstrates unified multi-parameter `@ZetaCached` templates (`catalog:{categoryId}:{page}`),
+Meet-in-the-Middle decoding (`tenants:{tenantId}:{region}:{itemId}` with embedded colons such as `org:acme`),
+explicit Spring-managed `KeyDecoder` (`orders:{tenant}:{orderId}`), pattern TTL inheritance (`ZetaKeyPolicyConfigurer`),
+batch `zeta.getAll` (`GET /items?ids=a,b`), `HeatListener`, `SyncListener`, `ZetaErrorListener`, shared stream
+auth tokens (`zeta.transport.auth-tokens`), readiness/liveness probes, Prometheus metrics (`/actuator/prometheus`),
+and hardened non-root layered containers.
 
 See the real-time QPS and cross-node hit-rate charts at the top of the [repository README](../../README.md).
 
@@ -64,17 +67,36 @@ curl -s "http://127.0.0.1:8081/items?ids=a,b"
 ## Expected Output
 
 ```text
-[1/5] Waiting for app-1 and app-2 health plus 2 connected Workers...
-      app-2 before burst (hot-1700000000): resident=False originLoads=0
-[2/5] Bursting GET http://127.0.0.1:8081/items/hot-1700000000 until Worker broadcasts HOT...
-      app-1 clusterHot=True keepWarmArmed=True originLoads=1
-      app-2 clusterHot=True resident=True keepWarmArmed=False originLoads=1
-[3/5] Reading prewarmed item on app-2 (expecting L1 hit with zero extra origin load)...
-      app-2 item={'id': 'hot-1700000000', 'name': 'Item hot-1700000000'} originLoads=1 cacheHits=1 keepWarmArmed=True
-[4/5] Updating item on app-1 and verifying cross-node invalidation on app-2...
-      app-1 wrote {'id': 'hot-1700000000', 'name': 'Updated by app-1'}; app-2 peek confirmed resident=False
-[5/5] Waiting for COOL broadcast (cool-for=10s)...
-      PASS: both app-1 and app-2 returned to clusterHot=False
+[0/3] Waiting for app-1 and app-2 health plus 2 connected Workers...
+[composite 1/5] Confirming all 3 composite keys are cold on app-2...
+                catalog-template: key=catalog:1700000000:2 resident=False clusterHot=False
+                tenant-meet-in-middle: key=tenants:org:acme:EU:1700000000 resident=False clusterHot=False
+                order-key-decoder: key=orders:org:acme:ord-1700000000 resident=False clusterHot=False
+[composite 2/5] Bursting app-1 for all 3 composite keys until Worker promotes HOT & app-2 prewarms...
+                catalog-template: HOT + app-2 auto-prewarmed (key=catalog:1700000000:2 loads=1 gen=1)
+                tenant-meet-in-middle: HOT + app-2 auto-prewarmed (key=tenants:org:acme:EU:1700000000 loads=1 gen=1)
+                order-key-decoder: HOT + app-2 auto-prewarmed (key=orders:org:acme:ord-1700000000 loads=1 gen=1)
+[composite 3/5] Reading each prewarmed key once on app-2 (expecting L1 hit with 0 extra origin load)...
+                catalog-template: L1 HIT ok loads=1 gen=1 keepWarmArmed=True
+                tenant-meet-in-middle: L1 HIT ok loads=1 gen=1 keepWarmArmed=True
+                order-key-decoder: L1 HIT ok loads=1 gen=1 keepWarmArmed=True
+[composite 4/5] Keeping keys HOT via app-1 only; proving 2 keepWarm cycles on app-2 (1 L1-hit read per cycle for local-read gate)...
+                catalog-template: cycle #1 refreshed (loads 1 -> 2, gen=2); gate L1-hit OK
+                tenant-meet-in-middle: cycle #1 refreshed (loads 1 -> 2, gen=2); gate L1-hit OK
+                order-key-decoder: cycle #1 refreshed (loads 1 -> 2, gen=2); gate L1-hit OK
+                catalog-template: cycle #2 refreshed (loads 1 -> 3, gen=3, clusterHot=True)
+                tenant-meet-in-middle: cycle #2 refreshed (loads 1 -> 3, gen=3, clusterHot=True)
+                order-key-decoder: cycle #2 refreshed (loads 1 -> 3, gen=3, clusterHot=True)
+[composite 5/5] Stopping app-1 traffic; waiting for COOL and asserting 0 post-COOL keepWarm loads...
+                all COOL & disarmed; baseline loads={'catalog-template': 3, 'tenant-meet-in-middle': 3, 'order-key-decoder': 3}; waiting 12s (> hardTtl 8s + softTtl 3s)...
+                catalog-template: post-COOL OK (loads=3, resident=False)
+                tenant-meet-in-middle: post-COOL OK (loads=3, resident=False)
+                order-key-decoder: post-COOL OK (loads=3, resident=False)
+[items] Bursting GET http://127.0.0.1:8081/items/hot-1700000000 until HOT, prewarm, PUT invalidation, and COOL...
+        prewarm+hit OK item={'id': 'hot-1700000000', 'name': 'Item hot-1700000000'} originLoads=1 cacheHits=10
+        cross-node PUT invalidation OK (app-2 resident=False)
+        items COOL OK
+PASS: composite (template, Meet-in-the-Middle, KeyDecoder) and items lifecycles verified end-to-end
 ```
 
 ## Test

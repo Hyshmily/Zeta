@@ -52,7 +52,7 @@
 ## 工作机制一览
 
 ```java
-@ZetaCached(key = "#id", keyPrefix = "users:", hardTtl = "5m", softTtl = "30s")
+@ZetaCached(pattern = "users:{id}", hardTtl = "5m", softTtl = "30s")
 public User findUser(Long id) {
   return userRepo.findById(id);
 }

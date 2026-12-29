@@ -172,6 +172,16 @@ class ParameterBindingsTest {
     assertThat(ParameterBindings.of(ObjectParent.class, method, names(method)).mayContainArray()).isTrue();
   }
 
+  @Test
+  void covariantArrayPassedToFixedArityAdaptCopiesIntoObjectArray() {
+    Object[][] rows = { new Object[] { "a", "b" } };
+
+    Object[] packed = ParameterBindings.pack(new Class<?>[] { String[].class }, false, rows);
+
+    assertThat(packed).hasExactlyElementsOfTypes(String[].class);
+    assertThat((String[]) packed[0]).containsExactly("a", "b");
+  }
+
   private ParameterBindings bindingsOf(String name) {
     for (Method method : ParameterBindingsTest.class.getMethods()) {
       if (method.getName().equals(name)) {

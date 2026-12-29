@@ -17,88 +17,162 @@ package io.github.hyshmily.zeta.policy;
 
 import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.util.Internal;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
-import lombok.Getter;
 import org.jspecify.annotations.Nullable;
 
 /**
- * One key pattern: a business key matched exactly, or a business-key prefix written with a trailing
- * {@code '*'}.
+ * One key pattern: an exact business key, a trailing-{@code '*'} prefix family, or a flat-key
+ * template ({@code "catalog:{0}:{1}"}, {@code "users:{id}:profile"}).
  *
- * <p><b>Two shapes, one syntax.</b> {@code "users:*"} means {@code key.startsWith("users:")}, and
- * {@code "home_banner"} means {@code key.equals("home_banner")}. The trailing-star form exists so a
- * YAML override ({@code zeta.warm.overrides}) and a programmatic registration
- * ({@link KeyPolicyRegistry#pattern(String, java.util.function.Consumer)}) spell one rule the same
- * way, and so a reader can tell "this rule covers a family" from "this rule covers one key" without
- * consulting the matcher.
+ * <p><b>Canonical identity.</b> Every template normalizes its slot names to positional
+ * {@code {0}}, {@code {1}}, ... so {@code "catalog:{categoryId}:{page}"},
+ * {@code "catalog:{0}:{1}"}, and {@code "catalog:{}:{}"} share one canonical spelling
+ * ({@code "catalog:{0}:{1}"}), one {@link #equals}/{@link #hashCode} identity, and one breaker
+ * shard. A single-slot template with an empty trailing literal ({@code "users:{id}"}) collapses to
+ * {@link Kind#PREFIX} ({@code "users:*"}), so YAML overrides, programmatic prefixes, and templates
+ * share one rule.
  *
- * <p><b>Three refusals, all at parse time.</b> A middle wildcard ({@code "users:*:profile"}) and a
- * bare {@code "*"} are rejected: neither has a meaning this library implements, and a caller who
- * writes one means Glob or "every key" — silently matching nothing, or matching everything, is the
- * wrong answer to both. A blank pattern is rejected for the same reason. Every refusal throws
- * {@link IllegalArgumentException} while the declaration is being read, so a mistyped pattern fails
- * startup instead of producing a rule that never fires.
+ * <p><b>Validation.</b> Blank patterns, bare {@code "*"}, wildcards outside the final character,
+ * mixing {@code '*'} with {@code '{'}/{@code '}'}, blank leading literals, empty internal
+ * separators, unbalanced braces, and invalid slot tokens fail with
+ * {@link IllegalArgumentException}.
  *
- * <p><b>Prefixes overlap.</b> Flat keys have no delimiter discipline, so {@code "users:"} is a
- * prefix of {@code "users:vip:"}: both patterns can match one key. {@link KeyPattern#parse} does
- * not rank them; the registry that stores them orders its candidates longest-first, so the most
- * specific pattern wins (exact match &gt; longest prefix &gt; global default).
- *
- * <pre>{@code
- * KeyPattern family = KeyPattern.parse("users:*");
- * family.matches("users:42");      // true
- * family.matches("users:vip:1");   // true
- * family.matches("users");         // false (missing delimiter)
- *
- * KeyPattern exact = KeyPattern.parse("home_banner");
- * exact.matches("home_banner");    // true
- * exact.matches("home_banner_v2"); // false
- *
- * KeyPattern.parse("*");                // throws IllegalArgumentException
- * KeyPattern.parse("users:*:profile");  // throws IllegalArgumentException
- * }</pre>
+ * <p><b>Deterministic precedence.</b> {@link #PRECEDENCE} orders non-exact rules by longest
+ * leading literal, then {@link Kind#TEMPLATE} before {@link Kind#PREFIX}, then total literal
+ * length descending, then slot count descending, then canonical spelling ascending.
  */
 @Internal
 public final class KeyPattern {
 
-  /**
-   * {@code true} for a trailing-star pattern, {@code false} for an exact one.
-   * -- GETTER --
-   * Returns whether this pattern is a trailing-{@code '*'} prefix family rather than an exact key.
-   *
-   * @return {@code true} for a prefix pattern, {@code false} for an exact pattern
-   */
-  @Getter
-  private final boolean prefix;
+  /** Shape of a parsed key pattern. */
+  public enum Kind {
+    /** Trailing-{@code '*'} prefix family ({@code "users:*"}). */
+    PREFIX,
+    /** Multi-slot or bounded flat-key template ({@code "catalog:{0}:{1}"}). */
+    TEMPLATE,
+    /** One exact business key ({@code "home_banner"}). */
+    EXACT,
+  }
 
-  /** The text matched against the key ({@code "users:"}, or the whole key for an exact pattern). */
-  private final String literal;
+  /** Matching precedence order across non-exact rules (highest precedence first). */
+  public static final Comparator<KeyPattern> PRECEDENCE = (a, b) -> {
+    int cmp = Integer.compare(b.literal.length(), a.literal.length());
+    if (cmp != 0) {
+      return cmp;
+    }
+    cmp = Boolean.compare(b.isTemplate(), a.isTemplate());
+    if (cmp != 0) {
+      return cmp;
+    }
+    cmp = Integer.compare(b.totalLiteralLength, a.totalLiteralLength);
+    if (cmp != 0) {
+      return cmp;
+    }
+    cmp = Integer.compare(b.slotCount, a.slotCount);
+    if (cmp != 0) {
+      return cmp;
+    }
+    return a.raw.compareTo(b.raw);
+  };
 
-  /** The pattern exactly as the operator or configurer wrote it ({@code "users:*"}). */
+  /** Inheritance freeze order: parents before children ({@code PREFIX}, then {@code TEMPLATE}, then {@code EXACT}). */
+  public static final Comparator<KeyPattern> PARENTS_FIRST = Comparator.comparingInt((KeyPattern p) -> p.kind.ordinal())
+    .thenComparingInt(p -> p.literal.length())
+    .thenComparingInt(p -> p.totalLiteralLength)
+    .thenComparingInt(p -> p.slotCount)
+    .thenComparing(KeyPattern::raw);
+
+  private static final String[] EMPTY_STRINGS = new String[0];
+
+  private final Kind kind;
   private final String raw;
+  private final int slotCount;
+  private final int minLength;
+  private final String literal;
+  private final String[] literals;
+  private final int totalLiteralLength;
 
-  private KeyPattern(String raw, String literal, boolean prefix) {
+  private KeyPattern(
+    Kind kind,
+    String raw,
+    String literal,
+    String[] literals,
+    int slotCount,
+    int totalLiteralLength,
+    int minLength
+  ) {
+    this.kind = kind;
     this.raw = raw;
     this.literal = literal;
-    this.prefix = prefix;
+    this.literals = literals;
+    this.slotCount = slotCount;
+    this.totalLiteralLength = totalLiteralLength;
+    this.minLength = minLength;
   }
 
   /**
-   * Parses one pattern: {@code "users:*"} for a prefix family, or an exact business key.
+   * Parsed pattern preserving the author's slot tokens and whether a prefix used explicit {@code '*'}.
    *
-   * @param pattern the configured pattern ({@code "users:*"} or an exact key)
-   * @return the parsed pattern
-   * @throws IllegalArgumentException when {@code pattern} is null, blank, a bare {@code "*"}, or
-   *                                  carries a {@code '*'} anywhere but its last character
+   * @param pattern          the canonical pattern identity
+   * @param literals         template literals ({@code k + 1} entries for templates and collapsed
+   *                         prefixes; empty for exact keys and explicit wildcards)
+   * @param slotTokens       raw slot names ({@code ""}, canonical index, or Java identifier)
+   * @param explicitWildcard {@code true} when written with a trailing {@code '*'}
+   */
+  public record ParsedTemplate(KeyPattern pattern, String[] literals, String[] slotTokens, boolean explicitWildcard) {}
+
+  /**
+   * Parses one exact, prefix, or template pattern into its canonical {@link KeyPattern}.
+   *
+   * @param pattern the configured pattern text
+   * @return the canonical parsed pattern
+   * @throws IllegalArgumentException when {@code pattern} is null, blank, or syntactically invalid
    */
   public static KeyPattern parse(String pattern) {
+    return parseTemplate(pattern).pattern();
+  }
+
+  /**
+   * Parses one pattern while retaining its original slot tokens for parameter binding.
+   *
+   * @param pattern the configured pattern text
+   * @return the canonical pattern alongside raw literals, slot tokens, and wildcard flag
+   * @throws IllegalArgumentException when {@code pattern} is null, blank, or syntactically invalid
+   */
+  public static ParsedTemplate parseTemplate(String pattern) {
     if (CacheKeysPolicy.invalidCacheKey(pattern)) {
       throw new IllegalArgumentException("key pattern must not be null or blank");
     }
     int star = pattern.indexOf('*');
-    if (star < 0) {
-      return new KeyPattern(pattern, pattern, false);
+    int open = pattern.indexOf('{');
+    int close = pattern.indexOf('}');
+    if (star >= 0) {
+      if (open >= 0 || close >= 0) {
+        throw new IllegalArgumentException(
+          "wildcard '*' cannot be combined with template braces '{...}', got: " + CacheKeysPolicy.formatForLog(pattern)
+        );
+      }
+      return parsePrefix(pattern, star);
     }
+    if (open < 0 && close < 0) {
+      KeyPattern exact = new KeyPattern(
+        Kind.EXACT,
+        pattern,
+        pattern,
+        EMPTY_STRINGS,
+        0,
+        pattern.length(),
+        pattern.length()
+      );
+      return new ParsedTemplate(exact, EMPTY_STRINGS, EMPTY_STRINGS, false);
+    }
+    return parseBraces(pattern);
+  }
+
+  private static ParsedTemplate parsePrefix(String pattern, int star) {
     if (star != pattern.length() - 1) {
       throw new IllegalArgumentException(
         "wildcard '*' is only allowed at the end of a pattern (e.g. \"users:*\"), got: " +
@@ -114,82 +188,264 @@ public final class KeyPattern {
     if (literal.isBlank()) {
       throw new IllegalArgumentException("key pattern prefix must not be blank");
     }
-    return new KeyPattern(pattern, literal, true);
+    KeyPattern prefix = new KeyPattern(
+      Kind.PREFIX,
+      pattern,
+      literal,
+      EMPTY_STRINGS,
+      0,
+      literal.length(),
+      literal.length()
+    );
+    return new ParsedTemplate(prefix, EMPTY_STRINGS, EMPTY_STRINGS, true);
+  }
+
+  private static ParsedTemplate parseBraces(String pattern) {
+    List<String> literals = new ArrayList<>(4);
+    List<String> tokens = new ArrayList<>(3);
+    int length = pattern.length();
+    int cursor = 0;
+
+    while (cursor < length) {
+      int open = pattern.indexOf('{', cursor);
+      int close = pattern.indexOf('}', cursor);
+      if (close >= 0 && (open < 0 || close < open)) {
+        throw new IllegalArgumentException("unmatched '}' in key pattern: " + CacheKeysPolicy.formatForLog(pattern));
+      }
+      if (open < 0) {
+        literals.add(pattern.substring(cursor));
+        break;
+      }
+      literals.add(pattern.substring(cursor, open));
+      int tokenEnd = pattern.indexOf('}', open + 1);
+      if (tokenEnd < 0) {
+        throw new IllegalArgumentException("unmatched '{' in key pattern: " + CacheKeysPolicy.formatForLog(pattern));
+      }
+      String token = pattern.substring(open + 1, tokenEnd);
+      if (token.indexOf('{') >= 0) {
+        throw new IllegalArgumentException("nested '{' in key pattern: " + CacheKeysPolicy.formatForLog(pattern));
+      }
+      validateSlotToken(pattern, token);
+      tokens.add(token);
+      cursor = tokenEnd + 1;
+      if (cursor == length) {
+        literals.add("");
+      }
+    }
+
+    int slotCount = tokens.size();
+    String leading = literals.get(0);
+    if (leading.isBlank()) {
+      throw new IllegalArgumentException(
+        "key pattern template must begin with a non-blank literal prefix, got: " + CacheKeysPolicy.formatForLog(pattern)
+      );
+    }
+    int totalLiteralLength = 0;
+    for (int i = 0; i < literals.size(); i++) {
+      String part = literals.get(i);
+      if (i > 0 && i < slotCount && part.isEmpty()) {
+        throw new IllegalArgumentException(
+          "adjacent template slots require a non-empty literal separator, got: " + CacheKeysPolicy.formatForLog(pattern)
+        );
+      }
+      totalLiteralLength += part.length();
+    }
+
+    String[] literalArray = literals.toArray(String[]::new);
+    String[] tokenArray = tokens.toArray(String[]::new);
+    if (slotCount == 1 && literalArray[1].isEmpty()) {
+      KeyPattern collapsed = new KeyPattern(
+        Kind.PREFIX,
+        leading + "*",
+        leading,
+        EMPTY_STRINGS,
+        0,
+        leading.length(),
+        leading.length()
+      );
+      return new ParsedTemplate(collapsed, literalArray, tokenArray, false);
+    }
+
+    StringBuilder canonical = new StringBuilder(totalLiteralLength + slotCount * 4);
+    for (int i = 0; i < slotCount; i++) {
+      canonical.append(literalArray[i]).append('{').append(i).append('}');
+    }
+    canonical.append(literalArray[slotCount]);
+    KeyPattern template = new KeyPattern(
+      Kind.TEMPLATE,
+      canonical.toString(),
+      leading,
+      literalArray,
+      slotCount,
+      totalLiteralLength,
+      totalLiteralLength + slotCount
+    );
+    return new ParsedTemplate(template, literalArray, tokenArray, false);
+  }
+
+  private static void validateSlotToken(String pattern, String token) {
+    if (token.isEmpty() || parseSlotIndex(token) >= 0) {
+      return;
+    }
+    if (!isJavaIdentifier(token)) {
+      throw new IllegalArgumentException(
+        "invalid template slot '{" +
+          CacheKeysPolicy.formatForLog(token) +
+          "}' in key pattern: " +
+          CacheKeysPolicy.formatForLog(pattern)
+      );
+    }
   }
 
   /**
-   * Returns the pattern exactly as written: {@code "users:*"} for a prefix family, or the exact
-   * key. This is the spelling used in logs, error messages and YAML override names.
+   * Parses a canonical non-negative positional slot index ({@code "0"}, {@code "1"}, ...) without
+   * leading zeros or signs.
    *
-   * @return the raw pattern text
+   * @param token the raw slot token inside braces
+   * @return the non-negative index, or {@code -1} when {@code token} is not a positional index
+   */
+  public static int parseSlotIndex(String token) {
+    int length = token.length();
+    if (length == 0 || length > 10 || (length > 1 && token.charAt(0) == '0')) {
+      return -1;
+    }
+    long value = 0L;
+    for (int i = 0; i < length; i++) {
+      int digit = token.charAt(i) - '0';
+      if (digit < 0 || digit > 9) {
+        return -1;
+      }
+      value = value * 10L + digit;
+    }
+    return value <= Integer.MAX_VALUE ? (int) value : -1;
+  }
+
+  private static boolean isJavaIdentifier(String token) {
+    if (!Character.isJavaIdentifierStart(token.charAt(0))) {
+      return false;
+    }
+    for (int i = 1; i < token.length(); i++) {
+      if (!Character.isJavaIdentifierPart(token.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Returns this pattern's shape. */
+  public Kind kind() {
+    return kind;
+  }
+
+  /** Returns whether this pattern is a trailing-{@code '*'} prefix family. */
+  public boolean isPrefix() {
+    return kind == Kind.PREFIX;
+  }
+
+  /** Returns whether this pattern is a template pattern. */
+  public boolean isTemplate() {
+    return kind == Kind.TEMPLATE;
+  }
+
+  /** Returns whether this pattern is an exact business key. */
+  public boolean isExact() {
+    return kind == Kind.EXACT;
+  }
+
+  /**
+   * Returns the canonical pattern spelling ({@code "users:*"}, {@code "catalog:{0}:{1}"}, or the
+   * exact key).
    */
   public String raw() {
     return raw;
   }
 
-  /**
-   * Returns the literal matched against the key: {@code "users:"} for the prefix pattern
-   * {@code "users:*"}, or the whole key for an exact pattern.
-   *
-   * @return the matched literal
-   */
+  /** Returns the leading literal for prefix/template patterns, or the full key for exact patterns. */
   public String literal() {
     return literal;
   }
 
+  /** Returns the slot count for templates, or {@code 0} for prefix and exact patterns. */
+  public int slotCount() {
+    return slotCount;
+  }
+
+  /** Returns the circuit-breaker shard identifier ({@link #raw()} for templates, {@link #literal()} otherwise). */
+  public String shardKey() {
+    return kind == Kind.TEMPLATE ? raw : literal;
+  }
+
   /**
-   * Whether this prefix pattern is {@code child}'s strict parent — the relation the freeze uses to
-   * inherit a loader, a TTL and an undeclared trigger.
+   * Whether this pattern is {@code child}'s strict parent for inheritance.
    *
-   * <p><b>An exact key inherits too.</b> {@code "home:banner"} sits under {@code "home:*"} when the
-   * operator declared one: a single-key rule that names only a TTL still wants the family's loader,
-   * and refusing that would make a one-off override restate a value path it cannot express. A
-   * prefix child additionally has to be strictly longer, so a pattern is never its own parent.
+   * <p>A {@link Kind#PREFIX} is parent of strictly longer prefixes, any template whose leading
+   * literal starts with the prefix (including equal leading literals), and any matching exact key.
+   * A {@link Kind#TEMPLATE} is parent of any exact key it matches.
    *
-   * @param child the pattern that may inherit from this one (never {@code null})
-   * @return whether this pattern is {@code child}'s parent
-   * @throws NullPointerException when {@code child} is {@code null}
+   * @param child the candidate child pattern
+   * @return whether {@code child} inherits from this pattern
    */
   public boolean isParentOf(KeyPattern child) {
     Objects.requireNonNull(child, "child");
-    return (
-      this.prefix &&
-      (!child.prefix || this.literal.length() < child.literal.length()) &&
-      child.literal.startsWith(this.literal)
-    );
+    return switch (kind) {
+      case PREFIX -> (child.kind != Kind.PREFIX || literal.length() < child.literal.length()) &&
+        child.literal.startsWith(literal);
+      case TEMPLATE -> child.kind == Kind.EXACT && matches(child.literal);
+      case EXACT -> false;
+    };
   }
 
   /**
-   * Tests one key against this pattern: a prefix pattern answers {@code key.startsWith(literal)},
-   * an exact pattern answers {@code key.equals(literal)}. The match is plain text with no
-   * delimiter awareness, so {@code "users:*"} matches both {@code "users:42"} and
-   * {@code "users:vip:1"}.
+   * Tests one business key against this pattern without allocating.
    *
-   * @param key the business key (never {@code null})
-   * @return whether this pattern selects the key
-   * @throws NullPointerException when {@code key} is {@code null}
+   * <p>For templates, each internal separator {@code L_j} is located from {@code cursor + 1} so
+   * every slot spans at least one character, and {@code cursor < end} guarantees no internal
+   * separator overlaps the trailing literal {@code L_k}.
+   *
+   * @param key the business key
+   * @return whether this pattern matches {@code key}
    */
   public boolean matches(String key) {
     Objects.requireNonNull(key, "key");
-    return prefix ? key.startsWith(literal) : key.equals(literal);
+    return switch (kind) {
+      case EXACT -> key.equals(literal);
+      case PREFIX -> key.startsWith(literal);
+      case TEMPLATE -> matchesTemplate(key);
+    };
   }
 
-  /**
-   * Two patterns are equal when their raw spelling and shape both match. An exact key
-   * ({@code "users:"}) and a prefix family ({@code "users:*"}) have different shapes and spellings
-   * and are therefore not equal.
-   *
-   * @param other the object to compare with
-   * @return whether {@code other} is an equal pattern
-   */
+  private boolean matchesTemplate(String key) {
+    if (key.length() < minLength || !key.startsWith(literal)) {
+      return false;
+    }
+    String tail = literals[slotCount];
+    if (!tail.isEmpty() && !key.endsWith(tail)) {
+      return false;
+    }
+    int end = key.length() - tail.length();
+    int cursor = literal.length();
+    for (int j = 1; j < slotCount; j++) {
+      String sep = literals[j];
+      int pos = key.indexOf(sep, cursor + 1);
+      if (pos < 0) {
+        return false;
+      }
+      cursor = pos + sep.length();
+      if (cursor >= end) {
+        return false;
+      }
+    }
+    return cursor < end;
+  }
+
   @Override
   public boolean equals(@Nullable Object other) {
-    return other instanceof KeyPattern pattern && prefix == pattern.prefix && raw.equals(pattern.raw);
+    return other instanceof KeyPattern pattern && kind == pattern.kind && raw.equals(pattern.raw);
   }
 
   @Override
   public int hashCode() {
-    return 31 * raw.hashCode() + Boolean.hashCode(prefix);
+    return 31 * raw.hashCode() + kind.hashCode();
   }
 
   @Override

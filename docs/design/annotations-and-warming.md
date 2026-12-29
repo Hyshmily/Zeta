@@ -21,9 +21,10 @@ Spring AOP cache annotations (`@ZetaCached`, `@ZetaPut` / `@ZetaPuts`, `@ZetaInv
 "not specified" and "explicitly disable" prevented an annotation from vetoing a pattern or global
 warming policy. `WarmTrigger` (`INHERIT`, `OFF`, `LOCAL`, `CLUSTER`, `ANY`) separates leaving
 ownership to `ZetaKeyPolicyConfigurer` / `zeta.warm.overrides` / global defaults (`INHERIT`, the
-default) from explicitly disabling warming (`OFF`), and omitting `pattern` auto-derives it for
-invertible methods. Failure prevented: a method-level `OFF` silently being ignored when global or
-prefix warming is enabled. Owner: `ZetaCached`, `WarmTrigger`, `AnnotatedWarmLoader`.
+default) from explicitly disabling warming (`OFF`). Non-`INHERIT` triggers require an explicit
+`pattern` (SpEL `pattern` auto-derivation was removed when `@ZetaCached` unified around templates).
+Failure prevented: a method-level `OFF` silently being ignored when global or prefix warming is
+enabled. Owner: `ZetaCached`, `WarmTrigger`, `AnnotatedWarmLoader`.
 
 ### Verb model and refresh bypass
 
@@ -180,7 +181,7 @@ variable (and not a varargs tail), so resolution reads `args[index]` directly; o
 with a receiver or `#result` still needs a context. Expansion also returns a one-element
 `List.of(...)` without allocating a `LinkedHashSet`. Separating `keys` from `(key, eachKey)`
 eliminates forgotten `eachKey = true` mistakes (where `key = "#ids"` failed or required static
-container heuristics) and maps the three mutually exclusive targets (`key`, `keys`, `prefix`) 1:1 to
+container heuristics) and maps the three mutually exclusive targets (`key`, `keys`, `clearPrefix`) 1:1 to
 `invalidate`, `invalidateAll`, and `clearPrefix`. Owner: `CachePlan.Invalidate.Operation`,
 `CachePlan.Key`, `CachePlan.stringifyKey`.
 
@@ -203,14 +204,16 @@ encoded `[s5:alice]` while `key = "#id"` concatenated `alice`, so a query and an
 written against one argument addressed different entries, and `key = "#root.args"` wrapped the list
 in an `aO[...]` part instead of the multi-argument form. One conversion rule removes the question
 rather than answering it.
-`Key` is one final class with four internal fast/fallback shapes — a constant folded at resolution,
-a bare non-varargs parameter slot (`#id`/`#p0`), a string-literal prefix concatenated with one
-non-varargs scalar parameter (`'users:' + #id`, recognized by
-`CompiledExpression.prefixedArgumentSlot`), or a general compiled expression — so a constant key
-carrying a retained expression is not representable, the common single-id and prefixed-id forms skip
-`ZetaEvaluationContext` allocation entirely, and the hit-path `resolve` call stays monomorphic. A
-context-free expression is folded to its text there; a constant `null`, or one that folds to a blank
-string, fails startup instead of throwing on every call.
+`Key` is one final class with five internal fast/fallback shapes — a constant folded at resolution
+(`ofConstant`), a bare non-varargs parameter slot (`#id`/`#p0`), a zero-SpEL `ConcatTemplate`
+(merging `keyPrefix` and `OpPlus` chains recognized by `CompiledExpression.concatTemplate`,
+requiring at least one proven `String` operand on every `OpPlus` node and no `#result` or `#root`
+reference), a compiled `KeyTemplate` (`ofTemplate`), or a general compiled expression — so a
+constant key carrying a retained expression is not representable, the common single-id, prefixed-id,
+and multi-parameter concat forms skip `ZetaEvaluationContext` allocation entirely (writing straight
+into a pre-sized `StringBuilder`), and the hit-path `resolve` call stays monomorphic. A context-free
+expression is folded to its text there; a constant `null`, or one that folds to a blank string,
+fails startup instead of throwing on every call.
 Arrays are no longer key material at all (a container result is refused); what remains of the old
 normalizer serves `Method.invoke`. A varargs tail stays off the single-argument fast path so the
 value lookup can return the whole array (or the expanded arguments) intact, and the lookup
@@ -1007,7 +1010,7 @@ from the annotation-declaring view, falling back to the most-specific method) an
 attribute is stripped before compilation, so surrounding whitespace never changes the fast path.
 A key whose whole parsed AST is one variable reference — `#pN`, `#aN` or a bare parameter name — is
 recognized at resolution and reads `args[N]` directly, and a literal-prefixed scalar key
-(`'users:' + #id`, recognized by `CompiledExpression.prefixedArgumentSlot` for a non-varargs,
+(`'users:' + #id`, recognized by `CompiledExpression.concatTemplate` for a non-varargs,
 non-container parameter) concatenates `prefix + args[N]` directly, skipping SpEL and context
 allocation for the two most common key shapes; a text scan cannot do that without misreading `'#p1'`
 or `#p01`. A bare parameter name is looked up in the discovered parameter list; a canonical
@@ -1028,8 +1031,10 @@ the attribute contract it implies. A `String` result is the business key as writ
 `clearPrefix("users:")` or a `"users:*"` policy pattern expects them. Any other non-null scalar is
 rendered by `String.valueOf`, which means `42L` and `Integer 42` share one entry — the accepted
 consequence of a flat key space — and a `UUID`, an enum or a `BigDecimal` is addressable by its own
-text. A blank or null key is a configuration error on a read and before-the-body removal, and a
-no-op on an after-the-body removal, where the business side effect has already committed. A
+text. A blank or null key is a configuration error on a read, a before-the-body removal, and any
+after-the-body removal whose key expression does not reference `#result`; only a
+`#result`-referencing after-the-body key may navigate to `null` (for example `#result?.id`) and skip
+as a no-op, where the business side effect has already committed. A
 container result (array, `Collection`, `Map`) is refused at the call: its `toString` is an identity
 hash (`[I@1a2b3c`), so the entry would be unreachable from every later read and every invalidation.
 A caller that wants a batch removal declares `keys = "..."`, which expands one element per key
@@ -1071,11 +1076,11 @@ registered, so it could only throw at evaluation time. Assignments and increment
 rejected outright, so the variable set stays static and no expression can introduce state for a
 later phase.
 
-**`${...}` placeholders are resolved once, at plan resolution.** `hardTtl` and `softTtl` run
-through the bean factory's embedded-value resolver while the plan is built, so a property-driven
-TTL follows the same rules as bean configuration and costs nothing per call. `key` and
-`unless` are deliberately excluded: they are SpEL, where `${...}` has no meaning, and rewriting
-their text would corrupt a legal literal.
+**`${...}` placeholders are resolved once, at plan resolution.** `hardTtl`, `softTtl`, `pattern`,
+and `keyPrefix` run through the bean factory's embedded-value resolver while the plan is built, so
+property-driven TTLs, pattern literals, and key prefixes follow the same rules as bean
+configuration and cost nothing per call. `key` and `unless` are deliberately excluded: they are
+SpEL, where `${...}` has no meaning, and rewriting their text would corrupt a legal literal.
 
 **`#root` is an explicit four-property object, not the target bean.** Rooting at the bean would
 silently break every property below it, and an expression that fails there resolves a different key
@@ -1150,10 +1155,12 @@ attempted independently; a transient store or after-body invalidation failure is
 `ZetaErrorListener` (or logged at WARN by `TaskErrors`) so the committed business result is
 returned, while a declaration/configuration rejection still propagates.
 
-**Invalidation attributes.** `beforeInvocation` decides the ordering; `scope` decides the blast
-radius (`LOCAL`, `REMOTE`, `BOTH`). The interceptor maps them to one prebuilt
-`InvalidatePolicy(scope, immediate = beforeInvocation)` per plan: "before the body" and "after
-commit" cannot both hold, so a pre-invocation removal must run immediately. The default
+**Invalidation attributes.** `beforeInvocation` decides ordering; `immediate` independently skips
+active-transaction `afterCommit` deferral (`beforeInvocation = true` implies `immediate = true`,
+while `immediate = true` alone keeps post-body ordering); `scope` decides the blast radius
+(`LOCAL`, `REMOTE`, `BOTH`). The interceptor maps them to one prebuilt
+`InvalidatePolicy(scope, immediate = beforeInvocation || immediate)` per plan: "before the body" and
+"after commit" cannot both hold, so a pre-invocation removal must run immediately. The default
 after-the-body form resolves a conditional removal after the return: a present `condition` is
 evaluated there and, when it passes, gates key resolution. An unconditional removal resolves a key
 that does not read `#result` before the body, so a null argument fails before the business side
@@ -1207,7 +1214,7 @@ Owner: `ZetaCacheInterceptor.read`, `ReadLoader.load`, `ReadLoader.reload`.
 A method may carry several `@ZetaInvalidate` declarations — either alone (`REMOVE`) or alongside
 `@ZetaPut` (`WRITE`), never alongside `@ZetaCached` — each with its own target, condition and
 policy. A declaration removes by exactly one mutually exclusive target — `key` (single key), `keys`
-(array or `Iterable` → `invalidateAll`), or `prefix` (→ `clearPrefix`, the only scoped-bulk form the
+(array or `Iterable` → `invalidateAll`), or `clearPrefix` (→ `clearPrefix`, the only scoped-bulk form the
 annotations expose) — enforced at startup by `PlanResolver.MethodResolution.invalidateOperation`, so
 one attribute word always says which removal runs. A
 child declaration replaces the inherited set; two unrelated maximal views are one declaration only
@@ -1236,12 +1243,12 @@ instead of iterating an unbounded/lazy source, and a top-level null is a configu
 the body and a no-op after it. Replacing the former `(key = "...", eachKey = true)` flag with the
 dedicated `keys` attribute eliminates forgotten-`eachKey` mistakes (which previously left `key =
 "#ids"` stringifying or needing fragile static element-type heuristics and startup `WARN`s) and maps
-1:1 to `invalidate` / `invalidateAll` / `clearPrefix`. `prefix` clears exactly one key prefix
+1:1 to `invalidate` / `invalidateAll` / `clearPrefix`. `clearPrefix` clears exactly one key prefix
 through `clearPrefix`, never the whole table, and the declaration carries no key expression, so it
 must not ask an inference helper to read one: the former `allEntries` form passed `null` into a
 single-variable probe that dereferenced it, and every `@ZetaInvalidate(allEntries = true)` method
 failed bean creation with an NPE. The attribute was renamed because "all entries" read as a table
-flush while the implementation only ever swept one family; `prefix` says what is swept and requires
+flush while the implementation only ever swept one family; `clearPrefix` says what is swept and requires
 the caller to write it. Owner: `PlanResolver.MethodResolution.invalidateOperation`,
 `PlanResolver.Verb`, `CachePlan.Invalidate`, `CachePlan.Invalidate.Operation`,
 `ZetaCacheInterceptor.invalidate`.
@@ -1301,47 +1308,61 @@ Owner: `ZetaCacheInterceptor`, `ZetaEvaluationContext`, `CompiledExpression`, `C
 
 ## Key policy resolution and background warming
 
-**A key pattern is a literal prefix or one exact key, and nothing else is legal.** `KeyPattern.parse`
-accepts `"users:*"` (prefix: `key.startsWith("users:")`) and `"home_banner"` (exact:
-`key.equals(pattern)`). A bare `"*"`, a `*` anywhere but the last character, and a blank pattern
-throw `IllegalArgumentException` while the declaration is read — from a `ZetaKeyPolicyConfigurer` and
-from `zeta.warm.overrides` alike, because both spell the same rule. Failure it prevents:
-`"users:*:profile"` is Glob, which this matcher does not implement, so accepting it would register a
-rule that never fires — an operator's emergency `prewarm: OFF` would look applied while the family
-kept warming, and the only evidence would be a source-load graph. A bare `"*"` reads as "every key"
-but is the shortest possible prefix, so it would be outranked by every other rule: the one pattern
-that means "all" would govern almost nothing. Both fail at parse time with the pattern in the
-message. Owner: `KeyPattern.parse`, `KeyPolicyRegistry`.
+**A key pattern is an exact key, a flat-key template, or a literal prefix — and nothing else is
+legal.** `KeyPattern.parse` accepts `"home_banner"` (`EXACT`: `key.equals(literal)`),
+`"catalog:{categoryId}:{page}"` / `"users:{id}:profile"` / `"catalog:{0}:{1}"` (`TEMPLATE`:
+`L_0 {s_0} L_1 ... {s_{k-1}} L_k` with non-blank leading literal `L_0`, non-empty internal
+separators `L_1..L_{k-1}`, and no `*`), and `"users:*"` (`PREFIX`: `key.startsWith("users:")`). A
+single-slot trailing-empty template (`"users:{id}"`, `k == 1 && L_1.isEmpty()`) collapses its
+`KeyPattern` identity to `PREFIX("users:*")` so YAML `"users:*"`, programmatic `"users:*"`,
+`"users:vip:*"` LPM, and child templates (`"users:{id}:profile"`) all interoperate on one rule.
+Multi-slot templates canonicalize parameter names to positional skeletons (`"catalog:{0}:{1}"`),
+so `"catalog:{categoryId}:{page}"`, `"catalog:{0}:{1}"`, and `"catalog:{}:{}"` share the same
+`raw()`, `equals`/`hashCode`, `KeyPolicyView.matchedPattern()`, `shardKey()`, and
+`PlanResolver.warmSpecs` key; `KeyPolicyStore.buildOverrides` rejects two YAML keys that parse to
+the same `KeyPattern` via `putIfAbsent`. Failure prevented: (1) Glob patterns like `"users:*:profile"` or bare `"*"`
+silently matching nothing or everything; (2) parameter renames breaking YAML overrides or two
+methods sharing `"catalog:{0}:{1}"` silently overwriting each other; (3) missing leading literals
+(`"{0}:{1}"`) or adjacent slots (`"{0}{1}"`) destroying family scoping or creating ambiguous
+splits; (4) `indexOf(L_j)` matching inside trailing literal `L_k` — closed by computing
+`end = key.length() - L_k.length()` upfront after `minLength`/`startsWith`/`endsWith` and requiring
+`(cursor = pos + L_j.length()) < end` inside the loop. Owner: `KeyPattern.parse`,
+`KeyPattern.matches`, `KeyPolicyRegistry`, `KeyPolicyStore.buildOverrides`.
 
-**Settlement is exact match, then the longest matching prefix, then the global default — one rule
-on every plane.** `KeyPolicyStore.resolve` probes an exact-key index first (O(1)), walks the
-prefix rules longest-literal-first and takes the first `startsWith` hit, then falls back to
-`defaultPolicy()`. Longest wins because flat prefixes nest: `"users:"` is a prefix of `"users:vip:"`,
-so both rules match `users:vip:1`. Failure it prevents: a first-declared or first-scanned match
-would let a broad `"users:*"` govern the VIP family, so a narrower rule an operator had just written
-would never take effect — wrong TTL and wrong loader, with no error anywhere. The exact index is not
-an optimisation of the same question: it is what lets a key declared as `"home_banner"` win without
-lengthening every other key's scan, and it is why the scan array holds prefix rules only. Owner:
-`KeyPolicyStore.resolve`, `KeyPolicyStore.defaultPolicy`.
+**Settlement is exact match, then ordered `nonExactPatterns` (`TEMPLATE` and `PREFIX`), then the
+global default — one rule on every plane.** `KeyPolicyStore.resolve` probes an exact-key index first
+(O(1)), walks `KeyPattern[] nonExactPatterns` (keeping the `String[] prefixesDesc` fast path when
+zero templates exist), then falls back to `defaultPolicy()`. Non-exact patterns sort by
+`KeyPattern.PRECEDENCE` (`leadingLiteral.length()` descending → `TEMPLATE` before `PREFIX` →
+`totalLiteralLength` descending → `slotCount` descending → `raw()` ascending). Circuit-breaker
+sharding (`shardOf`) shares the exact same lookup via `KeyPattern#shardKey()`, returning `literal`
+for `EXACT`/`PREFIX` and `raw()` (for example `"catalog:{0}:{1}"`) for `TEMPLATE`. Failure
+prevented: two sibling routes under one prefix (for example `catalog:{cat}:{page}` vs
+`catalog:featured:{region}`) colliding under `catalog:*`, or a broad `catalog:*` shadowing a
+narrower template with no error anywhere. Owner: `KeyPolicyStore.resolve`,
+`KeyPolicyStore.defaultPolicy`, `CircuitBreakerRegistry`.
 
 **Each dimension has its own precedence — YAML override, then the Java registration, then the
-nearest wider prefix, then the global default — and freeze resolves parents first.** The dimensions
-are the prewarm trigger, the keep-warm trigger, the loader and the static TTL; a declaration that
-answers one leaves the others to inherit. Ranking per dimension is what lets a deployment stop
-prewarming a pattern in YAML without losing the loader Java registered for it, and expanding the
-inheritance once (`PARENTS_FIRST`: prefix literal ascending, with prefix ordered before an equal
-exact literal so `"users:*"` always resolves before exact `"users:"`) is what keeps the hot path a
-single lookup instead of a walk up the chain per key. Both prefix and exact patterns feed the
-snapshot's `activeKeepWarm` and `activeLocalPrewarm` aggregates, and YAML overrides accept exact
-registered patterns alongside prefixes and fallback-loader patterns. Failure it prevents: (1) a YAML
-`"users:vip:*": prewarm: OFF` that declares nothing else would be a pattern with no loader, failing
-at freeze, and a one-off `"home_banner"` naming only a TTL would silently revert to
-`zeta.cache.hard-ttl`; (2) aggregating only prefix patterns left an exact-only deployment
-(`"home_banner"`) with `activeKeepWarm == false`, short-circuiting `resolveForKeepWarm` to `null`
-so the exact key never renewed; (3) checking only `declaredPrefixes` caused YAML overrides targeting
-a registered exact pattern to fail startup as "unknown pattern"; (4) tying equal literals in
-`PARENTS_FIRST` made exact `"users:"` inheritance from prefix `"users:*"` order-dependent. Owner:
-`KeyPolicyStore.validateAndFreeze`, `KeyPolicyStore.nearestParent`.
+nearest parent prefix/template, then the global default — and freeze resolves parents in tier
+order.** The dimensions are the prewarm trigger, the keep-warm trigger, the loader and the static
+TTL; a declaration that answers one leaves the others to inherit. Ranking per dimension lets a
+deployment stop prewarming a pattern in YAML without losing the loader Java registered for it, and
+expanding inheritance once in tier order (`KeyPolicyStore.computeAll`: Tier 0 `PREFIX` → Tier 1
+`TEMPLATE` → Tier 2 `EXACT`, ordered by `KeyPattern.PARENTS_FIRST`, where `EXACT` picks the first
+matching parent in `KeyPattern.PRECEDENCE` order) keeps the hot path a single allocation-free
+lookup. All three shapes feed the
+snapshot's `activeKeepWarm` and `activeLocalPrewarm` aggregates, and YAML overrides accept `EXACT`
+keys (including an exact override under a template like `"catalog:42:1": prewarm: OFF`), `TEMPLATE`
+keys, `PREFIX` keys, and fallback-loader patterns. Failure it prevents: (1) a YAML
+`"users:vip:*": prewarm: OFF` or `"catalog:{0}:{1}": prewarm: OFF` that declares nothing else
+losing its loader and failing at freeze; (2) aggregating only prefix patterns leaving an exact-only
+or template-only deployment with `activeKeepWarm == false`, short-circuiting `resolveForKeepWarm`
+to `null`; (3) checking only `declaredPrefixes` rejecting YAML overrides targeting a registered
+exact or template pattern as "unknown pattern"; (4) tying equal literals in `PARENTS_FIRST` making
+exact `"users:"` or template `"catalog:{0}:{1}"` inheritance order-dependent. Owner:
+`KeyPolicyStore.validateAndFreeze`, `KeyPolicyStore.longestPrefixParent`,
+`KeyPolicyStore.firstMatchingParent`, `KeyPolicyStore.liveTtl`
+(identity fast path when `liveDefault == frozenDefault`).
 
 **`resolveForKeepWarm` runs the whole lookup before it judges the trigger.** With
 `"users:*": keepWarm: ANY` and `"users:vip:*": keepWarm: OFF`, scanning only the keep-warm-active
@@ -1361,7 +1382,7 @@ loads: `prewarm`, `keepWarm` and `softTtl` are independent, so a soft-TTL edit c
 renewal on. Freeze rejects a pattern that enables either trigger without a loader (its own,
 inherited, the deployment-wide fallback or an annotated `pattern` loader), naming the pattern
 and the source of the declaration. YAML may change the activation of a pattern the
-application registered (exact or prefix), one a wider declared prefix covers, or one the fallback
+application registered (exact, template, or prefix), one a wider declared prefix/template covers, or one the fallback
 loader serves; it never declares a loader or a TTL, and an override naming a pattern nothing
 declares fails startup, because an emergency stop must not be silently swallowed by a typo. Owner:
 `KeyPolicyStore.validateAndFreeze`, `Ttl`.
@@ -1386,12 +1407,20 @@ programmatic entry.** A second loader for a pattern is a second owner, not a mer
 declaration won would be invisible at call time. Repeated identical declarations are idempotent and a
 conflicting pair throws at registration with the pattern in the message.
 `KeyPolicyRegistry.pattern("users:*", rule -> ...)` passes a scoped `KeyRegistration` (`prewarm`,
-`keepWarm`, `warm`, `disableWarm`, `ttl`, `ttlPermanent`, `loader(CacheLoader<?>)`,
-`loader(Supplier<?>)`, `suffixLoader(CacheLoader<?>)`) into the configuring lambda,
-publishes on normal exit, and seals the builder in `finally` so escaped references cannot mutate
-afterward. Because `CacheLoader` is a `@FunctionalInterface`, plain lambdas
-(`key -> repo.load(key)`), method references, and full loaders bind through one method with nothing
-to decode and no scalar type to lock, while `suffixLoader` strips the pattern's literal prefix.
+`keepWarm`, `warm`, `disableWarm`, `ttl`, `ttl(Duration)`, `ttl(Duration, Duration)`,
+`ttlPermanent`, `ttlPermanent(Duration)`, `hardTtl`, `hardTtlPermanent`, `softTtl`,
+`disableSoftTtl`, `loader(CacheLoader<?>)`, `loader(Supplier<?>)`, `suffixLoader(CacheLoader<?>)`,
+`suffixLoader(parser, loader)`, `batchLoader(BatchCacheLoader<?>)`,
+`suffixBatchLoader(BatchCacheLoader<?>)`, `suffixBatchLoader(parser, loader)`,
+`templateLoader(Class<A>, Function)`, `templateLoader(Class<A>, Class<B>, BiFunction)`,
+`templateLoader(List<Class<?>>, Function<Object[], ?>)`, `decodedLoader(KeyDecoder, Function)`)
+into the configuring lambda, publishes on normal exit, and seals the builder in `finally` so escaped
+references cannot mutate afterward. Because `CacheLoader` and `BatchCacheLoader` are
+`@FunctionalInterface`s, plain lambdas, method references, and full loaders bind through one seam;
+`suffixLoader`/`suffixBatchLoader` strip a `PREFIX` pattern's literal prefix, `templateLoader`
+reuses `KeyTemplate`'s startup ambiguity proof and canonical decoding (for 1-arg `PREFIX`/`TEMPLATE`,
+2-arg `TEMPLATE`, and 3+-arg `List<Class<?>>` `TEMPLATE` without adding a `TriFunction` type), and
+`decodedLoader` hands arbitrary splitting to a `KeyDecoder`.
 Implicit `@Bean CacheLoader<Object>` auto-wiring (`deploymentLoader` / `clusterLoader`) is
 gone: any unrelated `CacheLoader` bean in the Spring context previously hijacked peer `REFRESH` and
 cold fallback loads (or made `ObjectProvider` resolution ambiguous); deployment-wide fallback loading
@@ -1400,23 +1429,57 @@ keep-warm, `zeta.refresh(key)`, and peer `REFRESH` all resolve the same loader.
 Owner: `KeyPolicyStore.registerProgrammaticPattern`, `ZetaKeyPolicyConfigurer`, `KeyPolicyRegistry`,
 `DefaultKeyPolicyRegistry`.
 
-**`@ZetaCached.pattern` opts a method into background loading without inferring patterns.**
-`@ZetaCached`, `@ZetaPut` and `@ZetaInvalidate` carry no `namespace` and no `selfWarmLoader`:
-`@ZetaCached(pattern, hardTtl, softTtl)` registers its static lifetime as the pattern contract, and
-optional non-`INHERIT` `prewarm` / `keepWarm` triggers register as that pattern's programmatic
-triggers (`WarmTrigger.INHERIT` leaves ownership to `ZetaKeyPolicyConfigurer`, `zeta.warm.overrides`,
-or the global default; `WarmTrigger.OFF` explicitly disables warming; `zeta.warm.overrides` always
-wins; omitting `pattern` with a non-`INHERIT` trigger auto-derives it when the key shape is
-invertible and fails startup otherwise). When a method explicitly declares `pattern`, `PlanResolver` validates
-invertibility at startup across two distinct probes from `AnnotatedWarmLoader.probeValues` (rejecting
-constant keys on prefix patterns, case-folding/lossy expressions, non-reversible `Number` subclasses
-such as `AtomicInteger`, and enums whose `toString()` differs from `name()`), and `AnnotatedWarmLoader.decode`
-enforces canonical round-trip equality (`textOf(decoded).equals(suffix)`) so non-canonical spellings
-like `"+42"` or `"042"` cannot mint ghost entries `@ZetaInvalidate` would never match. Scanning an
-interface and its implementing bean deduplicates via `sameWarmDeclaration` (avoiding false duplicate
-loader failures on JDK proxies) while publishing a class's `WarmSpec`s atomically with rollback so a
-failed scan cannot leak earlier methods' specs. Owner: `PlanResolver`, `AnnotatedWarmLoader`,
-`WarmLoaderBinder`, `ZetaCached`.
+**`@ZetaCached.pattern` unifies forward formatting, reverse decoding, and routing through `KeyTemplate` or `KeyDecoder`.**
+`@ZetaCached` accepts four legal combinations (all others fail startup, and SpEL `pattern`
+auto-derivation is gone): (1) foreground-only (`key`, optional `keyPrefix`, no `pattern`, no
+`decoder`, `INHERIT` triggers); (2) unified template/exact (`pattern` alone with `key = ""`,
+`keyPrefix = ""`, `decoder = KeyDecoder.None.class` — one declaration derives a zero-SpEL formatter,
+a proven Meet-in-the-Middle reverse decoder, and the routing `KeyPattern`); (3) template forward +
+custom `KeyDecoder` (`pattern` + `decoder`, `key = ""` — zero-SpEL forward formatting without the
+automatic reverse injectivity check); and (4) SpEL forward + `KeyDecoder` (`key`, `pattern` as
+`PREFIX` or anonymous `TEMPLATE` routing, `decoder`). Async return types (`CompletionStage`/`Mono`)
+and `#root`/`@bean` in `condition` are rejected on warmed methods, while pure parameter-only
+`condition` expressions evaluate against decoded `args[]` in `AnnotatedLoader.load` (returning
+`null` at `DEBUG` when `false`).
+
+**Meet-in-the-Middle anchor-character decoding replaces `probeValues` and `requireInvertibleKey`.**
+Previous shape: auto-reversal was restricted to 0-argument exact keys or 1-scalar-parameter prefix
+keys; `PlanResolver` evaluated the SpEL key against 1–2 samples from
+`AnnotatedWarmLoader.probeValues`, and `AnnotatedWarmLoader.decode` stripped the literal prefix and
+parsed the remaining suffix. That shape could not warm multi-parameter methods like
+`CatalogService.listProducts(Long categoryId, int page)`, did not catch delimiter collisions
+(`LocalTime` emitting 1 or 2 colons so `(12:30:01, 2:03)` and `(12:30, 1:02:03)` collide on
+`12:30:01:02:03`, negative numbers with `"-"`, `BigDecimal` with `"."`/`"+"`/`"E"`, `Enum`
+constants containing `"_"`), and let swapped same-type SpEL args pass identical single-slot probes.
+`KeyTemplate` (backed by pre-resolved `ScalarCodec[]` profiles with 128-bit ASCII masks for 17 JDK
+scalars and canonical enums with prebuilt lookup maps; `ParameterBindings.templateSlotOf` lets
+named slots resolve `root`/`this`/`result` parameters without colliding with SpEL aliases) proves
+unambiguity at startup without backtracking: from the left
+(`left = 0`), a slot steps past a fixed width (`UUID` = 36, `char` = 1 — safe even over `"-"` or
+`":"`) or the smallest anchor index `q` where `sep[q] ∉ Σ(codec)` (`indexOf(c, cursor) - q` +
+`regionMatches`); from the right (`right = k - 1`), it mirrors with `lastIndexOf(c, end - 1) - r`.
+The template is proven bijective iff `left == right`, allowing at most one unbounded `String` (or
+one interior delimiter-overlapping slot where the left and right scans meet) in any position
+(first, middle, or last). Forward formatting rejects
+`null`, containers on non-final types, and blank values (allowing `' '` for `char`/`Character`); reverse decoding enforces
+`slice.length() == 36` for `UUID`, `!slice.isBlank()` for `String`, and canonical
+`String.valueOf(decoded).equals(slice)` on every slot (rejecting `"01"`, `"+1"`, `"-0"`,
+Arabic-Indic digits, uppercase/short `UUID`, `" 1.0 "`, `"1.0d"`, `"PT60S"`, and `"12:00:00"`).
+Failure prevented: silent cross-slot corruption on colliding delimiters, forward/reverse drift
+between `key` SpEL and `pattern`, and ghost entries minted by non-canonical spellings.
+
+**`KeyDecoder` resolves lazily in `AnnotatedWarmLoader.bindAll()`, never during proxying.**
+`PlanResolver` rejects only the raw `KeyDecoder.class` interface and invalid attribute combinations;
+`AnnotatedWarmLoader` looks up beans via `getBeanNamesForType(decoderClass, false, true)` (catching
+`@Lazy`/proxy/interface beans without triggering early initialization or circular dependencies
+during `BeanPostProcessor` proxying), requires uniqueness (falling back to a concrete non-inner
+class no-arg constructor when 0 beans exist), treats `decode(key) == null` as a clean miss (`DEBUG`
+log, never tripping the circuit breaker), and throws `IllegalStateException` on wrong arity, `null`
+for a primitive, or non-assignable element types (checked against `ResolvableType`-resolved
+parameter types). `PlanResolver.warmSpecs` is keyed by canonical `KeyPattern`, deduplicating
+interface/implementation pairs via `sameWarmDeclaration` and publishing atomically with rollback.
+Owner: `PlanResolver`, `AnnotatedWarmLoader`, `WarmLoaderBinder`, `ZetaCached`, `KeyTemplate`,
+`ScalarCodec`, `KeyDecoder`.
 
 **One warm startup order.** `ZetaAutoConfiguration.zetaPolicyFinalizer` runs the configurers,
 invokes `WarmLoaderBinder` beans (including `AnnotatedWarmLoader`), freezes the policy store, and

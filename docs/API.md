@@ -175,26 +175,30 @@ See [design: read path](design/cache-engine.md#read-path), [reload guard and Sin
 
 Declare per-pattern TTL baselines, background loaders, circuit-breaker shards, and prewarm/keep-warm triggers via one or more `@Bean ZetaKeyPolicyConfigurer`s (ordered by `@Order`), or bind invertible read methods with `@ZetaCached(pattern = ...)`. All declarations merge and freeze into an immutable snapshot at startup.
 
-**Resolution precedence** (longest-prefix match, expanded once at freeze):
+**Resolution precedence** (expanded once at freeze):
 
-- Key matches: exact pattern > longest trailing-`*` prefix (`"users:vip:*"` beats `"users:*"`) > global default.
-- Dimension overrides: `zeta.warm.overrides` (triggers only) > programmatic registration (`ZetaKeyPolicyConfigurer` / `@ZetaCached(pattern = ...)`) > nearest wider prefix > global `zeta.*` default.
+- Key matches: `EXACT` pattern > highest-precedence non-exact rule (`leadingLiteral.length()` desc → `TEMPLATE` before `PREFIX` → `totalLiteralLength` desc → `slotCount` desc → `canonical` asc) > global default.
+- Dimension overrides: `zeta.warm.overrides` (triggers only) > programmatic registration (`ZetaKeyPolicyConfigurer` / `@ZetaCached(pattern = ...)`) > nearest parent prefix/template (`PREFIX` → `TEMPLATE` → `EXACT`) > global `zeta.*` default.
 
-| Registration Method                                              | Input to Loader                           | Notes                                                                                                           |
-| ---------------------------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `registry.pattern(pattern, r -> ...)`                            | —                                         | Exact key (`"home_banner"`) or trailing-`*` prefix (`"users:*"`); blank, bare `"*"`, and middle `"*"` rejected. |
-| `r.loader(CacheLoader<?>)` / `r.loader(Supplier<?>)`             | Verbatim business key / none (`Supplier`) | Full key (`"users:42"`) with no decoding; `Supplier` ignores the key.                                           |
-| `r.suffixLoader(CacheLoader<?>)`                                 | Prefix-stripped suffix (`"42"`)           | Prefix patterns only; strips literal before `load`, `reload`, and `isCacheable`.                                |
-| `r.suffixLoader(parser, loader)`                                 | Parsed domain `<ID>`                      | Malformed suffixes (parser returns `null` or throws) yield `null` without calling `loader`.                     |
-| `r.batchLoader(BatchCacheLoader<?>)`                             | Full business keys                        | Automatically adapted for single-key operations when no single-key loader is declared.                          |
-| `r.suffixBatchLoader(BatchCacheLoader<?>)`                       | Prefix-stripped suffixes                  | Re-prefixes returned map keys back to full business keys.                                                       |
-| `r.suffixBatchLoader(parser, loader)`                            | `Set<ID>`                                 | Skips malformed suffixes silently; skips calling `loader` if none parse.                                        |
-| `r.ttl(Ttl)` / `r.ttl(hard[, soft])` / `r.ttlPermanent([soft])`  | —                                         | Declares **both** hard and soft TTL (`null` soft disables instead of inheriting).                               |
-| `r.hardTtl(Duration)` / `r.hardTtlPermanent()`                   | —                                         | Declares hard TTL only; soft window still inherits from parent prefix or default.                               |
-| `r.softTtl(Duration)` / `r.disableSoftTtl()`                     | —                                         | Declares/disables soft window only; hard TTL still inherits from parent prefix or default.                      |
-| `r.prewarm(trigger)` / `r.keepWarm(trigger)` / `r.warm(trigger)` | —                                         | `HeatTrigger`: `OFF` (default), `LOCAL`, `CLUSTER`, `ANY`.                                                      |
-| `r.disableWarm()`                                                | —                                         | Explicitly sets both triggers to `OFF` (vetoes inherited active triggers).                                      |
-| `registry.fallbackLoader(loader)` / `fallbackBatchLoader(batch)` | Verbatim business key(s)                  | Deployment-wide fallback for keys unmatched by any pattern; at most one of each.                                |
+| Registration Method                                              | Input to Loader                           | Notes                                                                                                                                                                                                                                                           |
+| ---------------------------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `registry.pattern(pattern, r -> ...)`                            | —                                         | Exact key (`"home_banner"`), template (`"catalog:{0}:{1}"` / `"users:{id}:profile"`), or trailing-`*` prefix (`"users:*"`); `"users:{id}"` collapses to `"users:*"`. Blank, bare `"*"`, middle `"*"`, missing leading literal, and adjacent slots are rejected. |
+| `r.loader(CacheLoader<?>)` / `r.loader(Supplier<?>)`             | Verbatim business key / none (`Supplier`) | Full key (`"users:42"`) with no decoding; `Supplier` ignores the key. Supported on `EXACT`, `PREFIX`, and `TEMPLATE`.                                                                                                                                           |
+| `r.suffixLoader(CacheLoader<?>)`                                 | Prefix-stripped suffix (`"42"`)           | `PREFIX` patterns only; strips literal before `load`, `reload`, and `isCacheable`.                                                                                                                                                                              |
+| `r.suffixLoader(parser, loader)`                                 | Parsed domain `<ID>`                      | `PREFIX` patterns only; malformed suffixes (parser returns `null` or throws) yield `null` without calling `loader`.                                                                                                                                             |
+| `r.batchLoader(BatchCacheLoader<?>)`                             | Full business keys                        | Supported on `EXACT`, `PREFIX`, and `TEMPLATE`; adapts for single-key operations when no single-key loader is declared.                                                                                                                                         |
+| `r.suffixBatchLoader(BatchCacheLoader<?>)`                       | Prefix-stripped suffixes                  | `PREFIX` patterns only; re-prefixes returned map keys back to full business keys.                                                                                                                                                                               |
+| `r.suffixBatchLoader(parser, loader)`                            | `Set<ID>`                                 | `PREFIX` patterns only; skips malformed suffixes silently; skips calling `loader` if none parse.                                                                                                                                                                |
+| `r.templateLoader(Class<A>, Function<A, ?>)`                     | Decoded slot `A`                          | 1-slot `TEMPLATE` (`"users:{id}:profile"`) or `PREFIX` (`"users:*"` / collapsed `"users:{id}"`); runs startup canonical-codec validation.                                                                                                                       |
+| `r.templateLoader(Class<A>, Class<B>, BiFunction<A, B, ?>)`      | Decoded slots `(A, B)`                    | 2-slot `TEMPLATE`; runs startup Meet-in-the-Middle ambiguity proof and canonical round-trip check.                                                                                                                                                              |
+| `r.templateLoader(List<Class<?>>, Function<Object[], ?>)`        | Decoded `Object[]` (non-null elements)    | Arbitrary-arity `TEMPLATE` or 1-slot `PREFIX`; runs the same startup ambiguity and canonical round-trip checks with no extra functional interface type.                                                                                                         |
+| `r.decodedLoader(KeyDecoder, Function<@Nullable Object[], ?>)`   | Array returned by `KeyDecoder.decode`     | Arbitrary arity / custom splitting on `PREFIX` or `TEMPLATE` (for example multi-`String` keys).                                                                                                                                                                 |
+| `r.ttl(Ttl)` / `r.ttl(hard[, soft])` / `r.ttlPermanent([soft])`  | —                                         | Declares **both** hard and soft TTL (`null` soft disables instead of inheriting).                                                                                                                                                                               |
+| `r.hardTtl(Duration)` / `r.hardTtlPermanent()`                   | —                                         | Declares hard TTL only; soft window still inherits from parent prefix or default.                                                                                                                                                                               |
+| `r.softTtl(Duration)` / `r.disableSoftTtl()`                     | —                                         | Declares/disables soft window only; hard TTL still inherits from parent prefix or default.                                                                                                                                                                      |
+| `r.prewarm(trigger)` / `r.keepWarm(trigger)` / `r.warm(trigger)` | —                                         | `HeatTrigger`: `OFF` (default), `LOCAL`, `CLUSTER`, `ANY`.                                                                                                                                                                                                      |
+| `r.disableWarm()`                                                | —                                         | Explicitly sets both triggers to `OFF` (vetoes inherited active triggers).                                                                                                                                                                                      |
+| `registry.fallbackLoader(loader)` / `fallbackBatchLoader(batch)` | Verbatim business key(s)                  | Deployment-wide fallback for keys unmatched by any pattern; at most one of each.                                                                                                                                                                                |
 
 ```java
 @Configuration
@@ -224,6 +228,16 @@ public class WarmConfiguration {
         rule.suffixLoader(Long::valueOf, orderRepo::findById).warm(HeatTrigger.ANY)
       );
 
+      // Composite flat-key template: startup-proven unambiguous decoding into (Long, Integer)
+      registry.pattern("catalog:{0}:{1}", (rule) ->
+        rule.templateLoader(Long.class, Integer.class, catalogRepo::findPage).warm(HeatTrigger.CLUSTER)
+      );
+
+      // Custom KeyDecoder escape hatch for multi-String keys
+      registry.pattern("tenants:{tenant}:{slug}", (rule) ->
+        rule.decodedLoader(tenantSlugDecoder, contentRepo::findByTenantAndSlug).warm(HeatTrigger.CLUSTER)
+      );
+
       registry.pattern("home_banner", (rule) ->
         rule.ttlPermanent(Duration.ofSeconds(30)).loader(bannerRepo::loadCurrent).warm(HeatTrigger.CLUSTER)
       );
@@ -250,26 +264,52 @@ See [design: key policy resolution and background warming](design/annotations-an
 
 Auto-configured by `ZetaAnnotationAutoConfiguration` (no `@EnableCaching` required). One verb family per method: `@ZetaCached` alone, one or more `@ZetaPut`s (optionally paired with `@ZetaInvalidate`s), or one or more `@ZetaInvalidate`s alone.
 
-| Annotation        | Target                          | Key Attributes                                                                                                                                                                          |
-| ----------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ZetaCached`     | Method, Annotation Type         | `key` (required), `keyPrefix`, `condition`, `unless`, `hardTtl`, `softTtl`, `report` (`true`), `pattern`, `prewarm` (`INHERIT`), `keepWarm` (`INHERIT`), `stalePolicy` (`SOFT_REFRESH`) |
-| `@ZetaPut`        | Method, Annotation (Repeatable) | `key` (required), `keyPrefix`, `condition`, `unless`, `hardTtl`, `softTtl`, `sync` (`true`), `immediate` (`false`)                                                                      |
-| `@ZetaInvalidate` | Method, Annotation (Repeatable) | Exactly one of `key` / `keys` / `clearPrefix`; `keyPrefix`, `condition`, `beforeInvocation` (`false`), `immediate` (`false`), `scope` (`Scope.BOTH`)                                    |
+| Annotation        | Target                          | Key Attributes                                                                                                                                                                                                                                            |
+| ----------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ZetaCached`     | Method, Annotation Type         | `key` (`""` when `pattern` supplies template/exact), `keyPrefix`, `pattern`, `decoder` (`KeyDecoder.None`), `condition`, `unless`, `hardTtl`, `softTtl`, `report` (`true`), `prewarm` (`INHERIT`), `keepWarm` (`INHERIT`), `stalePolicy` (`SOFT_REFRESH`) |
+| `@ZetaPut`        | Method, Annotation (Repeatable) | `key` (required), `keyPrefix`, `condition`, `unless`, `hardTtl`, `softTtl`, `sync` (`true`), `immediate` (`false`)                                                                                                                                        |
+| `@ZetaInvalidate` | Method, Annotation (Repeatable) | Exactly one of `key` / `keys` / `clearPrefix`; `keyPrefix`, `condition`, `beforeInvocation` (`false`), `immediate` (`false`), `scope` (`Scope.BOTH`)                                                                                                      |
 
 ### `@ZetaCached`
 
-- `key` is mandatory SpEL (`#p0`/`#a0`, discovered parameter names, `#root.methodName`/`args`/`target`/`targetClass`, `@beanName`, `T(...)`). `keyPrefix` is literal text (supporting `${...}` placeholders, no SpEL) prepended verbatim without turning `null` into the bare prefix.
-- `hardTtl`, `softTtl`, and `pattern` resolve `${...}` placeholders once at startup. TTLs accept durations (`"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"7d"`, `"PT5M"`), keywords (`"permanent"` on `hardTtl`, `"off"` on `softTtl`), integer ms, or context-free SpEL evaluated once at startup (invocation-dependent TTL expressions are rejected on `@ZetaCached`).
-- Supported return types: synchronous values, `Optional<T>` (unwrapped in L1; `Optional.empty()` is never stored), `CompletionStage`/`CompletableFuture`, and optional Reactor `Mono`. `void`/`Void`, raw `Future`, `Stream`, `Flux`, and other `Publisher`s fail startup.
-- `pattern` binds the method as its family's background loader (exact patterns require 0 args; prefix patterns require 1 non-varargs reversible scalar: `String`, primitives/wrappers, `BigInteger`, `BigDecimal`, `UUID`, `LocalDate`, `LocalTime`, `LocalDateTime`, `Instant`, `Duration`, or enums with `toString().equals(name())`). `prewarm`/`keepWarm` take `WarmTrigger` (`INHERIT` leaves ownership to configurer/YAML/global; `OFF` vetoes warming). Omitting `pattern` auto-derives it when either trigger is not `INHERIT` and the key is invertible.
+- **Four legal key/pattern shapes** (every other combination fails startup; no SpEL `pattern` auto-derivation):
+  1. **Foreground-only**: `key` (+ optional `keyPrefix`), `pattern = ""`, `decoder = KeyDecoder.None.class`, `prewarm`/`keepWarm = INHERIT`.
+  2. **Unified self-warming template/exact (recommended)**: `pattern` alone (`"home_banner"`, `"users:{id}"`, `"users:{id}:profile"`, `"catalog:{categoryId}:{page}"`, or positional `"catalog:{0}:{1}"`), `key = ""`, `keyPrefix = ""`, `decoder = KeyDecoder.None.class`. One declaration derives a zero-SpEL formatter, a proven Meet-in-the-Middle reverse decoder, and the routing `KeyPattern`.
+  3. **Template forward + custom `KeyDecoder`**: `pattern = "orders:{tenant}:{orderId}"`, `key = ""`, `decoder = TenantOrderDecoder.class`. Keeps zero-SpEL formatting and template routing while `KeyDecoder` owns reverse splitting (e.g. multiple `String` slots).
+  4. **SpEL forward + `KeyDecoder`**: `key = "'search:' + #req.tenant + '/' + #req.query"`, `pattern = "search:*"` (or anonymous template `"search:{}:{}"` / `"search:{0}:{1}"`), `decoder = SearchKeyDecoder.class`. Here `pattern` routes without binding method parameters.
+- `key` is SpEL (`#p0`/`#a0`, discovered parameter names, `#root.methodName`/`args`/`target`/`targetClass`, `@beanName`, `T(...)`). `OpPlus` concatenation chains with at least one proven `String` operand on every `OpPlus` node and no `#result` or `#root` reference compile to the zero-SpEL formatter (`CompiledExpression.ConcatTemplate`). `keyPrefix` is literal text (supporting `${...}` placeholders, no SpEL; rejected when `key` is blank) prepended verbatim without turning `null` into the bare prefix.
+- `hardTtl`, `softTtl`, `pattern`, and `keyPrefix` resolve `${...}` placeholders once at startup. TTLs accept durations (`"500ms"`, `"30s"`, `"5m"`, `"1h"`, `"7d"`, `"PT5M"`), keywords (`"permanent"` on `hardTtl`, `"off"` on `softTtl`), integer ms, or context-free SpEL evaluated once at startup (invocation-dependent TTL expressions are rejected on `@ZetaCached`).
+- Supported return types: synchronous values, `Optional<T>` (unwrapped in L1; `Optional.empty()` is never stored), `CompletionStage`/`CompletableFuture`, and optional Reactor `Mono`. `void`/`Void`, raw `Future`, `Stream`, `Flux`, and other `Publisher`s fail startup. **Self-warming (`pattern`) methods do not support async return types (`CompletionStage`/`Mono`).**
+- **Template reversibility & canonical identity**: Supported reversible scalars are `String`, the 8 primitives/wrappers, `BigInteger`, `BigDecimal`, `UUID` (fixed width 36), `LocalDate`, `LocalTime`, `LocalDateTime`, `Instant`, `Duration`, and non-empty enums with `toString().equals(name())`. Automatic templates require a non-blank leading literal, non-empty internal separators, no `*`, a bijection over `0..paramCount-1`, and a Meet-in-the-Middle anchor-character proof (fixed-width `UUID`/`char` step safely over any delimiter; at most one unbounded `String` (or one interior delimiter-overlapping slot where the left and right scans meet) may sit in any position; `LocalTime`/`LocalDateTime` cannot abut `:`). Forward formatting fails fast on `null`, containers, or blank values (allowing `' '` for `char`/`Character`); reverse decoding enforces canonical `String.valueOf(decoded).equals(slice)`. Single-slot `"users:{id}"` collapses to `PREFIX("users:*")`, and multi-slot parameter names canonicalize to `"catalog:{0}:{1}"` so renaming Java parameters never breaks YAML overrides.
+- **`condition` & `KeyDecoder` on warmed methods**: Pure parameter-only `condition` (no `#root`, no `@bean`; avoid request-scoped `ThreadLocal` reads via `T(...)` because background loads have no caller) is allowed and evaluated against decoded `args[]` during background loads (returning `null` when `false`); `unless` allows only `#result` and `@bean`. `KeyDecoder` (`@FunctionalInterface`: `@Nullable Object @Nullable [] decode(String key)`) resolves in `AnnotatedWarmLoader.bindAll()` from a unique Spring bean or concrete non-inner class no-arg constructor (never during proxying). Returning `null` is a clean miss (`DEBUG` log); wrong arity, `null` primitive, or non-assignable element throws `IllegalStateException`.
+- `prewarm`/`keepWarm` take `WarmTrigger` (`INHERIT` leaves ownership to configurer/YAML/global; `OFF` vetoes warming) and require an explicit `pattern` when not `INHERIT`.
 
 ```java
 @Service
 public class CatalogService {
 
-  @ZetaCached(key = "#categoryId + ':' + #page", keyPrefix = "catalog:", hardTtl = "${app.cache.catalog-ttl:2m}")
+  // Unified multi-parameter template: zero-SpEL formatting, automatic prewarm/keepWarm reversal,
+  // and canonical YAML override key "catalog:{0}:{1}"
+  @ZetaCached(
+    pattern = "catalog:{categoryId}:{page}",
+    hardTtl = "${app.cache.catalog-ttl:2m}",
+    softTtl = "30s",
+    prewarm = WarmTrigger.CLUSTER,
+    keepWarm = WarmTrigger.ANY
+  )
   public PageResult<Product> listProducts(Long categoryId, int page) {
     return productRepo.findByCategory(categoryId, page);
+  }
+
+  // Custom KeyDecoder escape hatch for two unbounded String slots
+  @ZetaCached(
+    pattern = "orders:{tenant}:{orderId}",
+    decoder = TenantOrderDecoder.class,
+    hardTtl = "5m",
+    prewarm = WarmTrigger.CLUSTER
+  )
+  public Order findOrder(String tenant, String orderId) {
+    return orderRepo.find(tenant, orderId);
   }
 
   @ZetaCached(
@@ -283,7 +323,7 @@ public class CatalogService {
     return orderRepo.findById(orderId);
   }
 
-  @ZetaCached(key = "'home_banner'", pattern = "home_banner", prewarm = WarmTrigger.CLUSTER, keepWarm = WarmTrigger.ANY)
+  @ZetaCached(pattern = "home_banner", prewarm = WarmTrigger.CLUSTER, keepWarm = WarmTrigger.ANY)
   public Banner getHomeBanner() {
     return bannerRepo.load();
   }
@@ -376,9 +416,9 @@ public @interface DictCached {
 
 ### Common Pitfalls & Startup Validation
 
-- **Detached reflective refresh**: Background soft-refresh and `@ZetaCached(pattern = ...)` loaders invoke the unwrapped target reflectively — outside transaction, method-security, and request-scoped advice (proxy-only fallbacks re-enter remaining advice with the cache read bypassed). Do not put `softTtl` or `pattern` on methods relying on caller-scoped advice; `condition` and invocation-state `unless` are rejected with `pattern`.
+- **Detached reflective refresh**: Background soft-refresh and `@ZetaCached(pattern = ...)` loaders invoke the unwrapped target reflectively — outside transaction, method-security, and request-scoped advice (proxy-only fallbacks re-enter remaining advice with the cache read bypassed). Do not put `softTtl` or `pattern` on methods relying on caller-scoped advice; `#root`/`@bean` in `condition` and invocation-state `unless` are rejected with `pattern` (pure parameter-only `condition` is evaluated on decoded `args[]`).
 - **Scalar & container keys**: `String` keys are used verbatim; other non-null scalars use `String.valueOf` (`42L` collides with `42`). Arrays, `Collection`s, and `Map`s fail with `IllegalStateException`.
-- **`'prefix:' + #result?.prop` concatenates `"prefix:null"`**: The `'prefix:' + #arg` null-guard fast path applies only to bare method-parameter slots, not `#result` expressions. Use `keyPrefix = "prefix:", key = "#result?.prop"` so `null` stays `null` and is skipped cleanly.
+- **`'prefix:' + #result?.prop` concatenates `"prefix:null"`**: The `'prefix:' + #arg` null-guard fast path applies only to `#result`- and `#root`-free concatenations and bare method-parameter slots. Use `keyPrefix = "prefix:", key = "#result?.prop"` so `null` stays `null` and is skipped cleanly.
 - **`REVALIDATE` requires a soft window**: `@ZetaCached(stalePolicy = StalePolicy.REVALIDATE, softTtl = "off")` (or `"-1"`) fails startup.
 - **Proxy rules & fail-fast scanning**: Self-invocation inside the same bean bypasses AOP proxies; `final` concrete methods without an interface cannot be intercepted by CGLIB. Plan resolution runs at proxy creation time (including JDK proxies), failing startup on malformed SpEL, unknown parameter names, duplicate conflicting verbs, or out-of-range TTLs.
 

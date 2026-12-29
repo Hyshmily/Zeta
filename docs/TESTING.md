@@ -94,7 +94,7 @@ java -jar testing/concurrency-verify/target/jcstress.jar -m quick
 # Stage 4 mutation testing: PIT 1.31.0 (14 core classes across common, transport-grpc, and worker; HTML + CSV, no <withHistory>)
 mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage -pl common,transport-grpc,worker -am --no-transfer-progress
 
-# Stage 4 fuzzing: Jazzer 0.30.0 (27 checked-in binary seeds under common/src/fuzz/resources/)
+# Stage 4 fuzzing: Jazzer 0.30.0 (28 checked-in binary seeds under common/src/fuzz/resources/)
 mvn -Pfuzz test -pl common -am --no-transfer-progress
 
 # Dual-mode JOL 0.17 object-layout audit (+UseCompressedOops and -UseCompressedOops)
@@ -116,7 +116,7 @@ Notes on the Stage 4 profiles:
 
 - **`-Pconcurrency`** activates `testing/concurrency-verify` (11 Lincheck 4.0 test classes under `src/test/java`: `CircuitBreakerLincheckTest`, `EntryLifecycleLincheckTest`, `SingleFlightLincheckTest`, `WaveCounterCeilsLincheckTest`, `HeavyKeeperLincheckTest`, `KeyDispatcherLincheckTest`, `SessionStateLincheckTest`, `MonotonicStampClockLincheckTest`, `HotKeyRegistryLincheckTest`, `SlidingWindowDetectorLincheckTest`, `DecisionDispatcherPendingLincheckTest`; and 5 JCStress 0.16 tests under `src/main/java`). `maven-shade-plugin` produces `testing/concurrency-verify/target/jcstress.jar`.
 - **`-Pmutation`** runs PIT 1.31.0 (`pitest-junit5-plugin` 1.2.3) scoped to 14 core classes across three modules: `common` (`VersionGuard`, `TtlPolicy`, `CircuitBreaker`, `WireCodec`, `HeavyKeeper`), `transport-grpc` (`SessionRegistry`, `ZetaGrpcTransportAutoConfiguration$DownlinkDispatcher`, `GrpcTransport`), and `worker` (`SlidingWindowDetector`, `RuleResolver`, `RuleSet`, `TimerWheel`, `HotKeyRegistry`, `DecisionDispatcher`). Reports land in `<module>/target/pit-reports/` in `HTML` and `CSV` format (`<timestampedReports>false</timestampedReports>`, no `<withHistory>` because history support requires ArcMutate).
-- **`-Pfuzz`** adds `common/src/fuzz/java` and `common/src/fuzz/resources` via `build-helper-maven-plugin` and runs `WireCodecFuzzTest` (`@Tag("fuzz")`) with Jazzer 0.30.0 against 27 checked-in binary seeds under `common/src/fuzz/resources/io/github/hyshmily/zeta/transport/wire/WireCodecFuzzTestInputs/`.
+- **`-Pfuzz`** adds `common/src/fuzz/java` and `common/src/fuzz/resources` via `build-helper-maven-plugin` and runs `WireCodecFuzzTest` (`@Tag("fuzz")`) with Jazzer 0.30.0 against 28 checked-in binary seeds under `common/src/fuzz/resources/io/github/hyshmily/zeta/transport/wire/WireCodecFuzzTestInputs/`.
 - Transport auto-configuration tests split around `ZetaGrpcTransportAutoConfiguration` (`ZetaGrpcTransportAutoConfigurationTest` for Spring bean wiring and condition gates; dedicated link/auth/TLS/DNS tests for transport runtime behavior).
 
 ## 6. CI Tracks & Nightly Jobs
@@ -190,7 +190,7 @@ Surefire and Failsafe mirror those parameters in the root `pom.xml`, allowing Ma
 
 - Zero `@Tag("flaky")` occurrences in test sources.
 - Complete, unexpired `@Quarantined` metadata (14-day SLA).
-- No `Thread.sleep`, `TimeUnit.*.sleep`, or `LockSupport.parkNanos` without `@AllowRealSleep`, and at most 5 `@AllowRealSleep` methods repository-wide (currently 3).
+- No `Thread.sleep`, `TimeUnit.*.sleep`, or `LockSupport.parkNanos` without `@AllowRealSleep`, and at most 5 `@AllowRealSleep` methods repository-wide (currently 4).
 - No `TimeSource.setTimeOffsetForTest` in tests (method removed from `TimeSource`).
 - Test source file size gate: warn > 25 KiB, fail > 30 KiB.
 - Non-publish modules (`testing/testkit`, `testing/integration-tests`, `testing/coverage-report`, `benchmark`, `testing/concurrency-verify`) declare `<zeta.publish.skip>true</zeta.publish.skip>`, and no packaged JAR contains `junit-platform.properties`.

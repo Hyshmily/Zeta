@@ -16,11 +16,12 @@
 package io.github.hyshmily.zeta.annotation;
 
 import io.github.hyshmily.zeta.annotation.support.*;
-import io.github.hyshmily.zeta.cache.CacheKeysPolicy;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.policy.HeatTrigger;
 import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.KeyDecoder;
 import io.github.hyshmily.zeta.policy.KeyPattern;
+import io.github.hyshmily.zeta.policy.KeyTemplate;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.GenericArrayType;
@@ -55,26 +56,27 @@ import org.springframework.util.ReflectionUtils;
  * Resolves an annotated method group into the single {@link CachePlan} executed by the cache
  * interceptor.
  *
- * <p>Resolution serves as the fail-fast boundary: a missing or blank key expression, a {@code
- * void}/{@code Void} return type, conflicting verbs, an invalidate declaration that does not name
- * exactly one of {@code key}, {@code keys}, or {@code prefix}, an unparsable SpEL expression, an
- * unknown variable, or a pre-body
- * {@code #result} reference fails bean creation rather than waiting for the first request.
- * Annotation lookup reads each method's or type's own {@code DIRECT} declarations through Spring's
- * {@link MergedAnnotations}, so composed annotations and {@code @AliasFor} overrides resolve
- * uniformly while the explicit hierarchy walk decides which type contributes which attribute.
+ * <p>Resolution serves as the fail-fast boundary: an illegal {@code key}/{@code pattern}/
+ * {@code decoder} combination, a {@code void}/{@code Void} return type, conflicting verbs, an
+ * invalidate declaration that does not name exactly one of {@code key}, {@code keys}, or
+ * {@code clearPrefix}, an unparsable SpEL expression, an unknown variable, an ambiguous template
+ * delimiter, an unsupported slot type, or a pre-body {@code #result} reference fails bean creation
+ * rather than waiting for the first request. Annotation lookup reads each method's or type's own
+ * {@code DIRECT} declarations through Spring's {@link MergedAnnotations}, so composed annotations
+ * and {@code @AliasFor} overrides resolve uniformly while the explicit hierarchy walk decides which
+ * type contributes which attribute.
  *
  * <p>The first query against a class resolves every candidate method once; subsequent lookups are
  * served from an immutable per-class table.
  *
  * <p><b>Warming policy lives outside the plan.</b> A plan describes foreground caching, and a
  * {@link ZetaCached#pattern()} declaration records the method as a self-warming loader for
- * {@link AnnotatedWarmLoader}. Prewarm triggers, renewal and static pattern TTLs belong to
- * {@code ZetaKeyPolicyConfigurer} and the YAML overrides, because a SpEL key such as
- * {@code "'u:' + #id"} has no pattern the annotation layer can infer on its own; when the
- * declaration carries a non-{@link WarmTrigger#INHERIT} {@link ZetaCached#prewarm()} or
- * {@link ZetaCached#keepWarm()} trigger, that trigger is recorded on the warm specification and
- * registered with the pattern's loader (still overridable by {@code zeta.warm.overrides}).
+ * {@link AnnotatedWarmLoader} — either as a unified exact/template key or paired with {@code key}
+ * and an explicit {@link KeyDecoder}. Prewarm triggers, renewal and static pattern TTLs belong to
+ * {@code ZetaKeyPolicyConfigurer} and the YAML overrides; when the declaration carries a
+ * non-{@link WarmTrigger#INHERIT} {@link ZetaCached#prewarm()} or {@link ZetaCached#keepWarm()}
+ * trigger, that trigger is recorded on the warm specification and registered with the pattern's
+ * loader (still overridable by {@code zeta.warm.overrides}).
  *
  * <p><b>Two-phase initialization.</b> This resolver is constructed while the auto-proxy advisor is
  * built, before {@code BeanPostProcessor} registration completes, so it takes nothing but the bean
@@ -115,12 +117,11 @@ public final class PlanResolver {
   private final Map<Class<?>, Object> scanLocks = new ConcurrentHashMap<>();
 
   /**
-   * Self-warming read declarations keyed by pattern, collected while beans are proxied and bound by
-   * {@code AnnotatedWarmLoader} once every singleton exists. A {@link ConcurrentHashMap} because two
-   * beans may be proxied concurrently; keying by the pattern is what makes "one loader per pattern"
-   * a data-structure fact rather than a rule someone has to remember.
+   * Self-warming read declarations keyed by canonical {@link KeyPattern}, collected while beans are
+   * proxied and bound by {@code AnnotatedWarmLoader} once every singleton exists. Keying by the
+   * canonical pattern enforces one loader per pattern identity across template spellings.
    */
-  private final Map<String, WarmSpec> warmSpecs = new ConcurrentHashMap<>();
+  private final Map<KeyPattern, WarmSpec> warmSpecs = new ConcurrentHashMap<>();
 
   /**
    * Per-target-class plan tables. Scoped to this resolver rather than a static {@link ClassValue}
@@ -545,7 +546,7 @@ public final class PlanResolver {
     List<WarmRollback> rollback = new ArrayList<>(collected.size());
     try {
       for (WarmSpec candidate : collected) {
-        String key = candidate.pattern().raw();
+        KeyPattern key = candidate.pattern();
         warmSpecs.compute(key, (ignored, existing) -> {
           if (existing == null) {
             rollback.add(new WarmRollback(key, null, candidate));
@@ -554,7 +555,7 @@ public final class PlanResolver {
           if (!sameWarmDeclaration(existing, candidate)) {
             throw new IllegalStateException(
               "@ZetaCached(pattern = \"" +
-                key +
+                key.raw() +
                 "\") is declared by both " +
                 existing.plan().specific() +
                 " and " +
@@ -1302,28 +1303,23 @@ public final class PlanResolver {
   }
 
   /**
-   * One validated self-warming read: the pattern it loads for, the argument type a key reproduces,
-   * the plan whose method performs the load, and the prewarm/keep-warm triggers the annotation
-   * declared ({@code null} = {@link WarmTrigger#INHERIT}, not declared here).
-   *
-   * @param beanClass    the class the plan table was scanned for, used to locate the unique bean
-   * @param pattern      the pattern this method loads for
-   * @param argumentType the single argument type a key reproduces, or {@code null} for an exact key
-   * @param plan         the resolved read plan
-   * @param prewarm      the declared prewarm trigger, or {@code null} for {@link WarmTrigger#INHERIT}
-   * @param keepWarm     the declared keep-warm trigger, or {@code null} for {@link WarmTrigger#INHERIT}
+   * One validated self-warming read: the canonical pattern it loads for, the compiled template (or
+   * {@code null} for exact/SpEL shapes), the optional explicit decoder class, the method's
+   * {@code ResolvableType}-resolved parameter types, the resolved read plan, and declared triggers.
    */
   record WarmSpec(
     Class<?> beanClass,
     KeyPattern pattern,
-    @Nullable Class<?> argumentType,
+    @Nullable KeyTemplate template,
+    @Nullable Class<? extends KeyDecoder> decoderClass,
+    Class<?>[] parameterTypes,
     CachePlan.Read plan,
     @Nullable HeatTrigger prewarm,
     @Nullable HeatTrigger keepWarm
   ) {}
 
   /** Undo record for {@link #publishWarmSpecs(List)} when a later declaration collides. */
-  private record WarmRollback(String key, @Nullable WarmSpec previous, WarmSpec applied) {}
+  private record WarmRollback(KeyPattern key, @Nullable WarmSpec previous, WarmSpec applied) {}
 
   /**
    * Erased method signature used to fold sibling interface and class declarations into one group.
@@ -1526,13 +1522,26 @@ public final class PlanResolver {
     }
 
     /**
-     * Resolves a {@link ZetaCached} annotation into a {@link CachePlan.Read}.
+     * Resolves a {@link ZetaCached} annotation into a {@link CachePlan.Read} and, when
+     * {@code pattern} is declared, collects its validated {@link WarmSpec}.
      */
     private CachePlan.Read readPlan(ZetaCached read, List<WarmSpec> collectedWarm) {
       CachePlan.ReturnKind returnKind = resolveReadReturnKind();
 
       WarmTrigger prewarmTrigger = read.prewarm();
       WarmTrigger keepWarmTrigger = read.keepWarm();
+      Class<? extends KeyDecoder> decoderClass = read.decoder();
+      boolean hasDecoder = decoderClass != KeyDecoder.None.class;
+      if (decoderClass == KeyDecoder.class) {
+        throw new IllegalStateException(
+          "@ZetaCached on " +
+            specific +
+            " specifies decoder = KeyDecoder.class; supply a concrete KeyDecoder implementation or Spring bean interface"
+        );
+      }
+
+      boolean hasKey = !read.key().isBlank();
+      boolean hasKeyPrefix = !read.keyPrefix().isBlank();
       String rawPattern = read.pattern();
       String pattern = null;
       if (!rawPattern.isBlank()) {
@@ -1543,6 +1552,27 @@ public final class PlanResolver {
           );
         }
       }
+      boolean hasPattern = pattern != null;
+      boolean hasTrigger = prewarmTrigger != WarmTrigger.INHERIT || keepWarmTrigger != WarmTrigger.INHERIT;
+
+      if (!hasPattern) {
+        if (hasDecoder) {
+          throw new IllegalStateException(
+            "@ZetaCached on " + specific + " declares decoder without pattern; specify pattern = \"...\""
+          );
+        }
+        if (hasTrigger) {
+          throw new IllegalStateException(
+            "@ZetaCached on " + specific + " declares prewarm/keepWarm without pattern; specify pattern = \"...\""
+          );
+        }
+        if (!hasKey) {
+          throw new IllegalStateException(
+            "@ZetaCached on " + specific + " declares neither key nor pattern; specify one"
+          );
+        }
+      }
+
       CachePlan.Ttl hard = ttl("hardTtl", read.hardTtl(), false, false);
       CachePlan.Ttl soft = ttl("softTtl", read.softTtl(), false, true);
       if (hard.dependsOnInvocation() || soft.dependsOnInvocation()) {
@@ -1552,182 +1582,204 @@ public final class PlanResolver {
             " declares a hardTtl/softTtl expression that depends on invocation state; a read-entry lifetime must be static (a literal, duration, placeholder, or context-free expression) — write the entry through @ZetaPut for a per-invocation TTL"
         );
       }
-      long hardTtlMs = hard.evaluateStatic();
-      long softTtlMs = soft.evaluateStatic();
+      TtlDeclaration fillTtl = TtlDeclaration.ofDeclared(hard.evaluateStatic(), soft.evaluateStatic());
+      CompiledExpression condition = compiled(read.condition(), "condition", false, true);
+      CompiledExpression unless = compiled(read.unless(), "unless", true, true);
+
+      if (!hasPattern) {
+        return CachePlan.Read.of(
+          specific,
+          bindings,
+          key(read.key(), "cache key", false, resolveKeyPrefix(read.keyPrefix(), "@ZetaCached")),
+          condition,
+          unless,
+          fillTtl,
+          read.stalePolicy(),
+          read.report(),
+          returnKind
+        );
+      }
+
+      return buildWarmReadPlan(
+        read,
+        Objects.requireNonNull(pattern),
+        hasKey,
+        hasKeyPrefix,
+        hasDecoder ? decoderClass : null,
+        condition,
+        unless,
+        fillTtl,
+        returnKind,
+        prewarmTrigger.toHeatTrigger(),
+        keepWarmTrigger.toHeatTrigger(),
+        collectedWarm
+      );
+    }
+
+    private CachePlan.Read buildWarmReadPlan(
+      ZetaCached read,
+      String patternText,
+      boolean hasKey,
+      boolean hasKeyPrefix,
+      @Nullable Class<? extends KeyDecoder> decoderClass,
+      CompiledExpression condition,
+      CompiledExpression unless,
+      @Nullable TtlDeclaration fillTtl,
+      CachePlan.ReturnKind returnKind,
+      @Nullable HeatTrigger prewarm,
+      @Nullable HeatTrigger keepWarm,
+      List<WarmSpec> collectedWarm
+    ) {
+      boolean hasDecoder = decoderClass != null;
+      if (returnKind == CachePlan.ReturnKind.COMPLETION_STAGE || returnKind == CachePlan.ReturnKind.MONO) {
+        throw warmError(patternText, " does not support asynchronous return types (CompletionStage/Mono)");
+      }
+      KeyPattern.ParsedTemplate parsed;
+      try {
+        parsed = KeyPattern.parseTemplate(patternText);
+      } catch (IllegalArgumentException invalid) {
+        throw warmError(patternText, " is not a valid pattern", invalid);
+      }
+      KeyPattern keyPattern = parsed.pattern();
+
+      if (hasKey && !hasDecoder) {
+        throw warmError(
+          patternText,
+          " cannot combine key and pattern without decoder; use pattern = \"...\" alone or specify decoder"
+        );
+      }
+      if (hasKeyPrefix && !hasKey) {
+        throw warmError(patternText, " cannot combine keyPrefix without key; include the prefix in pattern");
+      }
+      if (!hasKey && parsed.explicitWildcard()) {
+        throw warmError(
+          patternText,
+          hasDecoder
+            ? " requires key when pattern uses a wildcard '*'; add key = \"...\" or switch pattern to a template like \"search:{tenant}:{query}\""
+            : " requires key and decoder for wildcard pattern; use a template like \"users:{id}\" or supply key and decoder"
+        );
+      }
+      if (hasDecoder && keyPattern.isExact()) {
+        throw warmError(patternText, " declares an exact key and takes no decoder");
+      }
+      if (condition.referencesRoot() || condition.referencesBean()) {
+        throw warmError(
+          patternText,
+          " only allows pure parameter-only expressions in condition (no #root or Spring beans)"
+        );
+      }
+      if (unless.referencesInvocationContext()) {
+        throw warmError(patternText, " only allows #result in unless");
+      }
+      if (specific.isVarArgs() && (!hasKey || !hasDecoder)) {
+        throw warmError(
+          patternText,
+          hasDecoder
+            ? " does not support varargs with a template key; supply key alongside decoder"
+            : " does not support varargs without an explicit key and decoder"
+        );
+      }
+
+      Class<?>[] paramTypes = resolveParameterTypes(specific, beanClass, specific.getParameterTypes());
+      KeyTemplate template = null;
+      CachePlan.Key resolvedKey;
+
+      if (hasKey) {
+        resolvedKey = key(read.key(), "cache key", false, resolveKeyPrefix(read.keyPrefix(), "@ZetaCached"));
+      } else if (keyPattern.isExact()) {
+        if (specific.getParameterCount() != 0) {
+          throw warmError(patternText, " declares an exact key, so the method must take no argument");
+        }
+        resolvedKey = CachePlan.Key.ofConstant(specific, "cache key", keyPattern.literal());
+      } else {
+        int[] slotToParam = resolveTemplateBindings(patternText, parsed.slotTokens(), paramTypes.length);
+        try {
+          template = hasDecoder
+            ? KeyTemplate.compileForward(keyPattern, parsed.literals(), paramTypes, slotToParam)
+            : KeyTemplate.compile(keyPattern, parsed.literals(), paramTypes, slotToParam);
+        } catch (IllegalStateException invalidTemplate) {
+          throw warmError(patternText, ": " + invalidTemplate.getMessage(), invalidTemplate);
+        }
+        resolvedKey = CachePlan.Key.ofTemplate(specific, "cache key", template);
+      }
+
       CachePlan.Read plan = CachePlan.Read.of(
         specific,
         bindings,
-        key(read.key(), "cache key", false, resolveKeyPrefix(read.keyPrefix(), "@ZetaCached")),
-        compiled(read.condition(), "condition", false, true),
-        compiled(read.unless(), "unless", true, true),
-        TtlDeclaration.ofDeclared(hardTtlMs, softTtlMs),
+        resolvedKey,
+        condition,
+        unless,
+        fillTtl,
         read.stalePolicy(),
         read.report(),
         returnKind
       );
-      if (pattern == null && (prewarmTrigger != WarmTrigger.INHERIT || keepWarmTrigger != WarmTrigger.INHERIT)) {
-        pattern = deriveWarmPattern(plan.key());
-        if (pattern == null) {
-          throw new IllegalStateException(
-            "@ZetaCached on " +
-              specific +
-              " declares prewarm/keepWarm without pattern, and its key shape cannot be auto-derived; specify pattern = \"...\" explicitly"
-          );
-        }
-      }
-      if (pattern != null) {
-        collectedWarm.add(
-          validateWarmLoader(plan, pattern, prewarmTrigger.toHeatTrigger(), keepWarmTrigger.toHeatTrigger())
-        );
-      }
+      collectedWarm.add(
+        new WarmSpec(beanClass, keyPattern, template, decoderClass, paramTypes, plan, prewarm, keepWarm)
+      );
       return plan;
     }
 
-    private @Nullable String deriveWarmPattern(CachePlan.Key key) {
-      if (specific.getParameterCount() == 0 && key.isConstant()) {
-        return key.constantKey();
+    private int[] resolveTemplateBindings(String patternText, String[] tokens, int paramCount) {
+      if (tokens.length != paramCount) {
+        throw warmError(
+          patternText,
+          " declares " + tokens.length + " template slot(s), but the method has " + paramCount + " parameter(s)"
+        );
       }
-      if (specific.getParameterCount() == 1 && !specific.isVarArgs() && key.isDirectOrPrefixedSlot()) {
-        String prefix = key.effectivePrefix();
-        if (prefix != null && !prefix.isBlank()) {
-          return prefix + "*";
+      int[] slotToParam = new int[tokens.length];
+      boolean[] used = new boolean[paramCount];
+      for (int i = 0; i < tokens.length; i++) {
+        String token = tokens[i];
+        int paramIndex = resolveSlotParam(patternText, token, paramCount);
+        if (used[paramIndex]) {
+          throw warmError(
+            patternText,
+            " binds parameter " + paramIndex + " more than once (duplicate slot '{" + token + "}')"
+          );
         }
+        used[paramIndex] = true;
+        slotToParam[i] = paramIndex;
       }
-      return null;
+      return slotToParam;
     }
 
-    /**
-     * Validates one self-warming declaration and returns its {@link WarmSpec} for class-level
-     * atomic publication.
-     *
-     * <p><b>Everything is checked here, not on the first load.</b> The method must be callable from a
-     * key alone — an arity, a reversible argument type and a key that is exactly
-     * {@code pattern literal + argument text} — and it must not depend on caller state. The check
-     * runs the key expression against every probe argument ({@link AnnotatedWarmLoader#probeValues})
-     * and verifies round-trip decoding so a constant key, a suffix/case/trim/sign transform, a
-     * {@code #root} expression, or a Spring bean reference is refused at startup instead of producing
-     * a load that silently mismatches at runtime.
-     *
-     * @param plan     the resolved read plan
-     * @param pattern  the declared pattern, with placeholders resolved
-     * @param prewarm  the declared prewarm trigger ({@code null} = not declared here)
-     * @param keepWarm the declared keep-warm trigger ({@code null} = not declared here)
-     * @return the validated warm specification
-     * @throws IllegalStateException when the method cannot be a loader for that pattern
-     */
-    private WarmSpec validateWarmLoader(
-      CachePlan.Read plan,
-      String pattern,
-      @Nullable HeatTrigger prewarm,
-      @Nullable HeatTrigger keepWarm
-    ) {
-      KeyPattern parsed;
-      if (plan.isAsync()) {
-        throw warmError(pattern, " does not support asynchronous return types (CompletionStage/Mono)");
-      }
-      try {
-        parsed = KeyPattern.parse(pattern);
-      } catch (IllegalArgumentException invalid) {
-        throw warmError(pattern, " is not a valid pattern", invalid);
-      }
-      if (!plan.condition().absent()) {
-        throw warmError(pattern, " cannot combine with condition");
-      }
-      if (plan.unless().referencesInvocationContext()) {
-        throw warmError(pattern, " only allows #result in unless");
-      }
-      if (plan.key().referencesRoot() || plan.key().referencesBean()) {
+    private int resolveSlotParam(String patternText, String token, int paramCount) {
+      if (token.isEmpty()) {
         throw warmError(
-          pattern,
-          " cannot reference #root or Spring beans in key; bind the loader with a ZetaKeyPolicyConfigurer instead"
+          patternText,
+          " uses anonymous slot '{}' which requires key and decoder; use a parameter name or positional index like {0}"
         );
       }
-      Class<?> argumentType = null;
-      if (parsed.isPrefix()) {
-        if (specific.getParameterCount() != 1 || specific.isVarArgs()) {
+      int positional = KeyPattern.parseSlotIndex(token);
+      if (positional >= 0) {
+        if (positional >= paramCount) {
           throw warmError(
-            pattern,
-            " requires exactly one non-varargs parameter; bind the loader with a ZetaKeyPolicyConfigurer instead"
+            patternText,
+            " slot '{" + token + "}' addresses parameter " + positional + ", but the method declares " + paramCount
           );
         }
-        argumentType = resolveParameterType(specific, 0, beanClass, specific.getParameterTypes()[0]);
-        Object[] probes = AnnotatedWarmLoader.probeValues(argumentType);
-        if (probes == null) {
-          throw warmError(
-            pattern,
-            " declares a parameter type (" +
-              argumentType.getName() +
-              ") that a key cannot reproduce; bind the loader with a ZetaKeyPolicyConfigurer instead"
-          );
-        }
-        if (plan.key().isConstant()) {
-          throw warmError(
-            pattern,
-            " must build its key as \"" +
-              parsed.literal() +
-              "\" followed by only the argument; a constant key could not rebuild the argument. Bind the loader with a ZetaKeyPolicyConfigurer instead"
-          );
-        }
-        for (Object probe : probes) {
-          requireInvertibleKey(plan, parsed, argumentType, new Object[] { probe }, pattern);
-        }
-      } else {
-        if (specific.getParameterCount() != 0) {
-          throw warmError(pattern, " declares an exact key, so the method must take no argument");
-        }
-        requireInvertibleKey(plan, parsed, null, ParameterBindings.EMPTY_ARGS, pattern);
+        return positional;
       }
-      return new WarmSpec(beanClass, parsed, argumentType, plan, prewarm, keepWarm);
-    }
-
-    /**
-     * Proves the key's text is exactly the pattern's literal followed by the one argument and that
-     * {@link AnnotatedWarmLoader#decode} reproduces the argument unchanged, which is what lets a
-     * background load strip the literal and rebuild the argument.
-     */
-    private void requireInvertibleKey(
-      CachePlan.Read plan,
-      KeyPattern pattern,
-      @Nullable Class<?> argumentType,
-      @Nullable Object[] probeArgs,
-      String warmPattern
-    ) {
-      String probeKey;
-      try {
-        ZetaEvaluationContext context = plan.key().needsContext()
-          ? createContext(plan, null, beanClass, probeArgs)
-          : null;
-        probeKey = plan.key().resolve(probeArgs, context);
-      } catch (RuntimeException notInvertible) {
+      int named = bindings.templateSlotOf(token);
+      if (named >= 0) {
+        return named;
+      }
+      if (CompiledExpression.argumentIndex(token) >= 0) {
         throw warmError(
-          warmPattern,
-          " has a key that cannot be evaluated without a caller; bind the loader with a ZetaKeyPolicyConfigurer instead",
-          notInvertible
+          patternText,
+          " slot '{" + token + "}' is not a valid parameter name; use positional syntax like {0} instead"
         );
       }
-      String expected = pattern.isPrefix() ? pattern.literal() + probeArgs[0] : pattern.literal();
-      if (
-        !expected.equals(probeKey) ||
-        (pattern.isPrefix() &&
-          !Objects.equals(
-            probeArgs[0],
-            AnnotatedWarmLoader.decode(
-              probeKey.substring(pattern.literal().length()),
-              Objects.requireNonNull(argumentType, "a prefix pattern carries its argument type")
-            )
-          ))
-      ) {
+      if (paramCount > 0 && !bindings.hasParameterNames()) {
         throw warmError(
-          warmPattern,
-          " must build its key as " +
-            (pattern.isPrefix()
-              ? "\"" + pattern.literal() + "\" followed by only the argument"
-              : "exactly \"" + pattern.literal() + "\"") +
-            "; a probe produced '" +
-            CacheKeysPolicy.formatForLog(probeKey) +
-            "', so a background load could not rebuild the argument. Bind the loader with a ZetaKeyPolicyConfigurer instead"
+          patternText,
+          " references parameter '{" +
+            token +
+            "}', but parameter names are not available; compile with -parameters or use positional syntax like {0}"
         );
       }
+      throw warmError(patternText, " references unknown parameter '{" + token + "}'");
     }
 
     private IllegalStateException warmError(String pattern, String detail) {

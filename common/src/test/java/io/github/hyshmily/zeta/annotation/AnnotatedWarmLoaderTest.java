@@ -80,7 +80,7 @@ class AnnotatedWarmLoaderTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(key = "'users:' + #p0", pattern = "users:*")
+    @ZetaCached(pattern = "users:{id}")
     public String load(Long id) {
       calls.incrementAndGet();
       return "v-" + id;
@@ -106,7 +106,7 @@ class AnnotatedWarmLoaderTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(key = "'home_banner'", pattern = "home_banner")
+    @ZetaCached(pattern = "home_banner")
     public String banner() {
       calls.incrementAndGet();
       return "banner-v1";
@@ -125,7 +125,7 @@ class AnnotatedWarmLoaderTest {
 
   static class StaticTtlWarmService {
 
-    @ZetaCached(key = "'users:' + #p0", pattern = "users:*", hardTtl = "5m", softTtl = "30s")
+    @ZetaCached(pattern = "users:{id}", hardTtl = "5m", softTtl = "30s")
     public String load(Long id) {
       return "v-" + id;
     }
@@ -153,57 +153,57 @@ class AnnotatedWarmLoaderTest {
     },
   }
 
-  static class AppendingService {
-
-    @ZetaCached(key = "'users:' + #p0 + '-v2'", pattern = "users:*")
-    public String load(Long id) {
-      return "v-" + id;
-    }
-  }
-
-  static class ConditionalService {
-
-    @ZetaCached(key = "'users:' + #p0", pattern = "users:*", condition = "#p0 != null")
-    public String load(Long id) {
-      return "v-" + id;
-    }
-  }
-
-  static class TwoParameterService {
+  static class KeyAndPatternWithoutDecoderService {
 
     @ZetaCached(key = "'users:' + #p0", pattern = "users:*")
+    public String load(Long id) {
+      return "v-" + id;
+    }
+  }
+
+  static class RootConditionService {
+
+    @ZetaCached(pattern = "users:{id}", condition = "#root.methodName != null")
+    public String load(Long id) {
+      return "v-" + id;
+    }
+  }
+
+  static class BeanConditionService {
+
+    @ZetaCached(pattern = "users:{id}", condition = "@prefixBean.prefix() != null")
+    public String load(Long id) {
+      return "v-" + id;
+    }
+  }
+
+  static class SlotCountMismatchService {
+
+    @ZetaCached(pattern = "users:{id}")
     public String load(Long id, String tenant) {
       return "v-" + id;
     }
   }
 
-  static class ConstantPrefixKeyService {
+  static class WildcardWithoutDecoderService {
 
-    @ZetaCached(key = "'users:7'", pattern = "users:*")
+    @ZetaCached(pattern = "users:*")
     public String load(Long id) {
       return "v-" + id;
     }
   }
 
-  static class CaseFoldingKeyService {
+  static class KeyPrefixWithoutKeyService {
 
-    @ZetaCached(key = "'users:' + #p0.toLowerCase()", pattern = "users:*")
-    public String load(String name) {
-      return name;
-    }
-  }
-
-  static class TrimmingKeyWarmService {
-
-    @ZetaCached(key = "'users:' + #p0.trim()", pattern = "users:*")
-    public String load(String id) {
-      return id;
+    @ZetaCached(pattern = "users:{id}", keyPrefix = "users:")
+    public String load(Long id) {
+      return "v-" + id;
     }
   }
 
   static class AtomicNumberService {
 
-    @ZetaCached(key = "'users:' + #p0", pattern = "users:*")
+    @ZetaCached(pattern = "users:{id}")
     public String load(AtomicInteger id) {
       return "v-" + id;
     }
@@ -211,7 +211,7 @@ class AnnotatedWarmLoaderTest {
 
   static class EmptyEnumService {
 
-    @ZetaCached(key = "'modes:' + #p0", pattern = "modes:*")
+    @ZetaCached(pattern = "modes:{mode}")
     public String load(EmptyMode mode) {
       return String.valueOf(mode);
     }
@@ -219,7 +219,7 @@ class AnnotatedWarmLoaderTest {
 
   static class CustomToStringEnumService {
 
-    @ZetaCached(key = "'modes:' + #p0", pattern = "modes:*")
+    @ZetaCached(pattern = "modes:{mode}")
     public String load(CustomTextMode mode) {
       return String.valueOf(mode);
     }
@@ -243,7 +243,7 @@ class AnnotatedWarmLoaderTest {
 
   static class VarargsWarmService {
 
-    @ZetaCached(key = "'users:' + #p0[0]", pattern = "users:*")
+    @ZetaCached(pattern = "users:{ids}")
     public String load(String... ids) {
       return ids[0];
     }
@@ -251,7 +251,7 @@ class AnnotatedWarmLoaderTest {
 
   static class ExactPatternWithArgService {
 
-    @ZetaCached(key = "'home_banner'", pattern = "home_banner")
+    @ZetaCached(pattern = "home_banner")
     public String load(String unused) {
       return "banner";
     }
@@ -259,7 +259,7 @@ class AnnotatedWarmLoaderTest {
 
   static class ArgUnlessWarmService {
 
-    @ZetaCached(key = "'u:' + #p0", pattern = "u:*", unless = "#p0 == 0")
+    @ZetaCached(pattern = "u:{id}", unless = "#id == 0")
     public String load(Long id) {
       return "v-" + id;
     }
@@ -275,55 +275,60 @@ class AnnotatedWarmLoaderTest {
 
   static Stream<Arguments> invalidWarmDeclarations() {
     return Stream.of(
-      Arguments.of(AppendingService.class, "load", new Class<?>[] { Long.class }, "could not rebuild the argument"),
       Arguments.of(
-        ConstantPrefixKeyService.class,
+        KeyAndPatternWithoutDecoderService.class,
         "load",
         new Class<?>[] { Long.class },
-        "could not rebuild the argument"
+        "cannot combine key and pattern without decoder"
       ),
       Arguments.of(
-        CaseFoldingKeyService.class,
+        WildcardWithoutDecoderService.class,
         "load",
-        new Class<?>[] { String.class },
-        "could not rebuild the argument"
+        new Class<?>[] { Long.class },
+        "requires key and decoder for wildcard pattern"
       ),
       Arguments.of(
-        TrimmingKeyWarmService.class,
+        KeyPrefixWithoutKeyService.class,
         "load",
-        new Class<?>[] { String.class },
-        "could not rebuild the argument"
+        new Class<?>[] { Long.class },
+        "cannot combine keyPrefix without key"
       ),
-      Arguments.of(ConditionalService.class, "load", new Class<?>[] { Long.class }, "cannot combine with condition"),
       Arguments.of(
-        TwoParameterService.class,
+        RootConditionService.class,
+        "load",
+        new Class<?>[] { Long.class },
+        "pure parameter-only expressions in condition"
+      ),
+      Arguments.of(
+        BeanConditionService.class,
+        "load",
+        new Class<?>[] { Long.class },
+        "pure parameter-only expressions in condition"
+      ),
+      Arguments.of(
+        SlotCountMismatchService.class,
         "load",
         new Class<?>[] { Long.class, String.class },
-        "exactly one non-varargs parameter"
+        "declares 1 template slot(s), but the method has 2 parameter(s)"
       ),
       Arguments.of(
         VarargsWarmService.class,
         "load",
         new Class<?>[] { String[].class },
-        "exactly one non-varargs parameter"
+        "does not support varargs without an explicit key and decoder"
       ),
       Arguments.of(ExactPatternWithArgService.class, "load", new Class<?>[] { String.class }, "must take no argument"),
-      Arguments.of(
-        AtomicNumberService.class,
-        "load",
-        new Class<?>[] { AtomicInteger.class },
-        "that a key cannot reproduce"
-      ),
-      Arguments.of(EmptyEnumService.class, "load", new Class<?>[] { EmptyMode.class }, "that a key cannot reproduce"),
+      Arguments.of(AtomicNumberService.class, "load", new Class<?>[] { AtomicInteger.class }, "unsupported type"),
+      Arguments.of(EmptyEnumService.class, "load", new Class<?>[] { EmptyMode.class }, "unsupported type"),
       Arguments.of(
         CustomToStringEnumService.class,
         "load",
         new Class<?>[] { CustomTextMode.class },
-        "that a key cannot reproduce"
+        "unsupported type"
       ),
       Arguments.of(BareWildcardWarmService.class, "load", new Class<?>[] { String.class }, "not a valid pattern"),
       Arguments.of(MiddleWildcardWarmService.class, "load", new Class<?>[] { String.class }, "not a valid pattern"),
-      Arguments.of(RootKeyWarmService.class, "home", new Class<?>[0], "cannot reference #root or Spring beans in key"),
+      Arguments.of(RootKeyWarmService.class, "home", new Class<?>[0], "cannot combine key and pattern without decoder"),
       Arguments.of(ArgUnlessWarmService.class, "load", new Class<?>[] { Long.class }, "only allows #result in unless")
     );
   }
@@ -344,7 +349,7 @@ class AnnotatedWarmLoaderTest {
 
   static class DuplicateOne {
 
-    @ZetaCached(key = "'users:' + #p0", pattern = "users:*")
+    @ZetaCached(pattern = "users:{id}")
     public String load(Long id) {
       return "a-" + id;
     }
@@ -352,7 +357,7 @@ class AnnotatedWarmLoaderTest {
 
   static class DuplicateTwo {
 
-    @ZetaCached(key = "'users:' + #p0", pattern = "users:*")
+    @ZetaCached(pattern = "users:{id}")
     public String load(Long id) {
       return "b-" + id;
     }
@@ -369,7 +374,7 @@ class AnnotatedWarmLoaderTest {
 
   static class VetoingService {
 
-    @ZetaCached(key = "'flags:' + #p0", pattern = "flags:*", unless = "#result == null")
+    @ZetaCached(pattern = "flags:{name}", unless = "#result == null")
     public String flag(String name) {
       return name;
     }
@@ -390,7 +395,7 @@ class AnnotatedWarmLoaderTest {
   }
 
   interface UserPort {
-    @ZetaCached(key = "'users:' + #p0", pattern = "users:*")
+    @ZetaCached(pattern = "users:{id}")
     String load(Long id);
   }
 
@@ -412,7 +417,7 @@ class AnnotatedWarmLoaderTest {
 
   static class PartiallyBrokenWarmService {
 
-    @ZetaCached(key = "'good:' + #p0", pattern = "good:*")
+    @ZetaCached(pattern = "good:{id}")
     public String good(Long id) {
       return "g-" + id;
     }
@@ -434,9 +439,9 @@ class AnnotatedWarmLoaderTest {
     assertThat(resolver.warmSpecs()).isEmpty();
   }
 
-  static class BeanKeyWarmService {
+  static class BeanConditionWarmService {
 
-    @ZetaCached(key = "@prefixBean.prefix() + #p0", pattern = "users:*")
+    @ZetaCached(pattern = "users:{id}", condition = "@prefixBean.prefix() != null")
     public String load(String id) {
       return id;
     }
@@ -450,7 +455,7 @@ class AnnotatedWarmLoaderTest {
   }
 
   @Test
-  void beanReferenceInWarmKeyFailsWithoutInstantiatingBean() throws Exception {
+  void beanReferenceInWarmConditionFailsWithoutInstantiatingBean() throws Exception {
     AtomicBoolean instantiated = new AtomicBoolean();
     DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
     beanFactory.registerBeanDefinition(
@@ -463,10 +468,13 @@ class AnnotatedWarmLoaderTest {
     PlanResolver resolverWithFactory = new PlanResolver(beanFactory);
 
     assertThatThrownBy(() ->
-      resolverWithFactory.matches(method(BeanKeyWarmService.class, "load", String.class), BeanKeyWarmService.class)
+      resolverWithFactory.matches(
+        method(BeanConditionWarmService.class, "load", String.class),
+        BeanConditionWarmService.class
+      )
     )
       .isInstanceOf(IllegalStateException.class)
-      .hasMessageContaining("cannot reference #root or Spring beans in key");
+      .hasMessageContaining("pure parameter-only expressions in condition");
     assertThat(instantiated).isFalse();
   }
 
@@ -477,42 +485,42 @@ class AnnotatedWarmLoaderTest {
 
   static class MultiScalarWarmService {
 
-    @ZetaCached(key = "'uuid:' + #p0", pattern = "uuid:*")
+    @ZetaCached(pattern = "uuid:{id}")
     public String byUuid(UUID id) {
       return "u-" + id;
     }
 
-    @ZetaCached(key = "'date:' + #p0", pattern = "date:*")
+    @ZetaCached(pattern = "date:{date}")
     public String byDate(LocalDate date) {
       return "d-" + date;
     }
 
-    @ZetaCached(key = "'inst:' + #p0", pattern = "inst:*")
+    @ZetaCached(pattern = "inst:{instant}")
     public String byInstant(Instant instant) {
       return "i-" + instant;
     }
 
-    @ZetaCached(key = "'dur:' + #p0", pattern = "dur:*")
+    @ZetaCached(pattern = "dur:{duration}")
     public String byDuration(Duration duration) {
       return "t-" + duration;
     }
 
-    @ZetaCached(key = "'dec:' + #p0", pattern = "dec:*")
+    @ZetaCached(pattern = "dec:{amount}")
     public String byDecimal(BigDecimal amount) {
       return "m-" + amount;
     }
 
-    @ZetaCached(key = "'big:' + #p0", pattern = "big:*")
+    @ZetaCached(pattern = "big:{count}")
     public String byBigInt(BigInteger count) {
       return "b-" + count;
     }
 
-    @ZetaCached(key = "'reg:' + #p0", pattern = "reg:*")
+    @ZetaCached(pattern = "reg:{region}")
     public String byRegion(Region region) {
       return "r-" + region;
     }
 
-    @ZetaCached(key = "'opt:' + #p0", pattern = "opt:*")
+    @ZetaCached(pattern = "opt:{id}")
     public Optional<String> byOptional(int id) {
       return id > 0 ? Optional.of("o-" + id) : Optional.empty();
     }
@@ -567,7 +575,7 @@ class AnnotatedWarmLoaderTest {
 
   static class BeanUnlessWarmService {
 
-    @ZetaCached(key = "'u:' + #p0", pattern = "u:*", unless = "@vetoBean.veto(#result)")
+    @ZetaCached(pattern = "u:{id}", unless = "@vetoBean.veto(#result)")
     public String load(String id) {
       return id;
     }
@@ -592,14 +600,14 @@ class AnnotatedWarmLoaderTest {
   }
 
   interface OverridePort {
-    @ZetaCached(key = "'p:' + #p0", pattern = "p:*")
+    @ZetaCached(pattern = "p:{id}")
     String load(String id);
   }
 
   static class OverridePortImpl implements OverridePort {
 
     @Override
-    @ZetaCached(key = "'p:' + #p0", pattern = "p:*", unless = "#result.equals('draft')")
+    @ZetaCached(pattern = "p:{id}", unless = "#result.equals('draft')")
     public String load(String id) {
       return id;
     }
@@ -630,7 +638,7 @@ class AnnotatedWarmLoaderTest {
 
   static class ConcreteParentService {
 
-    @ZetaCached(key = "'c:' + #p0", pattern = "c:*")
+    @ZetaCached(pattern = "c:{id}")
     public String load(Long id) {
       return "parent-" + id;
     }
@@ -659,7 +667,7 @@ class AnnotatedWarmLoaderTest {
 
   abstract static class AbstractEntityService<ID> {
 
-    @ZetaCached(key = "'ent:' + #p0", pattern = "ent:*")
+    @ZetaCached(pattern = "ent:{id}")
     public String load(ID id) {
       return "ent-" + id;
     }

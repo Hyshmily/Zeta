@@ -27,7 +27,6 @@ import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.Merge;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -50,11 +49,9 @@ public final class KeyPolicyStore {
   /** The breaker shard assigned to keys matching no declared pattern. */
   public static final String DEFAULT_SHARD = "_default";
 
-  private static final Comparator<KeyPattern> PARENTS_FIRST = Comparator.comparingInt((KeyPattern pattern) ->
-    pattern.literal().length()
-  )
-    .thenComparing(KeyPattern::literal)
-    .thenComparing(pattern -> !pattern.isPrefix());
+  private static final String[] EMPTY_STRINGS = new String[0];
+  private static final KeyPattern[] EMPTY_PATTERNS = new KeyPattern[0];
+  private static final FrozenEntry[] EMPTY_ENTRIES = new FrozenEntry[0];
 
   private final ConcurrentMap<KeyPattern, ProgrammaticDeclaration> programmatic = new ConcurrentHashMap<>();
   private final Map<KeyPattern, TriggerOverride> yamlOverrides;
@@ -212,48 +209,68 @@ public final class KeyPolicyStore {
     boolean activeKeepWarm = isKeepWarmActive(defaultPolicy);
     boolean activeLocalPrewarm = isLocalPrewarmActive(defaultPolicy);
 
-    List<KeyPattern> prefixes = new ArrayList<>();
+    List<KeyPattern> nonExact = new ArrayList<>();
     Map<String, FrozenEntry> exactPolicies = new LinkedHashMap<>();
+    int templateCount = 0;
     for (KeyPattern pattern : patterns) {
       FrozenEntry entry = Objects.requireNonNull(byPattern.get(pattern));
       ResolvedKeyPolicy policy = entry.policy();
       validateActivePolicy(pattern, policy);
       activeKeepWarm |= isKeepWarmActive(policy);
       activeLocalPrewarm |= isLocalPrewarmActive(policy);
-      if (pattern.isPrefix()) {
-        prefixes.add(pattern);
-      } else {
+      if (pattern.isExact()) {
         exactPolicies.put(pattern.literal(), entry);
+      } else {
+        nonExact.add(pattern);
+        if (pattern.isTemplate()) {
+          templateCount++;
+        }
       }
     }
-    int prefixCount = prefixes.size();
-    String[] literals = new String[prefixCount];
-    FrozenEntry[] prefixPolicies = new FrozenEntry[prefixCount];
-    for (int i = 0; i < prefixCount; i++) {
-      KeyPattern pattern = prefixes.get(prefixCount - 1 - i);
-      literals[i] = pattern.literal();
-      prefixPolicies[i] = Objects.requireNonNull(byPattern.get(pattern));
+    nonExact.sort(KeyPattern.PRECEDENCE);
+    int nonExactCount = nonExact.size();
+    String[] literals = EMPTY_STRINGS;
+    FrozenEntry[] prefixPolicies = EMPTY_ENTRIES;
+    KeyPattern[] nonExactPatterns = EMPTY_PATTERNS;
+    FrozenEntry[] nonExactPolicies = EMPTY_ENTRIES;
+    if (templateCount == 0) {
+      literals = new String[nonExactCount];
+      prefixPolicies = new FrozenEntry[nonExactCount];
+      for (int i = 0; i < nonExactCount; i++) {
+        KeyPattern pattern = nonExact.get(i);
+        literals[i] = pattern.literal();
+        prefixPolicies[i] = Objects.requireNonNull(byPattern.get(pattern));
+      }
+    } else {
+      nonExactPatterns = nonExact.toArray(KeyPattern[]::new);
+      nonExactPolicies = new FrozenEntry[nonExactCount];
+      for (int i = 0; i < nonExactCount; i++) {
+        nonExactPolicies[i] = Objects.requireNonNull(byPattern.get(nonExactPatterns[i]));
+      }
     }
 
     this.frozen = new FrozenSnapshot(
       Map.copyOf(exactPolicies),
       literals,
       prefixPolicies,
+      nonExactPatterns,
+      nonExactPolicies,
       Map.copyOf(byPattern),
       defaultEntry,
       activeKeepWarm,
       activeLocalPrewarm
     );
     log.debug(
-      "key policy frozen: {} exact, {} prefix, default prewarm={} keepWarm={}",
+      "key policy frozen: {} exact, {} prefix, {} template, default prewarm={} keepWarm={}",
       exactPolicies.size(),
-      prefixCount,
+      nonExactCount - templateCount,
+      templateCount,
       defaultPolicy.prewarm(),
       defaultPolicy.keepWarm()
     );
   }
 
-  /** Number of declared patterns (exact + prefix) currently known to this store. */
+  /** Number of declared patterns (exact + prefix + template) currently known to this store. */
   public int declaredPatternCount() {
     FrozenSnapshot snapshot = frozen;
     return snapshot != null ? snapshot.byPattern().size() : programmatic.size();
@@ -262,11 +279,14 @@ public final class KeyPolicyStore {
   private List<KeyPattern> declaredPatterns(boolean validateOverrides) {
     Set<KeyPattern> parsed = new LinkedHashSet<>(programmatic.keySet());
     if (!yamlOverrides.isEmpty()) {
-      List<KeyPattern> declaredPrefixes = validateOverrides
-        ? parsed.stream().filter(KeyPattern::isPrefix).toList()
+      List<KeyPattern> declaredNonExact = validateOverrides
+        ? parsed
+            .stream()
+            .filter(pattern -> !pattern.isExact())
+            .toList()
         : List.of();
       for (KeyPattern override : yamlOverrides.keySet()) {
-        if (validateOverrides && !coveredByDeclaration(override, declaredPrefixes)) {
+        if (validateOverrides && !coveredByDeclaration(override, declaredNonExact)) {
           String display = CacheKeysPolicy.formatForLog(override.raw());
           if (fallbackLoader == null && fallbackBatchLoader == null) {
             throw new IllegalStateException(
@@ -276,7 +296,7 @@ public final class KeyPolicyStore {
             );
           }
           log.warn(
-            "zeta.warm.overrides names pattern '{}', which no registration declares and no declared prefix covers; only the fallback loader can serve its keys",
+            "zeta.warm.overrides names pattern '{}', which no registration declares and no declared parent covers; only the fallback loader can serve its keys",
             display
           );
         }
@@ -284,15 +304,15 @@ public final class KeyPolicyStore {
       }
     }
     List<KeyPattern> patterns = new ArrayList<>(parsed);
-    patterns.sort(PARENTS_FIRST);
+    patterns.sort(KeyPattern.PARENTS_FIRST);
     return patterns;
   }
 
-  private boolean coveredByDeclaration(KeyPattern pattern, List<KeyPattern> declaredPrefixes) {
+  private boolean coveredByDeclaration(KeyPattern pattern, List<KeyPattern> declaredNonExact) {
     if (programmatic.containsKey(pattern)) {
       return true;
     }
-    for (KeyPattern candidate : declaredPrefixes) {
+    for (KeyPattern candidate : declaredNonExact) {
       if (candidate.isParentOf(pattern)) {
         return true;
       }
@@ -303,8 +323,19 @@ public final class KeyPolicyStore {
   private Map<KeyPattern, FrozenEntry> computeAll(List<KeyPattern> patterns) {
     Map<KeyPattern, FrozenEntry> computed = new LinkedHashMap<>(CollectionSizing.capacity(patterns.size()));
     List<KeyPattern> computedPrefixes = new ArrayList<>();
+    List<KeyPattern> computedNonExact = new ArrayList<>();
+    boolean nonExactSorted = false;
     for (KeyPattern pattern : patterns) {
-      FrozenEntry parent = nearestParent(pattern, computedPrefixes, computed);
+      FrozenEntry parent;
+      if (pattern.isExact()) {
+        if (!nonExactSorted) {
+          computedNonExact.sort(KeyPattern.PRECEDENCE);
+          nonExactSorted = true;
+        }
+        parent = firstMatchingParent(pattern, computedNonExact, computed);
+      } else {
+        parent = longestPrefixParent(pattern, computedPrefixes, computed);
+      }
       Declared merged = merge(ownDeclaration(pattern), parent);
       TtlDeclaration mergedTtl = merged.ttl();
       boolean hardDeclared = mergedTtl != null && mergedTtl.hardTtlMs() > 0L;
@@ -313,17 +344,33 @@ public final class KeyPolicyStore {
       if (pattern.isPrefix()) {
         computedPrefixes.add(pattern);
       }
+      if (!pattern.isExact()) {
+        computedNonExact.add(pattern);
+      }
     }
     return computed;
   }
 
-  private static @Nullable FrozenEntry nearestParent(
+  private static @Nullable FrozenEntry longestPrefixParent(
     KeyPattern pattern,
     List<KeyPattern> computedPrefixes,
     Map<KeyPattern, FrozenEntry> computed
   ) {
     for (int i = computedPrefixes.size() - 1; i >= 0; i--) {
       KeyPattern candidate = computedPrefixes.get(i);
+      if (candidate.isParentOf(pattern)) {
+        return computed.get(candidate);
+      }
+    }
+    return null;
+  }
+
+  private static @Nullable FrozenEntry firstMatchingParent(
+    KeyPattern pattern,
+    List<KeyPattern> nonExactByPrecedence,
+    Map<KeyPattern, FrozenEntry> computed
+  ) {
+    for (KeyPattern candidate : nonExactByPrecedence) {
       if (candidate.isParentOf(pattern)) {
         return computed.get(candidate);
       }
@@ -494,7 +541,7 @@ public final class KeyPolicyStore {
     return KeyPolicyView.of(defaultPolicy(), isWarmEnabled());
   }
 
-  /** Resolves a key's effective policy (exact > longest prefix > global default). */
+  /** Resolves a key's effective policy (exact &gt; highest-precedence non-exact &gt; global default). */
   public ResolvedKeyPolicy resolve(String cacheKey) {
     FrozenSnapshot snapshot = frozen;
     return snapshot != null
@@ -510,17 +557,16 @@ public final class KeyPolicyStore {
 
   private static @Nullable KeyPattern bestPattern(Iterable<KeyPattern> patterns, String key) {
     KeyPattern best = null;
-    int bestLength = -1;
-    boolean bestExact = false;
     for (KeyPattern pattern : patterns) {
       if (!pattern.matches(key)) {
         continue;
       }
-      boolean exact = !pattern.isPrefix();
-      if (best == null || (exact && !bestExact) || (exact == bestExact && pattern.literal().length() > bestLength)) {
+      if (best == null) {
         best = pattern;
-        bestLength = pattern.literal().length();
-        bestExact = exact;
+      } else if (pattern.isExact()) {
+        return pattern;
+      } else if (!best.isExact() && KeyPattern.PRECEDENCE.compare(pattern, best) < 0) {
+        best = pattern;
       }
     }
     return best;
@@ -601,7 +647,7 @@ public final class KeyPolicyStore {
       return entry.policy().ttl();
     }
     Ttl liveDefault = currentDefaultTtl();
-    if (liveDefault.equals(frozenDefault)) {
+    if (liveDefault == frozenDefault || liveDefault.equals(frozenDefault)) {
       return entry.policy().ttl();
     }
     if (!entry.hardDeclared() && !entry.softDeclared()) {
@@ -614,7 +660,7 @@ public final class KeyPolicyStore {
     );
   }
 
-  /** Circuit-breaker shard for a key: exact key, longest matching prefix literal, or default. */
+  /** Circuit-breaker shard for a key: exact key, highest-precedence non-exact shard key, or default. */
   public String shardOf(@Nullable String cacheKey) {
     if (cacheKey == null) {
       return DEFAULT_SHARD;
@@ -624,7 +670,7 @@ public final class KeyPolicyStore {
       return snapshot.shardOf(cacheKey);
     }
     KeyPattern matched = bestPattern(declaredPatterns(false), cacheKey);
-    return matched != null ? matched.literal() : DEFAULT_SHARD;
+    return matched != null ? matched.shardKey() : DEFAULT_SHARD;
   }
 
   private void assertNotFrozen(String action) {
@@ -668,7 +714,15 @@ public final class KeyPolicyStore {
       if (override == null || (override.getPrewarm() == null && override.getKeepWarm() == null)) {
         return;
       }
-      resolved.put(parsed, new TriggerOverride(override.getPrewarm(), override.getKeepWarm()));
+      if (resolved.putIfAbsent(parsed, new TriggerOverride(override.getPrewarm(), override.getKeepWarm())) != null) {
+        throw new IllegalStateException(
+          "zeta.warm.overrides declares duplicate canonical pattern '" +
+            CacheKeysPolicy.formatForLog(parsed.raw()) +
+            "' (from '" +
+            CacheKeysPolicy.formatForLog(pattern) +
+            "'); keep one override per canonical pattern"
+        );
+      }
     });
     return Map.copyOf(resolved);
   }
@@ -705,6 +759,8 @@ public final class KeyPolicyStore {
     Map<String, FrozenEntry> exactPolicies,
     String[] prefixesDesc,
     FrozenEntry[] prefixPolicies,
+    KeyPattern[] nonExactPatterns,
+    FrozenEntry[] nonExactPolicies,
     Map<KeyPattern, FrozenEntry> byPattern,
     FrozenEntry defaultEntry,
     boolean activeKeepWarm,
@@ -721,21 +777,38 @@ public final class KeyPolicyStore {
           return exact;
         }
       }
-      int prefix = longestPrefixIndex(cacheKey);
-      return prefix < 0 ? defaultEntry : prefixPolicies[prefix];
+      if (nonExactPatterns.length == 0) {
+        int prefix = longestPrefixIndex(cacheKey);
+        return prefix < 0 ? defaultEntry : prefixPolicies[prefix];
+      }
+      int match = firstNonExactIndex(cacheKey);
+      return match < 0 ? defaultEntry : nonExactPolicies[match];
     }
 
     String shardOf(String cacheKey) {
       if (!exactPolicies.isEmpty() && exactPolicies.containsKey(cacheKey)) {
         return cacheKey;
       }
-      int prefix = longestPrefixIndex(cacheKey);
-      return prefix < 0 ? DEFAULT_SHARD : prefixesDesc[prefix];
+      if (nonExactPatterns.length == 0) {
+        int prefix = longestPrefixIndex(cacheKey);
+        return prefix < 0 ? DEFAULT_SHARD : prefixesDesc[prefix];
+      }
+      int match = firstNonExactIndex(cacheKey);
+      return match < 0 ? DEFAULT_SHARD : nonExactPatterns[match].shardKey();
     }
 
     private int longestPrefixIndex(String cacheKey) {
       for (int i = 0; i < prefixesDesc.length; i++) {
         if (cacheKey.startsWith(prefixesDesc[i])) {
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    private int firstNonExactIndex(String cacheKey) {
+      for (int i = 0; i < nonExactPatterns.length; i++) {
+        if (nonExactPatterns[i].matches(cacheKey)) {
           return i;
         }
       }

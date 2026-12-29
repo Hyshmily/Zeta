@@ -47,7 +47,7 @@ public final class ParameterBindings {
   /** The shared zero-argument array used where an invocation has no arguments. */
   public static final @Nullable Object[] EMPTY_ARGS = new @Nullable Object[0];
 
-  private static final ParameterBindings EMPTY = new ParameterBindings(0, false, false, Map.of(), null);
+  private static final ParameterBindings EMPTY = new ParameterBindings(0, false, false, Map.of(), Map.of(), null);
 
   private final int parameterCount;
 
@@ -55,6 +55,7 @@ public final class ParameterBindings {
   private final boolean mayContainArray;
   private final boolean hasParameterNames;
   private final Map<String, Integer> slots;
+  private final Map<String, Integer> rawNames;
 
   /** The declared array type of a varargs tail parameter, or {@code null} when not varargs. */
   private final @Nullable Class<?> varargsTailType;
@@ -64,12 +65,14 @@ public final class ParameterBindings {
     boolean mayContainArray,
     boolean hasParameterNames,
     Map<String, Integer> slots,
+    Map<String, Integer> rawNames,
     @Nullable Class<?> varargsTailType
   ) {
     this.parameterCount = parameterCount;
     this.mayContainArray = mayContainArray;
     this.hasParameterNames = hasParameterNames;
     this.slots = slots;
+    this.rawNames = rawNames;
     this.varargsTailType = varargsTailType;
   }
 
@@ -92,14 +95,19 @@ public final class ParameterBindings {
     }
 
     Map<String, Integer> slots = new HashMap<>(CollectionSizing.capacity(count * 3));
+    Map<String, Integer> rawNames = parameterNames != null ? new HashMap<>(CollectionSizing.capacity(count)) : Map.of();
     if (parameterNames != null) {
       int limit = Math.min(count, parameterNames.length);
       for (int i = 0; i < limit; i++) {
         String name = parameterNames[i];
+        if (name == null) {
+          continue;
+        }
+        rawNames.put(name, i);
         // A discovered name that spells a positional alias is reserved, never entered: #pN/#aN must
         // always address parameter N, and an out-of-range alias must fail resolution with the
         // out-of-range diagnostic instead of binding this parameter's slot.
-        if (name == null || isContextVariable(name) || CompiledExpression.argumentIndex(name) >= 0) {
+        if (isContextVariable(name) || CompiledExpression.argumentIndex(name) >= 0) {
           continue;
         }
         slots.put(name, i);
@@ -127,7 +135,14 @@ public final class ParameterBindings {
       }
     }
     Class<?> tailType = method.isVarArgs() ? parameterTypes[count - 1] : null;
-    return new ParameterBindings(count, mayContainArray, parameterNames != null, Map.copyOf(slots), tailType);
+    return new ParameterBindings(
+      count,
+      mayContainArray,
+      parameterNames != null,
+      Map.copyOf(slots),
+      rawNames.isEmpty() ? Map.of() : Map.copyOf(rawNames),
+      tailType
+    );
   }
 
   /** The method's declared parameter count. */
@@ -160,6 +175,18 @@ public final class ParameterBindings {
    */
   public int slotOf(String variable) {
     Integer slot = slots.get(variable);
+    return slot != null ? slot : -1;
+  }
+
+  /**
+   * Resolves a raw discovered parameter name for template slot binding, including names reserved
+   * from SpEL ({@code root}, {@code this}, {@code result}), without mapping positional aliases.
+   *
+   * @param name the raw template slot identifier
+   * @return the zero-based slot index, or {@code -1} if absent
+   */
+  public int templateSlotOf(String name) {
+    Integer slot = rawNames.get(name);
     return slot != null ? slot : -1;
   }
 
@@ -204,7 +231,7 @@ public final class ParameterBindings {
         return adaptFixed(count, args, types);
       }
       @Nullable
-      Object[] packed = Arrays.copyOf(args, count);
+      Object[] packed = Arrays.copyOf(args, count, Object[].class);
       adaptInPlace(Math.min(count, args.length), packed, types);
       return packed;
     }
@@ -216,7 +243,7 @@ public final class ParameterBindings {
     }
 
     @Nullable
-    Object[] packed = Arrays.copyOf(args, count);
+    Object[] packed = Arrays.copyOf(args, count, Object[].class);
     adaptInPlace(Math.min(last, args.length), packed, types);
     packed[last] = varargsTail(arrayType, count, args, last);
     return packed;
@@ -408,7 +435,7 @@ public final class ParameterBindings {
       Object adapted = adaptArgument(types[i], args[i]);
       if (adapted != args[i]) {
         if (packed == null) {
-          packed = args.clone();
+          packed = args.getClass() == Object[].class ? args.clone() : Arrays.copyOf(args, args.length, Object[].class);
         }
         packed[i] = adapted;
       }

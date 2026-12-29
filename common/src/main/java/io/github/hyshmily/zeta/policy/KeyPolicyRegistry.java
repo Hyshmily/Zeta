@@ -18,9 +18,11 @@ package io.github.hyshmily.zeta.policy;
 import io.github.hyshmily.zeta.BatchCacheLoader;
 import io.github.hyshmily.zeta.CacheLoader;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -34,19 +36,17 @@ import org.jspecify.annotations.Nullable;
  * background single/batch loaders, circuit-breaker sharding, and prewarm/keep-warm triggers.
  *
  * <p><b>One identity, one syntax.</b> A declaration names a {@link KeyPattern}: {@code "users:*"}
- * for a prefix family, or {@code "home_banner"} for one exact business key. The same string an
- * operator writes under {@code zeta.warm.overrides} is what a configurer passes here, so code and
- * YAML spell one rule one way and startup freeze merges them.
+ * for a prefix family, a template such as {@code "catalog:{0}:{1}"} or {@code "users:{id}:profile"}
+ * (canonicalized by slot position; single-slot trailing-empty {@code "users:{id}"} collapses to
+ * {@code "users:*"}), or an exact business key such as {@code "home_banner"}. The same canonical
+ * spelling is shared by {@code zeta.warm.overrides} and programmatic registrations.
  *
- * <p><b>Longest-prefix inheritance.</b> A key resolves by <b>exact pattern, then longest matching
- * prefix, then the global default</b>. Inside one pattern the dimensions resolve by <b>YAML
- * override, then programmatic registration, then the nearest wider prefix, then the global
- * default</b>. A narrower pattern (e.g. {@code "users:vip:*"} or exact {@code "users:admin"})
- * inherits any undeclared loader, TTL side or trigger from its nearest wider prefix
- * ({@code "users:*"}), and falls back to global {@code zeta.*} defaults otherwise — so an
- * operator's emergency {@code "users:vip:*": prewarm: OFF} keeps the value path and lifetime the
- * wider rule declared. Inheritance is expanded once, at freeze, so the runtime path is one exact
- * lookup, one {@code startsWith} scan in longest-first order, or the default.
+ * <p><b>Deterministic precedence and inheritance.</b> A key resolves by <b>exact pattern, then
+ * highest-precedence non-exact pattern (longest leading literal, template before prefix, total
+ * literal length descending, slot count descending, canonical spelling ascending), then the global
+ * default</b>. Inside one pattern the dimensions resolve by <b>YAML override, then programmatic
+ * registration, then the nearest matching parent ({@code PREFIX} &gt; {@code TEMPLATE} &gt;
+ * {@code EXACT}), then the global default</b>. Inheritance is expanded once, at freeze.
  *
  * <p><b>One owner per dimension.</b> A pattern declares a dimension once: two loaders, or two
  * different static TTL declarations, for one pattern are a second owner rather than a merge and
@@ -55,24 +55,30 @@ import org.jspecify.annotations.Nullable;
  * registration: a YAML override carries neither, and the two triggers additionally accept the
  * override.
  *
- * <p><b>The loader receives the business key verbatim (or its suffix).</b> A
- * {@link KeyRegistration#loader(CacheLoader)} bound to {@code "users:*"} is handed {@code "users:42"}
- * exactly as written, with no envelope or decoding layer; use
- * {@link KeyRegistration#suffixLoader(CacheLoader)} on a prefix pattern when the loader only needs
- * the suffix after the prefix ({@code "42"}). Every declaration runs inside
- * {@link #pattern(String, Consumer)} and publishes automatically when the lambda returns.
+ * <p><b>Typed template and verbatim loaders.</b> A {@link KeyRegistration#loader(CacheLoader)}
+ * receives the business key verbatim; {@link KeyRegistration#suffixLoader(CacheLoader)} strips a
+ * prefix pattern's literal; {@link KeyRegistration#templateLoader} decodes template (or prefix)
+ * slots canonically with startup injectivity proofs; and
+ * {@link KeyRegistration#decodedLoader(KeyDecoder, Function)} binds a custom {@link KeyDecoder}.
+ * Every declaration runs inside {@link #pattern(String, Consumer)} and publishes automatically when
+ * the lambda returns.
  *
  * <p><b>Failure modes.</b> Every refusal is an {@link IllegalArgumentException} or
  * {@link IllegalStateException} at startup, so a mistyped pattern or a half-declared rule fails the
  * context instead of producing a rule that never fires. Freeze validation additionally rejects an
  * active trigger with no resolvable loader and a YAML override naming a pattern nothing declares
- * and no prefix covers.
+ * and no parent covers.
  *
  * <pre>{@code
  * registry.pattern("users:*", rule -> rule
  *   .ttl(Duration.ofMinutes(5), Duration.ofMinutes(1)) // hard=5m, soft=1m
  *   .warm(HeatTrigger.ANY)
  *   .suffixLoader(userId -> userRepo.findById(userId)));
+ *
+ * registry.pattern("catalog:{categoryId}:{page}", rule -> rule
+ *   .ttl(Duration.ofMinutes(5))
+ *   .warm(HeatTrigger.ANY)
+ *   .templateLoader(Long.class, Integer.class, catalogRepo::listProducts));
  *
  * registry.pattern("users:vip:*", rule -> rule
  *   .hardTtl(Duration.ofMinutes(30))
@@ -89,16 +95,19 @@ import org.jspecify.annotations.Nullable;
  */
 public interface KeyPolicyRegistry {
   /**
-   * Declares one key pattern ({@code "users:*"} or an exact business key). The scoped
-   * {@link KeyRegistration} seals and publishes automatically when {@code spec} returns; a
+   * Declares one key pattern: a trailing-{@code '*'} prefix ({@code "users:*"}), a template
+   * ({@code "catalog:{0}:{1}"} or {@code "users:{id}:profile"}), or an exact business key. The
+   * scoped {@link KeyRegistration} seals and publishes automatically when {@code spec} returns; a
    * declaration that names no loader, no trigger and no TTL is rejected, as is a second
-   * declaration of the same dimension on the same pattern.
+   * declaration of the same dimension on the same canonical pattern.
    *
-   * @param pattern {@code "users:*"} for a prefix family, or an exact business key
+   * @param pattern prefix, template, or exact key pattern
    * @param spec    configures the pattern's triggers, TTL contract, and/or loader (never {@code null})
    * @throws NullPointerException     when {@code spec} is {@code null}
-   * @throws IllegalArgumentException when {@code pattern} is blank, a bare {@code "*"}, or carries
-   *                                  a {@code '*'} anywhere but its last character
+   * @throws IllegalArgumentException when {@code pattern} is blank or syntactically invalid (bare or
+   *                                  non-trailing {@code '*'}, mixed {@code '*'} and braces, blank
+   *                                  leading literal, empty internal separator, unbalanced braces,
+   *                                  or invalid slot token)
    * @throws IllegalStateException    when {@code spec} declares no loader, no trigger and no TTL,
    *                                  or re-declares a dimension already set on this pattern
    */
@@ -434,5 +443,72 @@ public interface KeyPolicyRegistry {
       Function<String, ? extends @Nullable ID> parser,
       Function<Set<ID>, ? extends @Nullable Map<ID, ?>> loader
     );
+
+    /**
+     * Binds a typed single-slot background loader on a one-slot template pattern (such as
+     * {@code "users:{id}:profile"}) or a prefix pattern ({@code "users:*"} / collapsed
+     * {@code "users:{id}"}). Decoding enforces canonical round-trip equality; a non-matching key
+     * returns {@code null} without invoking {@code loader}.
+     *
+     * @param type   the reversible scalar slot type
+     * @param loader loads the value for a decoded slot argument; may return {@code null}
+     * @param <A>    the slot argument type
+     * @return this builder
+     * @throws NullPointerException  when {@code type} or {@code loader} is {@code null}
+     * @throws IllegalStateException when the pattern is exact or multi-slot, the type is
+     *                               unsupported, a loader is already set, or the scope is closed
+     */
+    <A> KeyRegistration templateLoader(Class<A> type, Function<A, ? extends @Nullable Object> loader);
+
+    /**
+     * Binds a typed two-slot background loader on a two-slot template pattern (such as
+     * {@code "catalog:{categoryId}:{page}"}). Startup validates both slot types and delimiter
+     * unambiguity; a non-matching key returns {@code null} without invoking {@code loader}.
+     *
+     * @param firstType  the reversible scalar type for slot {@code 0}
+     * @param secondType the reversible scalar type for slot {@code 1}
+     * @param loader     loads the value for the decoded slot pair; may return {@code null}
+     * @param <A>        the slot {@code 0} type
+     * @param <B>        the slot {@code 1} type
+     * @return this builder
+     * @throws NullPointerException  when any argument is {@code null}
+     * @throws IllegalStateException when the pattern is not a two-slot template, any type is
+     *                               unsupported, delimiters are ambiguous, a loader is already set,
+     *                               or the scope is closed
+     */
+    <A, B> KeyRegistration templateLoader(
+      Class<A> firstType,
+      Class<B> secondType,
+      BiFunction<A, B, ? extends @Nullable Object> loader
+    );
+
+    /**
+     * Binds a typed background loader for arbitrary-arity templates (or one-slot prefix patterns).
+     * Every element in the {@code Object[]} handed to {@code loader} is non-null and matches the
+     * corresponding declared type in {@code slotTypes}.
+     *
+     * @param slotTypes the reversible scalar types in template slot order (non-null elements)
+     * @param loader    loads the value for the decoded slot array; may return {@code null}
+     * @return this builder
+     * @throws NullPointerException  when {@code slotTypes}, any element, or {@code loader} is
+     *                               {@code null}
+     * @throws IllegalStateException when the pattern arity mismatches, any type is unsupported,
+     *                               delimiters are ambiguous, a loader is already set, or the scope
+     *                               is closed
+     */
+    KeyRegistration templateLoader(List<Class<?>> slotTypes, Function<Object[], ? extends @Nullable Object> loader);
+
+    /**
+     * Binds a custom-{@link KeyDecoder} background loader on a prefix or template pattern. A
+     * {@code null} decode result returns {@code null} without invoking {@code loader}.
+     *
+     * @param decoder decodes a matching business key into loader arguments
+     * @param loader  loads the value for the decoded arguments; may return {@code null}
+     * @return this builder
+     * @throws NullPointerException  when {@code decoder} or {@code loader} is {@code null}
+     * @throws IllegalStateException when this pattern is an exact key, a loader is already set on
+     *                               this builder, or its scope is closed
+     */
+    KeyRegistration decodedLoader(KeyDecoder decoder, Function<@Nullable Object[], ? extends @Nullable Object> loader);
   }
 }

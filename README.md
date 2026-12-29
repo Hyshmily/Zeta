@@ -52,7 +52,7 @@ Add the starter in standalone mode with zero YAML, or deploy lightweight `Worker
 ## How It Works
 
 ```java
-@ZetaCached(key = "#id", keyPrefix = "users:", hardTtl = "5m", softTtl = "30s")
+@ZetaCached(pattern = "users:{id}", hardTtl = "5m", softTtl = "30s")
 public User findUser(Long id) {
   return userRepo.findById(id);
 }

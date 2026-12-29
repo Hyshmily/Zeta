@@ -15,9 +15,9 @@ management:
   endpoints:
     web:
       exposure:
-        # Expose health for container probes and demo readiness, and zeta for interactive cache, lease, and cluster diagnostics.
-        # 暴露 health 端点用于容器探针与演示就绪检查，暴露 zeta 端点用于交互式查看本地缓存、热键租约与集群诊断状态。
-        include: health,zeta
+        # Expose health for probes, zeta for interactive diagnostics, and prometheus for metrics scraping.
+        # 暴露 health 端点用于容器探针，zeta 用于交互式诊断，prometheus 用于指标采集。
+        include: health,zeta,prometheus
   endpoint:
     health:
       # Enable liveness and readiness probe groups used by Docker/Kubernetes healthchecks.

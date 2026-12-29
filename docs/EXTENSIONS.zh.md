@@ -6,16 +6,17 @@
 
 ## 1. 扩展点总览
 
-| 扩展点                                  | Bean 基数与顺序                        | 执行线程                                                                     | 典型场景                                                    |
-| --------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `HeatListener`                          | 多 Bean（`@Order`）                    | 按 Key 有序的决策分发线程；被动结束回调在 Caffeine 维护线程                  | 指标采集、审计日志、业务侧热度状态跟踪                      |
-| `SyncListener`                          | 多 Bean（`@Order`）                    | 有序分发线程（非加载钩子）；`zetaPeerRefreshExecutor`（对端 `REFRESH` 结果） | 同步延迟与降级原因监控告警                                  |
-| `ZetaErrorListener`                     | 多 Bean（`@Order`）                    | 失败任务所在线程（未注册 Bean 时默认打 `WARN` 日志）                         | 将执行器/调度器/刷新器的未捕获异常汇总到指标或告警平台      |
-| `HeatPolicy`                            | 单 Bean（`@ConditionalOnMissingBean`） | 按 Key 有序的决策分发线程                                                    | 自定义 `HOT`/`COOL` 下的预热、立即 `renew()` 与保活续期     |
-| `SyncPolicy`                            | 单 Bean（`@ConditionalOnMissingBean`） | 有序分发线程（`admit`）；`zetaPeerRefreshExecutor`（`settle`）               | 对对端 `REFRESH`/`INVALIDATE`/清空事件做过滤、降级或脱敏    |
-| `ZetaCacheCustomizer`                   | 多 Bean（`@Order`）                    | 应用上下文启动期（在 `zeta.cache.max-size` 兜底之前）                        | 按权重驱逐（`maximumWeight`）、移除监听、自定义时钟/线程池  |
-| `WorkerDiscovery`                       | 单 Bean（`@ConditionalOnMissingBean`） | 传输层调度线程 / 推送回调线程                                                | 非 Spring Cloud 场景接入原生 Nacos、Consul 或 EndpointSlice |
-| `ZetaTestClock` / `ZetaWorkerContainer` | 测试工具（非 Spring Bean）             | 调用方测试线程                                                               | 确定性虚拟时钟单元测试与 Testcontainers Worker 集成测试     |
+| 扩展点                                  | Bean 基数与顺序                        | 执行线程                                                                     | 典型场景                                                                                               |
+| --------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `HeatListener`                          | 多 Bean（`@Order`）                    | 按 Key 有序的决策分发线程；被动结束回调在 Caffeine 维护线程                  | 指标采集、审计日志、业务侧热度状态跟踪                                                                 |
+| `SyncListener`                          | 多 Bean（`@Order`）                    | 有序分发线程（非加载钩子）；`zetaPeerRefreshExecutor`（对端 `REFRESH` 结果） | 同步延迟与降级原因监控告警                                                                             |
+| `ZetaErrorListener`                     | 多 Bean（`@Order`）                    | 失败任务所在线程（未注册 Bean 时默认打 `WARN` 日志）                         | 将执行器/调度器/刷新器的未捕获异常汇总到指标或告警平台                                                 |
+| `HeatPolicy`                            | 单 Bean（`@ConditionalOnMissingBean`） | 按 Key 有序的决策分发线程                                                    | 自定义 `HOT`/`COOL` 下的预热、立即 `renew()` 与保活续期                                                |
+| `SyncPolicy`                            | 单 Bean（`@ConditionalOnMissingBean`） | 有序分发线程（`admit`）；`zetaPeerRefreshExecutor`（`settle`）               | 对对端 `REFRESH`/`INVALIDATE`/清空事件做过滤、降级或脱敏                                               |
+| `ZetaCacheCustomizer`                   | 多 Bean（`@Order`）                    | 应用上下文启动期（在 `zeta.cache.max-size` 兜底之前）                        | 按权重驱逐（`maximumWeight`）、移除监听、自定义时钟/线程池                                             |
+| `WorkerDiscovery`                       | 单 Bean（`@ConditionalOnMissingBean`） | 传输层调度线程 / 推送回调线程                                                | 非 Spring Cloud 场景接入原生 Nacos、Consul 或 EndpointSlice                                            |
+| `KeyDecoder`                            | 可选 Bean（或无参构造具体类）          | 后台预热 / 重载线程                                                          | 为多参数 `@ZetaCached` / `KeyPolicyRegistry` 模板自定义反向解码（见 [API §5](API.zh.md#5-声明式注解)） |
+| `ZetaTestClock` / `ZetaWorkerContainer` | 测试工具（非 Spring Bean）             | 调用方测试线程                                                               | 确定性虚拟时钟单元测试与 Testcontainers Worker 集成测试                                                |
 
 ---
 
@@ -291,7 +292,8 @@ Nacos / Consul / Eureka 完整配置、Spring Cloud `discovery://` 与自定义 
 - **`ZetaWorkerContainer`**（`io.github.hyshmily.zeta.transport.grpc.testing.ZetaWorkerContainer`，`zeta-transport-grpc` 可选 Testcontainers 支持）：启动 `ghcr.io/hyshmily/zeta-worker:2.0.0`，暴露 `9090` / `8080` 并等待 `/actuator/health/readiness` 返回 HTTP `200`。
 
 ```java
-// 1. 确定性 TTL 与过期测试（零 sleep）：在测试上下文构建期将 clock.customizer() 注入 Caffeine
+// 1. 确定性 TTL 与过期测试（零 sleep）
+// 在 Caffeine 构建 L1 表前将 ZetaTestClock 注册为 Bean；Spring 在关闭时自动调用 AutoCloseable.close()
 @TestConfiguration
 static class TestClockConfig {
 

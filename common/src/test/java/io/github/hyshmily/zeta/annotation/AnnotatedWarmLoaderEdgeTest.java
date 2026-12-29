@@ -45,7 +45,7 @@ class AnnotatedWarmLoaderEdgeTest {
 
   static class PermanentNoSoftService {
 
-    @ZetaCached(key = "'perm:' + #p0", pattern = "perm:*", hardTtl = "permanent", softTtl = "off")
+    @ZetaCached(pattern = "perm:{id}", hardTtl = "permanent", softTtl = "off")
     public String load(String id) {
       return "p-" + id;
     }
@@ -56,7 +56,7 @@ class AnnotatedWarmLoaderEdgeTest {
   }
 
   interface ChildPort extends ParentPort {
-    @ZetaCached(key = "'child:' + #p0", pattern = "child:*")
+    @ZetaCached(pattern = "child:{id}")
     String load(String id);
   }
 
@@ -75,7 +75,7 @@ class AnnotatedWarmLoaderEdgeTest {
 
   static class AdvisedService {
 
-    @ZetaCached(key = "'adv:' + #p0", pattern = "adv:*")
+    @ZetaCached(pattern = "adv:{id}")
     public String load(String id) {
       return "a-" + id;
     }

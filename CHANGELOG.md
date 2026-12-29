@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Unified flat-key templates & `KeyDecoder` SPI for multi-parameter warming**: Added first-class `TEMPLATE` patterns (`catalog:{categoryId}:{page}`, `users:{id}:profile`, positional `{0}`, anonymous `{}` in YAML/programmatic routing) to `KeyPattern` / `KeyPolicyStore`, compiled zero-SpEL formatting plus Meet-in-the-Middle anchor-character reverse decoding (`KeyTemplate` / `ScalarCodec`) with startup ambiguity and canonical round-trip proofs, and the public `KeyDecoder` escape hatch (`@ZetaCached#decoder()` and `KeyPolicyRegistry.KeyRegistration#templateLoader` / `decodedLoader`).
+- **Pure parameter-only `condition` on self-warming methods**: `@ZetaCached` methods with `pattern` may now declare `condition` expressions that read only method parameters (evaluated against decoded arguments during background loads).
+
+### Changed
+
+- **Unified `@ZetaCached` key/pattern contract (breaking)**: `@ZetaCached#key()` now defaults to `""` when `pattern` supplies an exact key or template (one source of truth for forward formatting, reverse decoding, and routing); SpEL `pattern` auto-derivation and `AnnotatedWarmLoader.probeValues` / `PlanResolver.requireInvertibleKey` were removed; single-slot trailing-empty templates (`"users:{id}"`) normalize to `PREFIX("users:*")`; and canonical template skeletons (`"catalog:{0}:{1}"`) govern `equals`/`hashCode`, `KeyPolicyView.matchedPattern()`, circuit-breaker sharding, and YAML override deduplication.
+- **Zero-SpEL foreground concat folding & AOT hints**: SpEL `OpPlus` concatenation chains with at least one proven `String` operand on every `OpPlus` node and no `#result` or `#root` reference (`CompiledExpression.ConcatTemplate`) compile to the zero-SpEL template formatter; `ZetaAnnotationAotProcessor` registers `INVOKE_DECLARED_CONSTRUCTORS` hints for explicit `@ZetaCached#decoder()` types (including composed `@AliasFor`) and `INVOKE_PUBLIC_METHODS` on `ResolvableType`-resolved `Enum` parameters of `@ZetaCached(pattern = ...)` methods.
+
 ## [2.0.0] - 2026-12-28
 
 ### Added
