@@ -1378,6 +1378,22 @@ active parent. Flat prefixes nest, which turns that scan from a filter into a le
 
 **An enabled trigger needs a loader.** Global prewarm and
 keep-warm default to `OFF`, and registering a loader does not opt a pattern into spending background
+
+**Opt-in `zeta.warm.prewarm-jitter` disperses fleet-wide origin loads on cluster-triggered prewarms.**
+Worker-side replay pacing (`50 keys/s`) still fans each single key out to every connected App pod
+simultaneously (e.g., 200 pods × 50 keys/s = 10k DB QPS spike), and raising `zeta.decision.jitter`
+delays `HeatDirectory.grant` and `HeatListener.onHot`. `zeta.warm.prewarm-jitter` (`Duration`,
+default `0s`, max `30s`) delays only cluster-triggered `WarmGate.prewarm` calls on `zetaScheduler`
+(always present even when `KeepWarm` is disabled) with zero overhead or allocation when `0s`.
+Immediately before firing, `runDelayedPrewarm` re-checks `isWarmEnabled()`, `hasLiveEntry(key)`,
+loader presence, trigger, and `heatView.matches(trigger, key)`, skipping origin loads if a real
+read or `COOL` arrived during the jitter window. It catches `RejectedExecutionException` on
+shutdown to complete the returned `CompletableFuture<WarmOutcome>` with `SATURATED` / `DISABLED`
+so caller stages never hang, and `DelayedPrewarmFuture.cancel` cancels the scheduled task if the
+caller cancels the stage. Failure prevented: synchronized M-pod origin spikes during predictive
+replay or flash crowds, hanging prewarm stages on shutdown, and wasted loads after a key became
+resident or cooled mid-jitter. Owner: `ZetaWarmProperties`, `WarmGate`, `DefaultHeatContextFactory`,
+`ZetaClusterAutoConfiguration`.
 loads: `prewarm`, `keepWarm` and `softTtl` are independent, so a soft-TTL edit can never switch
 renewal on. Freeze rejects a pattern that enables either trigger without a loader (its own,
 inherited, the deployment-wide fallback or an annotated `pattern` loader), naming the pattern

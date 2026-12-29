@@ -38,7 +38,13 @@ class WorkerGracefulShutdownTest {
       }
     };
 
-    WorkerGracefulShutdown shutdown = new WorkerGracefulShutdown(publisher, 2_500L, ms -> events.add("pause:" + ms));
+    WorkerGracefulShutdown shutdown = new WorkerGracefulShutdown(
+      publisher,
+      2_500L,
+      () -> {},
+      () -> {},
+      ms -> events.add("pause:" + ms)
+    );
     shutdown.start();
     assertThat(shutdown.isRunning()).isTrue();
 
@@ -58,7 +64,13 @@ class WorkerGracefulShutdownTest {
       }
     };
 
-    WorkerGracefulShutdown shutdown = new WorkerGracefulShutdown(publisher, 0L, ms -> events.add("pause:" + ms));
+    WorkerGracefulShutdown shutdown = new WorkerGracefulShutdown(
+      publisher,
+      0L,
+      () -> {},
+      () -> {},
+      ms -> events.add("pause:" + ms)
+    );
     shutdown.start();
     shutdown.stop();
 
@@ -67,7 +79,7 @@ class WorkerGracefulShutdownTest {
 
   @Test
   void stopsBeforeWorkerSchedulingAndGrpcLifecycle() {
-    WorkerGracefulShutdown shutdown = new WorkerGracefulShutdown(event -> {}, 0L, ms -> {});
+    WorkerGracefulShutdown shutdown = new WorkerGracefulShutdown(event -> {}, 0L, () -> {}, () -> {}, ms -> {});
     WorkerAutoConfiguration.WorkerScheduling scheduling = new WorkerAutoConfiguration.WorkerScheduling(List.of());
 
     assertThat(shutdown.getPhase()).isEqualTo(Integer.MAX_VALUE);

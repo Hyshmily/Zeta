@@ -78,6 +78,60 @@
       "defaultValue": 5000
     },
     {
+      "name": "zeta.worker.snapshot.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Enables automated periodic/shutdown disk export and startup replay file loading for organic HOT snapshots.",
+      "defaultValue": false
+    },
+    {
+      "name": "zeta.worker.snapshot.dir",
+      "type": "java.lang.String",
+      "description": "Directory for local snapshot files. Empty derives the normalized epoch-file parent directory (for example /var/lib/zeta) or java.io.tmpdir.",
+      "defaultValue": ""
+    },
+    {
+      "name": "zeta.worker.snapshot.export-interval",
+      "type": "java.time.Duration",
+      "description": "Fixed-delay interval between periodic snapshot exports. 0 disables periodic export; positive values must be at least 10s.",
+      "defaultValue": "5m"
+    },
+    {
+      "name": "zeta.worker.snapshot.export-on-shutdown",
+      "type": "java.lang.Boolean",
+      "description": "Writes a best-effort organic snapshot during graceful shutdown after DRAINING heartbeats emit when snapshot persistence is enabled.",
+      "defaultValue": true
+    },
+    {
+      "name": "zeta.worker.snapshot.replay-on-startup",
+      "type": "java.lang.Boolean",
+      "description": "Automatically replays the persisted snapshot once the Worker is active with at least one connected App session.",
+      "defaultValue": false
+    },
+    {
+      "name": "zeta.worker.snapshot.max-entries",
+      "type": "java.lang.Integer",
+      "description": "Maximum top-K organic HOT entries stored per snapshot (1..100000).",
+      "defaultValue": 1000
+    },
+    {
+      "name": "zeta.worker.snapshot.max-age",
+      "type": "java.time.Duration",
+      "description": "Maximum snapshot age accepted by replay (>= 0). Snapshots older than max-age are skipped as stale.",
+      "defaultValue": "24h"
+    },
+    {
+      "name": "zeta.worker.snapshot.replay-rate",
+      "type": "java.lang.Integer",
+      "description": "Sustained predictive replay promotion rate in keys per second (1..10000), paced smoothly on 100ms ticks.",
+      "defaultValue": 50
+    },
+    {
+      "name": "zeta.worker.snapshot.replay-hold",
+      "type": "java.time.Duration",
+      "description": "Duration a replayed key stays in REPLAY_HOLD before graduating to organic tracking or expiring immediately (1s..24h).",
+      "defaultValue": "5m"
+    },
+    {
       "name": "zeta.worker.defaults.hot-qps",
       "type": "java.lang.Integer",
       "description": "Default HOT promotion threshold in QPS when omitted (defaults to 1000)."

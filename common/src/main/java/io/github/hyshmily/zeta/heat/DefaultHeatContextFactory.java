@@ -26,6 +26,7 @@ import io.github.hyshmily.zeta.scheduler.WarmScheduler;
 import io.github.hyshmily.zeta.scheduler.WarmSignal;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ScheduledExecutorService;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -40,19 +41,25 @@ final class DefaultHeatContextFactory implements HeatContextFactory {
   private final KeyPolicyStore policies;
   private final @Nullable WarmScheduler warmScheduler;
   private final TtlPolicy ttlPolicy;
+  private final long prewarmJitterMs;
+  private final @Nullable ScheduledExecutorService prewarmScheduler;
 
   DefaultHeatContextFactory(
     HotKeyCache cache,
     HeatView heatView,
     KeyPolicyStore policies,
     @Nullable WarmScheduler warmScheduler,
-    TtlPolicy ttlPolicy
+    TtlPolicy ttlPolicy,
+    long prewarmJitterMs,
+    @Nullable ScheduledExecutorService prewarmScheduler
   ) {
     this.cache = cache;
     this.heatView = heatView;
     this.policies = policies;
     this.warmScheduler = warmScheduler;
     this.ttlPolicy = ttlPolicy;
+    this.prewarmJitterMs = prewarmJitterMs;
+    this.prewarmScheduler = prewarmScheduler;
   }
 
   @Override
@@ -172,7 +179,7 @@ final class DefaultHeatContextFactory implements HeatContextFactory {
 
     @Override
     public CompletionStage<WarmOutcome> prewarm() {
-      return WarmGate.prewarm(key(), policies, cache, heatView);
+      return WarmGate.prewarm(key(), policies, cache, heatView, prewarmJitterMs, prewarmScheduler);
     }
 
     @Override

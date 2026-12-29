@@ -126,6 +126,7 @@ class ApproachingHotEndpointTest {
             token -> true,
             null,
             null,
+            null,
             null
           )
         ),
@@ -183,6 +184,7 @@ class ApproachingHotEndpointTest {
             () -> tenantWindow.sumAt(clock.monoMillis()),
             null,
             token -> true,
+            null,
             null,
             null,
             null

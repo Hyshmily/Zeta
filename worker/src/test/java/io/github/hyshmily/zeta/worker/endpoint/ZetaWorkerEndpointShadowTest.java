@@ -128,7 +128,8 @@ class ZetaWorkerEndpointShadowTest {
       token::equals,
       null,
       shadow,
-      admin
+      admin,
+      null
     );
   }
 
@@ -201,16 +202,16 @@ class ZetaWorkerEndpointShadowTest {
     assertThatThrownBy(() -> multi.readSection("shadow", null, null, null))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("app");
-    assertThatThrownBy(() -> multi.operate("rules", "orders", "wrong", "upsert", null, null, "{}"))
+    assertThatThrownBy(() -> multi.operate("rules", "orders", "wrong", "upsert", null, null, null, "{}"))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("unauthorized");
-    assertThatThrownBy(() -> multi.operate("other", "orders", "tok-orders", "upsert", null, null, "{}"))
+    assertThatThrownBy(() -> multi.operate("other", "orders", "tok-orders", "upsert", null, null, null, "{}"))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("unknown section");
-    assertThatThrownBy(() -> multi.operate("rules", "orders", "tok-orders", "bad", null, null, "{}"))
+    assertThatThrownBy(() -> multi.operate("rules", "orders", "tok-orders", "bad", null, null, null, "{}"))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("unknown action");
-    assertThatThrownBy(() -> multi.operate("rules", "orders", "tok-orders", "upsert", null, null, "not-json"))
+    assertThatThrownBy(() -> multi.operate("rules", "orders", "tok-orders", "upsert", null, null, null, "not-json"))
       .isInstanceOf(InvalidEndpointRequestException.class)
       .hasMessageContaining("invalid JSON payload");
 
@@ -219,6 +220,7 @@ class ZetaWorkerEndpointShadowTest {
       "orders",
       "tok-orders",
       "upsert",
+      null,
       null,
       null,
       "{\"id\":\"checkout-s\",\"match\":\"checkout:*\",\"hot-qps\":25,\"mode\":\"SHADOW\"}"
@@ -232,10 +234,28 @@ class ZetaWorkerEndpointShadowTest {
       .containsEntry("persisted", false);
     assertThat(catalog.rules().binding("checkout-s")).isNull();
 
-    Map<String, Object> promoted = multi.operate("rules", "orders", "tok-orders", "promote", "prod-shadow", true, null);
+    Map<String, Object> promoted = multi.operate(
+      "rules",
+      "orders",
+      "tok-orders",
+      "promote",
+      "prod-shadow",
+      true,
+      null,
+      null
+    );
     assertThat(promoted).containsEntry("mode", "ACTIVE").containsEntry("replacedActiveRuleIds", List.of("prod-active"));
 
-    Map<String, Object> discarded = multi.operate("rules", "orders", "tok-orders", "discard", "checkout-s", null, null);
+    Map<String, Object> discarded = multi.operate(
+      "rules",
+      "orders",
+      "tok-orders",
+      "discard",
+      "checkout-s",
+      null,
+      null,
+      null
+    );
     assertThat(discarded).containsEntry("changed", true).containsEntry("ruleId", "checkout-s");
   }
 }

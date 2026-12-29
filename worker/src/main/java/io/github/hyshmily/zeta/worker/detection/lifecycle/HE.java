@@ -42,6 +42,9 @@ public final class HE {
   /** Sentinel for "not below the LOW_QPS band"; no monotonic clock reaches it. */
   public static final long NOT_BELOW = Long.MAX_VALUE;
 
+  /** Sentinel for "holding a replayed key until traffic confirmation"; no monotonic clock reaches it. */
+  public static final long REPLAY_HOLD = Long.MIN_VALUE + 1L;
+
   /** Sentinel for "removed from the registry"; no monotonic clock reaches it. */
   static final long RETIRED = Long.MIN_VALUE;
 
@@ -66,9 +69,10 @@ public final class HE {
 
   /**
    * The LOW_QPS dwell start, written under the key's stripe lock and read by the endpoint.
-   * {@link #NOT_BELOW} means the key is hot but at or above its cool band, {@link #RETIRED} means
-   * the entry left the registry; every other value is the instant it first dropped below the band.
-   * Both sentinels are outside any monotonic instant, so zero and negative timestamps stay real.
+   * {@link #NOT_BELOW} means the key is hot but at or above its cool band, {@link #REPLAY_HOLD}
+   * marks a key holding a predictive replay window, and {@link #RETIRED} means the entry left the
+   * registry; every other value is the instant it first dropped below the band. All sentinels are
+   * outside any monotonic instant, so zero and negative timestamps stay real.
    */
   volatile long belowSince = NOT_BELOW;
 
@@ -92,11 +96,16 @@ public final class HE {
   volatile int wheelState;
 
   HE(String key, RuleBinding binding, long promotedAt, long version) {
+    this(key, binding, promotedAt, version, binding.rule().firstDue(promotedAt), NOT_BELOW);
+  }
+
+  HE(String key, RuleBinding binding, long promotedAt, long version, long nextCheckAt, long belowSince) {
     this.key = key;
     this.binding = binding;
     this.promotedAt = promotedAt;
     this.version = version;
-    this.nextCheckAt = binding.rule().firstDue(promotedAt);
+    this.nextCheckAt = nextCheckAt;
+    this.belowSince = belowSince;
   }
 
   /** The bucket and pending sentinels: a self-linked node that is never scheduled or evaluated. */
@@ -143,17 +152,22 @@ public final class HE {
   /**
    * The LOW_QPS dwell start as exposed to readers.
    *
-   * <p>{@link #RETIRED} is an internal tombstone, not a clock reading: a retired entry reports
-   * {@link #NOT_BELOW}, the same answer a live entry above its cool band gives. Keeping the
-   * translation here lets a caller make one volatile read and subtract without guarding a second
-   * sentinel; every other raw value is a real monotonic instant, including zero and negatives.
+   * <p>{@link #RETIRED} and {@link #REPLAY_HOLD} are internal state sentinels, not clock readings:
+   * both report {@link #NOT_BELOW}, the same answer a live entry above its cool band gives. Keeping
+   * the translation here lets a caller make one volatile read and subtract without guarding extra
+   * sentinels; every other raw value is a real monotonic instant, including zero and negatives.
    *
-   * @return the LOW_QPS dwell start, or {@link #NOT_BELOW} when the key is not below the band or the
-   *         entry has been retired
+   * @return the LOW_QPS dwell start, or {@link #NOT_BELOW} when the key is not below the band,
+   *         is holding a replay window, or has been retired
    */
   public long belowSince() {
     long since = belowSince;
-    return since == RETIRED ? NOT_BELOW : since;
+    return since == RETIRED || since == REPLAY_HOLD ? NOT_BELOW : since;
+  }
+
+  /** @return whether this entry is holding a predictive replay window awaiting graduation */
+  public boolean isReplayHold() {
+    return belowSince == REPLAY_HOLD;
   }
 
   /** @return whether this entry has been removed from the registry and can only be discarded */

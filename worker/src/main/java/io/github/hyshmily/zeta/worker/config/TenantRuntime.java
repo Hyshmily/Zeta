@@ -41,8 +41,12 @@ import io.github.hyshmily.zeta.worker.dispatch.ingest.ReportConsumer;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
 import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
+import io.github.hyshmily.zeta.worker.snapshot.HotspotReplayer;
+import io.github.hyshmily.zeta.worker.snapshot.SnapshotAdmin;
+import io.github.hyshmily.zeta.worker.snapshot.SnapshotSettings;
+import io.github.hyshmily.zeta.worker.snapshot.SnapshotStore;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.util.concurrent.Executor;
+import java.nio.file.Path;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -68,9 +72,13 @@ public final class TenantRuntime {
   private final DecisionDispatcher dispatcher;
   private final WorkerBroadcaster broadcaster;
   private final ReportConsumer reportConsumer;
+  private final SnapshotStore snapshotStore;
+  private final SnapshotAdmin snapshotAdmin;
   private final DetectionPipeline pipeline;
   private final DetectionSettings settings;
+  private final SnapshotSettings snapshot;
   private final WorkerLifecycle lifecycle;
+  private final HotspotReplayer replayer;
   private final SessionRegistry sessions;
   private final HotKeyRegistry registry;
   private final ShadowTracker shadow;
@@ -97,7 +105,11 @@ public final class TenantRuntime {
     WorkerHeartbeatProducer heartbeat,
     HotSnapshotPublisher snapshots,
     WorkerConfigReloader reloader,
-    SessionRegistry sessions
+    SessionRegistry sessions,
+    SnapshotStore snapshotStore,
+    HotspotReplayer replayer,
+    SnapshotAdmin snapshotAdmin,
+    SnapshotSettings snapshot
   ) {
     this.appName = appName;
     this.settings = settings;
@@ -117,6 +129,10 @@ public final class TenantRuntime {
     this.snapshots = snapshots;
     this.reloader = reloader;
     this.sessions = sessions;
+    this.snapshotStore = snapshotStore;
+    this.replayer = replayer;
+    this.snapshotAdmin = snapshotAdmin;
+    this.snapshot = snapshot;
     this.tenantField = WireCodec.encodedNullableString(appName);
   }
 
@@ -129,7 +145,7 @@ public final class TenantRuntime {
     CoolingWheels wheels,
     @Nullable MeterRegistry meterRegistry,
     ScheduledExecutorService controlScheduler,
-    Executor activationExecutor,
+    ScheduledExecutorService sweepScheduler,
     boolean checkServerSessionsOnActivation
   ) {
     String appName = plan.tenant();
@@ -227,7 +243,7 @@ public final class TenantRuntime {
       appName,
       warmupMs,
       controlScheduler,
-      activationExecutor,
+      sweepScheduler,
       heartbeat::sendHeartbeat,
       keepPromoting -> {
         if (hasReceivers.getAsBoolean()) {
@@ -258,6 +274,38 @@ public final class TenantRuntime {
       plan.initialFingerprint()
     );
 
+    SnapshotSettings snap = plan.snapshot();
+    Path snapshotDir = SnapshotStore.defaultDir(snap.dir(), snap.epochFile());
+    Path snapshotFile = SnapshotStore.snapshotFile(snapshotDir, identity.nodeId(), appName);
+    SnapshotStore snapshotStore = new SnapshotStore(
+      appName,
+      identity.nodeId(),
+      identity.epoch(),
+      window,
+      registry,
+      detector,
+      metrics,
+      snapshotFile,
+      snap.enabled(),
+      snap.maxEntries()
+    );
+    HotspotReplayer replayer = new HotspotReplayer(
+      identity.nodeId(),
+      appName,
+      rules,
+      registry,
+      dispatcher,
+      metrics,
+      sweepScheduler,
+      snapshotStore,
+      sessions::size,
+      lifecycle::isPromoteEnabled,
+      settings.maxHotKeys(),
+      snap
+    );
+    lifecycle.onActivated(replayer::triggerStartupReplayIfReady);
+    SnapshotAdmin snapshotAdmin = new SnapshotAdmin(appName, snapshotStore, replayer, registry, snap);
+
     metrics.bindMeters(
       detector::activeWindows,
       detector::staleEvictions,
@@ -273,6 +321,7 @@ public final class TenantRuntime {
     metrics.bindTrafficWindow(() -> trafficWindow.sumAt(TimeSource.monotonicMillis()));
     metrics.bindLifecycleState(lifecycle::state);
     metrics.bindShadowCapacityRejected(shadow::rejected);
+    metrics.bindReplayMeters(replayer::queued, registry::replayHoldCount);
 
     return new TenantRuntime(
       appName,
@@ -292,7 +341,11 @@ public final class TenantRuntime {
       heartbeat,
       snapshots,
       reloader,
-      sessions
+      sessions,
+      snapshotStore,
+      replayer,
+      snapshotAdmin,
+      snap
     );
   }
 
@@ -310,7 +363,8 @@ public final class TenantRuntime {
       token -> server.verifyAuthToken(appName, token),
       lifecycle,
       shadow,
-      ruleAdmin
+      ruleAdmin,
+      snapshotAdmin
     );
   }
 
@@ -384,6 +438,28 @@ public final class TenantRuntime {
 
   public SessionRegistry sessions() {
     return sessions;
+  }
+
+  public SnapshotStore snapshotStore() {
+    return snapshotStore;
+  }
+
+  public HotspotReplayer replayer() {
+    return replayer;
+  }
+
+  public SnapshotAdmin snapshotAdmin() {
+    return snapshotAdmin;
+  }
+
+  public long snapshotExportIntervalMs() {
+    return snapshot.exportIntervalMs();
+  }
+
+  void exportSnapshotOnShutdown() {
+    if (snapshotStore.isFileEnabled() && snapshot.exportOnShutdown()) {
+      snapshotStore.exportQuietly(true);
+    }
   }
 
   public byte[] tenantField() {

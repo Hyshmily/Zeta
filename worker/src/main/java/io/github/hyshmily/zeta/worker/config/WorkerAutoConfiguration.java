@@ -205,7 +205,12 @@ public class WorkerAutoConfiguration {
     ApplicationEventPublisher eventPublisher,
     TenantRuntimes runtimes
   ) {
-    return new WorkerGracefulShutdown(eventPublisher, properties.shutdownDrainDelayMillis(), runtimes::markDraining);
+    return new WorkerGracefulShutdown(
+      eventPublisher,
+      properties.shutdownDrainDelayMillis(),
+      runtimes::markDraining,
+      runtimes::exportSnapshotsOnShutdown
+    );
   }
 
   private static void runSweep(TenantRuntime runtime) {
@@ -227,7 +232,7 @@ public class WorkerAutoConfiguration {
     @Qualifier("workerSweepScheduler") ScheduledExecutorService dataPlaneScheduler
   ) {
     long heartbeatInterval = properties.heartbeatIntervalMillis();
-    List<WorkerScheduling.Task> tasks = new ArrayList<>(runtimes.size() * 3);
+    List<WorkerScheduling.Task> tasks = new ArrayList<>(runtimes.size() * 4);
     for (TenantRuntime runtime : runtimes.all()) {
       DetectionSettings settings = runtime.settings();
       long sweepInterval = settings.sweepIntervalMs();
@@ -257,6 +262,18 @@ public class WorkerAutoConfiguration {
       tasks.add(
         new WorkerScheduling.Task(dataPlaneScheduler, () -> runSweep(runtime), sweepInterval, sweepInterval, false)
       );
+      long exportIntervalMs = runtime.snapshotExportIntervalMs();
+      if (runtime.snapshotStore().isFileEnabled() && exportIntervalMs > 0L) {
+        tasks.add(
+          new WorkerScheduling.Task(
+            dataPlaneScheduler,
+            () -> runtime.snapshotStore().exportQuietly(true),
+            exportIntervalMs,
+            exportIntervalMs,
+            false
+          )
+        );
+      }
       tasks.add(
         new WorkerScheduling.Task(
           dataPlaneScheduler,
@@ -649,7 +666,11 @@ public class WorkerAutoConfiguration {
               runtime.lifecycle().armWarmup();
               return runtime.heartbeat().heartbeatFrame(runtime.lifecycle().state());
             },
-            (tenant, sender) -> runtimes.require(tenant).dispatcher().submitSnapshot(sender)
+            (tenant, sender) -> {
+              TenantRuntime runtime = runtimes.require(tenant);
+              runtime.dispatcher().submitSnapshot(sender);
+              runtime.replayer().triggerStartupReplayIfReady();
+            }
           );
           try {
             server.start();

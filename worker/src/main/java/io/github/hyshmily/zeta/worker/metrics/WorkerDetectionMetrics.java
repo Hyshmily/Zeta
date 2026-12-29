@@ -47,11 +47,48 @@ public class WorkerDetectionMetrics {
   /** Cool-down trigger tag values. */
   public enum CoolReason {
     LOW_QPS("low_qps"),
-    EXPIRE("expire");
+    EXPIRE("expire"),
+    REPLAY_EXPIRE("replay_expire");
 
     private final String tag;
 
     CoolReason(String tag) {
+      this.tag = tag;
+    }
+
+    public String tag() {
+      return tag;
+    }
+  }
+
+  /** Snapshot export outcome tag values. */
+  public enum SnapshotExportOutcome {
+    OK("ok"),
+    EMPTY("empty"),
+    FAILED("failed");
+
+    private final String tag;
+
+    SnapshotExportOutcome(String tag) {
+      this.tag = tag;
+    }
+
+    public String tag() {
+      return tag;
+    }
+  }
+
+  /** Replay skip reason tag values. */
+  public enum ReplaySkipReason {
+    ALREADY_HOT("already_hot"),
+    UNOWNED("unowned"),
+    FILTERED("filtered"),
+    CAPACITY("capacity"),
+    STALE("stale");
+
+    private final String tag;
+
+    ReplaySkipReason(String tag) {
       this.tag = tag;
     }
 
@@ -88,8 +125,22 @@ public class WorkerDetectionMetrics {
   public static final String METRIC_COOLING_LATENESS = "zeta.worker.cooling.lateness";
   /** FunctionCounter: LOW_QPS re-checks whose window stayed at or above the cool band. */
   public static final String METRIC_COOLING_RECHECK = "zeta.worker.cooling.recheck";
-  /** FunctionCounter tagged {@code reason=low_qps|expire}: cool-downs by trigger. */
+  /** FunctionCounter tagged {@code reason=low_qps|expire|replay_expire}: cool-downs by trigger. */
   public static final String METRIC_COOLING_REASON = "zeta.worker.cooling.reason";
+  /** FunctionCounter tagged {@code outcome=ok|empty|failed}: snapshot export attempts. */
+  public static final String METRIC_SNAPSHOT_EXPORTS = "zeta.worker.snapshot.exports";
+  /** Gauge: organic entry count in the most recent successful snapshot export ({@code Double.NaN} before first export). */
+  public static final String METRIC_SNAPSHOT_ENTRIES = "zeta.worker.snapshot.entries";
+  /** FunctionCounter: keys promoted into replay hold. */
+  public static final String METRIC_REPLAY_PROMOTED = "zeta.worker.replay.promoted";
+  /** FunctionCounter: replay-held keys that graduated to normal organic tracking. */
+  public static final String METRIC_REPLAY_GRADUATED = "zeta.worker.replay.graduated";
+  /** FunctionCounter tagged {@code reason=already_hot|unowned|filtered|capacity|stale}: skipped replay keys. */
+  public static final String METRIC_REPLAY_SKIPPED = "zeta.worker.replay.skipped";
+  /** Gauge: keys queued in the active paced replay ({@code 0} when idle). */
+  public static final String METRIC_REPLAY_QUEUED = "zeta.worker.replay.queued";
+  /** Gauge: live HOT seats still in {@code REPLAY_HOLD}. */
+  public static final String METRIC_REPLAY_HOLDING = "zeta.worker.replay.holding";
   /** FunctionCounter tagged {@code rule}: reports clearing the rule's promotion threshold. */
   public static final String METRIC_RULE_MATCHED = "zeta.worker.rule.matched";
   /** FunctionCounter tagged {@code rule}: promotions per rule. */
@@ -135,9 +186,22 @@ public class WorkerDetectionMetrics {
   private final LongAdder lowQpsCools = new LongAdder();
   private final LongAdder warmupPromoted = new LongAdder();
   private final LongAdder expireCools = new LongAdder();
+  private final LongAdder replayExpireCools = new LongAdder();
+  private final LongAdder snapshotExportsOk = new LongAdder();
+  private final LongAdder snapshotExportsEmpty = new LongAdder();
+  private final LongAdder snapshotExportsFailed = new LongAdder();
+  private final LongAdder replayPromoted = new LongAdder();
+  private final LongAdder replayGraduated = new LongAdder();
+  private final LongAdder replaySkippedAlreadyHot = new LongAdder();
+  private final LongAdder replaySkippedUnowned = new LongAdder();
+  private final LongAdder replaySkippedFiltered = new LongAdder();
+  private final LongAdder replaySkippedCapacity = new LongAdder();
+  private final LongAdder replaySkippedStale = new LongAdder();
   private final LongAdder rechecks = new LongAdder();
   private final Timer coolingLateness;
   private final Timer reportEval;
+
+  private volatile double snapshotEntries = Double.NaN;
 
   @GuardedBy("this")
   private final Map<String, List<Meter.Id>> ruleMeters = new HashMap<>();
@@ -156,6 +220,9 @@ public class WorkerDetectionMetrics {
 
   @GuardedBy("this")
   private boolean metersBound;
+
+  @GuardedBy("this")
+  private boolean replayMetersBound;
 
   /**
    * Creates detection meters tagged with {@code app=default}.
@@ -273,6 +340,122 @@ public class WorkerDetectionMetrics {
       "promotions",
       "Keys promoted during post-warm-up activation"
     );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_COOLING_REASON,
+      replayExpireCools,
+      "reason",
+      CoolReason.REPLAY_EXPIRE.tag(),
+      "cools",
+      "Cool-downs triggered when a replay hold expired without graduating"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_SNAPSHOT_EXPORTS,
+      snapshotExportsOk,
+      "outcome",
+      SnapshotExportOutcome.OK.tag(),
+      "exports",
+      "Snapshot exports written atomically"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_SNAPSHOT_EXPORTS,
+      snapshotExportsEmpty,
+      "outcome",
+      SnapshotExportOutcome.EMPTY.tag(),
+      "exports",
+      "Snapshot exports skipped because no organic hot entries existed"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_SNAPSHOT_EXPORTS,
+      snapshotExportsFailed,
+      "outcome",
+      SnapshotExportOutcome.FAILED.tag(),
+      "exports",
+      "Snapshot exports that failed"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_PROMOTED,
+      replayPromoted,
+      null,
+      null,
+      "promotions",
+      "Keys promoted into replay hold"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_GRADUATED,
+      replayGraduated,
+      null,
+      null,
+      "graduations",
+      "Replay-held keys that graduated to normal organic tracking"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_SKIPPED,
+      replaySkippedAlreadyHot,
+      "reason",
+      ReplaySkipReason.ALREADY_HOT.tag(),
+      "keys",
+      "Replayed keys skipped because they were already hot"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_SKIPPED,
+      replaySkippedUnowned,
+      "reason",
+      ReplaySkipReason.UNOWNED.tag(),
+      "keys",
+      "Replayed keys skipped because another Worker owns the shard"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_SKIPPED,
+      replaySkippedFiltered,
+      "reason",
+      ReplaySkipReason.FILTERED.tag(),
+      "keys",
+      "Replayed keys skipped by the replay pattern filter"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_SKIPPED,
+      replaySkippedCapacity,
+      "reason",
+      ReplaySkipReason.CAPACITY.tag(),
+      "keys",
+      "Replayed keys skipped because max-entries or HOT seat capacity was reached"
+    );
+    registerCounter(
+      reg,
+      appName,
+      METRIC_REPLAY_SKIPPED,
+      replaySkippedStale,
+      "reason",
+      ReplaySkipReason.STALE.tag(),
+      "keys",
+      "Replayed keys skipped because the snapshot exceeded max-age"
+    );
+    Gauge.builder(METRIC_SNAPSHOT_ENTRIES, this, metrics -> metrics.snapshotEntries)
+      .tag("app", appName)
+      .baseUnit("entries")
+      .description("Organic entry count in the most recent successful snapshot export")
+      .strongReference(true)
+      .register(reg);
 
     this.reportEval = Timer.builder(METRIC_REPORT_EVAL)
       .tag("app", appName)
@@ -393,6 +576,26 @@ public class WorkerDetectionMetrics {
       .register(registry);
   }
 
+  /** Binds the replay queue and holding gauges once {@code HotspotReplayer} and {@code HotKeyRegistry} exist. */
+  public synchronized void bindReplayMeters(IntSupplier replayQueued, IntSupplier replayHolding) {
+    if (replayMetersBound) {
+      return;
+    }
+    replayMetersBound = true;
+    Gauge.builder(METRIC_REPLAY_QUEUED, replayQueued, IntSupplier::getAsInt)
+      .tag("app", appName)
+      .baseUnit("keys")
+      .description("Keys remaining in the active paced hotspot replay")
+      .strongReference(true)
+      .register(registry);
+    Gauge.builder(METRIC_REPLAY_HOLDING, replayHolding, IntSupplier::getAsInt)
+      .tag("app", appName)
+      .baseUnit("keys")
+      .description("Live HOT seats still holding a predictive replay window")
+      .strongReference(true)
+      .register(registry);
+  }
+
   /** Records keys promoted during the post-warm-up sweep. */
   public void countWarmupPromoted(long count) {
     if (count > 0L) {
@@ -446,6 +649,39 @@ public class WorkerDetectionMetrics {
     switch (reason) {
       case LOW_QPS -> lowQpsCools.increment();
       case EXPIRE -> expireCools.increment();
+      case REPLAY_EXPIRE -> replayExpireCools.increment();
+    }
+  }
+
+  public void recordSnapshotExport(SnapshotExportOutcome outcome, int entries) {
+    switch (outcome) {
+      case OK -> {
+        snapshotExportsOk.increment();
+        snapshotEntries = entries;
+      }
+      case EMPTY -> snapshotExportsEmpty.increment();
+      case FAILED -> snapshotExportsFailed.increment();
+    }
+  }
+
+  public void countReplayPromoted() {
+    replayPromoted.increment();
+  }
+
+  public void countReplayGraduated() {
+    replayGraduated.increment();
+  }
+
+  public void countReplaySkipped(ReplaySkipReason reason, long count) {
+    if (count <= 0L) {
+      return;
+    }
+    switch (reason) {
+      case ALREADY_HOT -> replaySkippedAlreadyHot.add(count);
+      case UNOWNED -> replaySkippedUnowned.add(count);
+      case FILTERED -> replaySkippedFiltered.add(count);
+      case CAPACITY -> replaySkippedCapacity.add(count);
+      case STALE -> replaySkippedStale.add(count);
     }
   }
 

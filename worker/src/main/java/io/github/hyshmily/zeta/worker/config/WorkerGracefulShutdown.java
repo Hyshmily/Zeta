@@ -16,6 +16,7 @@
 package io.github.hyshmily.zeta.worker.config;
 
 import io.github.hyshmily.zeta.util.Internal;
+import io.github.hyshmily.zeta.util.TimeSource;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -40,33 +41,33 @@ public final class WorkerGracefulShutdown implements SmartLifecycle {
 
   private final ApplicationEventPublisher eventPublisher;
   private final ReentrantLock lock = new ReentrantLock();
+  private final Runnable onShutdownExport;
   private final Runnable onDraining;
   private final LongConsumer pause;
   private final long drainDelayMs;
 
   private volatile boolean running;
 
-  public WorkerGracefulShutdown(ApplicationEventPublisher eventPublisher, long drainDelayMs) {
-    this(eventPublisher, drainDelayMs, () -> {}, WorkerGracefulShutdown::awaitDrain);
-  }
-
-  public WorkerGracefulShutdown(ApplicationEventPublisher eventPublisher, long drainDelayMs, Runnable onDraining) {
-    this(eventPublisher, drainDelayMs, onDraining, WorkerGracefulShutdown::awaitDrain);
-  }
-
-  WorkerGracefulShutdown(ApplicationEventPublisher eventPublisher, long drainDelayMs, LongConsumer pause) {
-    this(eventPublisher, drainDelayMs, () -> {}, pause);
+  public WorkerGracefulShutdown(
+    ApplicationEventPublisher eventPublisher,
+    long drainDelayMs,
+    Runnable onDraining,
+    Runnable onShutdownExport
+  ) {
+    this(eventPublisher, drainDelayMs, onDraining, onShutdownExport, WorkerGracefulShutdown::awaitDrain);
   }
 
   WorkerGracefulShutdown(
     ApplicationEventPublisher eventPublisher,
     long drainDelayMs,
     Runnable onDraining,
+    Runnable onShutdownExport,
     LongConsumer pause
   ) {
     this.eventPublisher = eventPublisher;
     this.drainDelayMs = drainDelayMs;
     this.onDraining = onDraining;
+    this.onShutdownExport = onShutdownExport;
     this.pause = pause;
   }
 
@@ -104,12 +105,23 @@ public final class WorkerGracefulShutdown implements SmartLifecycle {
     } finally {
       lock.unlock();
     }
-    if (drainDelayMs > 0L) {
+
+    // Export outside lock after DRAINING heartbeats emit so disk fsync never stalls shutdown signalling.
+    long exportStartMs = TimeSource.monotonicMillis();
+    try {
+      onShutdownExport.run();
+    } catch (RuntimeException e) {
+      log.warn("Shutdown snapshot export hook failed", e);
+    }
+    long exportElapsedMs = Math.max(0L, TimeSource.monotonicMillis() - exportStartMs);
+    long remainingMs = Math.max(0L, drainDelayMs - exportElapsedMs);
+    if (remainingMs > 0L) {
       log.info(
-        "Worker readiness marked REFUSING_TRAFFIC; waiting {}ms for DNS/endpoint removal before draining gRPC",
-        drainDelayMs
+        "Worker readiness marked REFUSING_TRAFFIC; waiting {}ms for DNS/endpoint removal before draining gRPC (exportElapsed={}ms)",
+        remainingMs,
+        exportElapsedMs
       );
-      pause.accept(drainDelayMs);
+      pause.accept(remainingMs);
     }
   }
 

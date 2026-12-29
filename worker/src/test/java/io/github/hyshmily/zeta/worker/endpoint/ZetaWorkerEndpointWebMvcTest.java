@@ -199,7 +199,8 @@ class ZetaWorkerEndpointWebMvcTest {
             "web-secret"::equals,
             null,
             shadow,
-            admin
+            admin,
+            null
           )
         ),
         KeyRedactor.of(false),

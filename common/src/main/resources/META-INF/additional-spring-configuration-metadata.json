@@ -108,6 +108,12 @@
       "defaultValue": 0.15
     },
     {
+      "name": "zeta.warm.prewarm-jitter",
+      "type": "java.time.Duration",
+      "description": "Maximum random delay (0s-30s) before executing a cluster-triggered cold prewarm to disperse origin load spikes across large App fleets. 0s disables delayed scheduling.",
+      "defaultValue": "0s"
+    },
+    {
       "name": "zeta.warm.overrides",
       "description": "Operator trigger overrides keyed by key pattern ('users:*', a composite template such as 'catalog:{0}:{1}', or an exact key). Overrides only prewarm/keep-warm triggers, never TTLs or loaders."
     },

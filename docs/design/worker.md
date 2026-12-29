@@ -1027,6 +1027,50 @@ with it. Owner: `HE`, `TimerWheel`.
 
 `HE` has zero internal or external waste in both modes: `wheelState` fills the 4 B header hole, and the four references widen cleanly from 16 B (`48..64`, one exact 64 B cache line) to 32 B (`48..80`).
 
+**Zero-byte `HE.REPLAY_HOLD` sentinel, graduation, and leak-free `replayHoldCount`.** Predictive
+replay entries must stay hot for `replay-hold` (`1s..24h`) without cooling on zero-hit ticks, yet
+adding a `boolean` field to `HE` would inflate every hot key by +8 B (+12.5%) and break the 0/0 gap
+layout. `HE.REPLAY_HOLD = Long.MIN_VALUE + 1L` reuses `HE.belowSince` (outside every monotonic
+instant, alongside `RETIRED = Long.MIN_VALUE` and `NOT_BELOW = Long.MAX_VALUE`), and
+`HE.belowSince()` folds both internal sentinels to `NOT_BELOW` while `HE.isReplayHold()` tests the
+raw word. `HotKeyRegistry.promoteReplay` schedules `nextCheckAt = saturatedAdd(now, holdMs)`, leaves
+organic `rejected` untouched, and calls `binding.recordPromotion()` to preserve
+`promotions == cools + aborts + active`. At hold expiry in `HotKeyRegistry.evaluate`: `LOW_QPS`
+rules graduate seamlessly when `!rule.belowCoolBand(currentSum, ruleTotal)` (zero COOL/HOT blip)
+and otherwise cool immediately with `CoolReason.REPLAY_EXPIRE`; `EXPIRE` rules graduate into one
+normal `cool-after` cycle using **2-arg** `rule.eligible(currentSum, ruleTotal)` intentionally
+excluding `surgeRatio`, because steady peak traffic arriving during the hold has already raised
+the EWMA baseline and re-checking surge would falsely expire live hotspots. `HotKeyRegistry` tracks
+`AtomicInteger replayHoldCount`, incremented in `promoteReplayLocked`, decremented in
+`removeAndRelease` by checking `entry.isReplayHold()` **before** `entry.retire()`, and decremented
+on graduation — closing the concrete failure where an `UNDELIVERED` abort or expiry overwrote
+`belowSince = RETIRED` first and permanently leaked `zeta.worker.replay.holding`. Owner: `HE`,
+`HotKeyRegistry`.
+
+**Organic-only atomic hotspot snapshots and paced shard-scoped replay (`worker/snapshot`).**
+`worker.snapshot` stays strictly acyclic (depending only on `worker.detection`, `worker.metrics`,
+`common`, JDK, and Jackson) and uses `HotspotSnapshot` v1 JSON (`4 MiB` byte cap before parse,
+tenant `appName` check, `CacheKeysPolicy.invalidCacheKey` filtering, highest-`windowSum` dedup) for
+both atomic local-file persistence (`.zeta-snapshot-*.tmp` → `FileChannel.force(true)` →
+`ATOMIC_MOVE` with `REPLACE_EXISTING` fallback + best-effort dir fsync under
+`zeta-snapshot-<safeWorkerId>-<safeTenant>.json` derived from normalized `epoch-file` parent or
+`java.io.tmpdir`) and token-verified `/actuator/zeta/snapshot` (`GET` returns redacted status only,
+never raw keys). `SnapshotStore.capture` explicitly skips `entry.isReplayHold()` entries and
+auto-exports skip empty sets — closing two concrete failures: re-exporting un-graduated replay
+holds refreshing `exportedAtMs` to make dead keys immortal across restarts, and idle overnight
+restarts overwriting yesterday's peak snapshot. `HotspotReplayer` paces promotions on
+`workerSweepScheduler` every `100ms` with exact integer tenths accumulation (`tokenTenths += rate`),
+avoids floating-point drift on low rates (e.g. `1..5 keys/s`), filters multi-worker ownership via
+`ConsistentHashRing(ZetaClusterProperties.RING_VIRTUAL_NODES)` (`500`, never hardcoded `150`), and
+gates startup replay through idempotent `triggerStartupReplayIfReady()` requiring
+`active && sessions > 0`. Periodic snapshot export (`FileChannel.force(true)` and best-effort dir
+fsync) runs on the single `workerSweepScheduler` thread alongside replay ticks and shadow sweeps,
+which keeps default `1000`-entry exports off an extra executor thread. `WorkerGracefulShutdown.stop()` cancels replays on draining, runs
+`onShutdownExport` outside `lock` and **after** `onDraining`, and subtracts export elapsed time
+from `drainDelayMs` so fsync never delays `DRAINING` heartbeats or inflates shutdown latency.
+Owner: `HotspotSnapshot`, `SnapshotStore`, `HotspotReplayer`, `SnapshotAdmin`,
+`WorkerGracefulShutdown`.
+
 **The wheel state is written under the wheel lock, except the registry's hand-off.** `schedule`,
 `reschedule` and `deschedule` move the node and set its state under the wheel lock; `advance`
 marks a due node `DETACHED` while it moves it to the pending list. `scheduledCount` is

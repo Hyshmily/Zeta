@@ -70,6 +70,7 @@ class WorkerDrainingShutdownTest {
         events.add("draining");
         lifecycle.markDraining();
       },
+      () -> {},
       ms -> events.add("pause:" + ms)
     );
     shutdown.start();
