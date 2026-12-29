@@ -257,8 +257,13 @@ public class ZetaEndpoint {
     Map<String, Object> info = new LinkedHashMap<>();
     info.put("matchedPattern", view.matchedPattern());
     info.put("prewarm", view.prewarm().name());
+    info.put("prewarmSource", view.prewarmSource().name());
     info.put("keepWarm", view.keepWarm().name());
+    info.put("keepWarmSource", view.keepWarmSource().name());
     info.put("hasLoader", view.hasLoader());
+    info.put("hasBatchLoader", view.hasBatchLoader());
+    info.put("warmEnabled", view.warmEnabled());
+    info.put("shard", policyStore.shardOf(key));
     return info;
   }
 

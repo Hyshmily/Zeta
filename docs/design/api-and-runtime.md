@@ -459,9 +459,10 @@ real meaning: an unactionable `SyncPolicy.ValueAction` or a throwing policy. Own
 `SyncContext.applyInvalidate`, `SyncPolicy.Admission`.
 
 **`KeyPolicyRegistry.pattern` uses a scoped Lambda DSL that publishes on return and seals in `finally`.**
-`DefaultKeyPolicyRegistry.pattern(pattern, spec)` builds a `Registration`, passes it to
-`spec.accept(registration)`, seals it in `finally`, and calls `publish()` on normal completion
-(rejecting empty declarations that specify no loader, trigger, or TTL). Any late mutation against an
+`KeyPolicyRegistry.pattern` passes a scoped `KeyRegistration` (including `templateLoader` 1-arg /
+2-arg / `List<Class<?>>` and `decodedLoader(KeyDecoder, Function)` alongside `loader`,
+`batchLoader`, `suffixLoader`, and `suffixBatchLoader`) to `spec.accept(registration)`, seals it in
+`finally`, and calls `publish()` on normal completion (rejecting empty declarations that specify no loader, trigger, or TTL). Any late mutation against an
 escaped `KeyRegistration` reference fails immediately with `IllegalStateException`. Previously
 `KeyPolicyRegistry.pattern(String)` returned an unsealed builder requiring `.register()`, tracked by
 `DefaultKeyPolicyRegistry` and checked late at freeze by `assertFullyRegistered` — a configurer that
@@ -712,7 +713,10 @@ via `META-INF/spring/aot.factories`) and `WorkerRuntimeHints` (worker) register 
 hints for configuration, snapshot, SpEL root, and endpoint types, while `ZetaAnnotationAotProcessor`
 (`BeanRegistrationAotProcessor`) scans user beans and registers `ExecutableMode.INVOKE` hints for
 methods annotated with `@ZetaCached`, `@ZetaPut`, `@ZetaPuts`, `@ZetaInvalidate`, or
-`@ZetaInvalidates`. For application tests outside `testing/testkit`, `ZetaTestClock` (public in
+`@ZetaInvalidates`, `MemberCategory.INVOKE_DECLARED_CONSTRUCTORS` hints for every explicit
+`@ZetaCached#decoder()` class (discovered through `MergedAnnotations` so composed `@AliasFor`
+annotations are covered), and `MemberCategory.INVOKE_PUBLIC_METHODS` on `ResolvableType`-resolved
+`Enum` parameter types of `@ZetaCached(pattern = ...)` methods. For application tests outside `testing/testkit`, `ZetaTestClock` (public in
 `common`) provides a try-with-resources clock that freezes `TimeSource` and doubles as a Caffeine
 `Ticker` via `customizer()`. Both `wallMillis` and `monoMillis` are `final AtomicLong` fields written
 as a pair under `lock` via `set` and read lock-free via `get` (`wallMillis()`, `monoMillis()`,

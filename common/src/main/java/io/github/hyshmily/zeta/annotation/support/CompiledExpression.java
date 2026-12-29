@@ -15,9 +15,11 @@
  */
 package io.github.hyshmily.zeta.annotation.support;
 
+import io.github.hyshmily.zeta.policy.ScalarCodec;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.convert.TypeDescriptor;
@@ -246,41 +248,96 @@ public final class CompiledExpression {
     return spel.getAST() instanceof VariableReference ref ? nonVarargsSlot(method, bindings, variableName(ref)) : -1;
   }
 
-  /** A string-literal prefix concatenated with one non-varargs scalar parameter slot. */
-  public record PrefixedSlot(String prefix, int slot) {}
+  private static final int CONCAT_INVALID = 0;
+  private static final int CONCAT_NON_STRING = 1;
+  private static final int CONCAT_STRING = 2;
 
   /**
-   * Recognizes {@code 'prefix:' + #arg} when {@code #arg} is a non-varargs scalar parameter, so
-   * key evaluation skips SpEL context allocation and AST interpretation.
+   * Compiled string-concatenation chain ({@code literals[0] + arg[slots[0]] + literals[1] + ...})
+   * evaluated without SpEL context allocation.
+   *
+   * @param literals       {@code slots.length + 1} literal segments
+   * @param slots          non-varargs parameter slot indices
+   * @param canBeContainer whether each slot's declared type can hold a container at runtime
    */
-  public @Nullable PrefixedSlot prefixedArgumentSlot(Method method, ParameterBindings bindings) {
+  public record ConcatTemplate(String[] literals, int[] slots, boolean[] canBeContainer) {}
+
+  /**
+   * Recognizes a SpEL {@code +} concatenation chain whose every operand is a {@link StringLiteral}
+   * or non-varargs parameter reference, with at least one proven {@link String} operand on every
+   * {@code OpPlus} node and no {@code #result} or {@code #root} references.
+   */
+  public @Nullable ConcatTemplate concatTemplate(Method method, ParameterBindings bindings) {
     SpelExpression spel = this.expression;
     if (spel == null || referencesResult() || referencesRoot()) {
       return null;
     }
     SpelNode root = spel.getAST();
-    if (
-      !(root instanceof OpPlus) ||
-      root.getChildCount() != 2 ||
-      !(root.getChild(0) instanceof StringLiteral literal) ||
-      !(root.getChild(1) instanceof VariableReference ref)
-    ) {
+    if (!(root instanceof OpPlus) || checkConcat(root, method, bindings) != CONCAT_STRING) {
       return null;
     }
-    int slot = nonVarargsSlot(method, bindings, variableName(ref));
-    if (slot < 0) {
-      return null;
+    List<String> literals = new ArrayList<>(4);
+    List<Integer> slots = new ArrayList<>(3);
+    StringBuilder pending = new StringBuilder();
+    flattenConcat(root, method, bindings, literals, slots, pending);
+    literals.add(pending.toString());
+    int slotCount = slots.size();
+    int[] slotArray = new int[slotCount];
+    boolean[] containerChecks = new boolean[slotCount];
+    Class<?>[] paramTypes = method.getParameterTypes();
+    for (int i = 0; i < slotCount; i++) {
+      int slot = slots.get(i);
+      slotArray[i] = slot;
+      containerChecks[i] = ScalarCodec.canBeContainer(paramTypes[slot]);
     }
-    Class<?> type = method.getParameterTypes()[slot];
-    if (
-      type.isArray() ||
-      Iterable.class.isAssignableFrom(type) ||
-      Map.class.isAssignableFrom(type) ||
-      ParameterBindings.isArraySupertype(type)
-    ) {
-      return null;
+    return new ConcatTemplate(literals.toArray(String[]::new), slotArray, containerChecks);
+  }
+
+  private static int checkConcat(SpelNode node, Method method, ParameterBindings bindings) {
+    if (node instanceof StringLiteral literal) {
+      return literal.getLiteralValue().getValue() instanceof String ? CONCAT_STRING : CONCAT_INVALID;
     }
-    return literal.getLiteralValue().getValue() instanceof String prefix ? new PrefixedSlot(prefix, slot) : null;
+    if (node instanceof VariableReference ref) {
+      int slot = nonVarargsSlot(method, bindings, variableName(ref));
+      if (slot < 0) {
+        return CONCAT_INVALID;
+      }
+      return method.getParameterTypes()[slot] == String.class ? CONCAT_STRING : CONCAT_NON_STRING;
+    }
+    if (node instanceof OpPlus && node.getChildCount() == 2) {
+      int left = checkConcat(node.getChild(0), method, bindings);
+      if (left == CONCAT_INVALID) {
+        return CONCAT_INVALID;
+      }
+      int right = checkConcat(node.getChild(1), method, bindings);
+      if (right == CONCAT_INVALID || (left != CONCAT_STRING && right != CONCAT_STRING)) {
+        return CONCAT_INVALID;
+      }
+      return CONCAT_STRING;
+    }
+    return CONCAT_INVALID;
+  }
+
+  private static void flattenConcat(
+    SpelNode node,
+    Method method,
+    ParameterBindings bindings,
+    List<String> literals,
+    List<Integer> slots,
+    StringBuilder pending
+  ) {
+    if (node instanceof StringLiteral literal) {
+      pending.append((String) Objects.requireNonNull(literal.getLiteralValue().getValue()));
+      return;
+    }
+    if (node instanceof VariableReference ref) {
+      literals.add(pending.toString());
+      pending.setLength(0);
+      slots.add(nonVarargsSlot(method, bindings, variableName(ref)));
+      return;
+    }
+    flattenConcat(node.getChild(0), method, bindings, literals, slots, pending);
+    flattenConcat(node.getChild(1), method, bindings, literals, slots, pending);
   }
 
   /**
@@ -393,7 +450,7 @@ public final class CompiledExpression {
    * @return the non-negative positional index, or {@code -1} if {@code variable} is not a valid
    *         canonical positional name (e.g., non-numeric, leading zeros, or integer overflow)
    */
-  static int argumentIndex(String variable) {
+  public static int argumentIndex(String variable) {
     int length = variable.length();
     if (length < 2) {
       return -1;

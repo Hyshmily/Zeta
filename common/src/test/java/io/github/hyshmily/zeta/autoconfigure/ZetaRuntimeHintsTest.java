@@ -27,6 +27,7 @@ import io.github.hyshmily.zeta.annotation.ZetaPuts;
 import io.github.hyshmily.zeta.annotation.support.ZetaEvaluationContext;
 import io.github.hyshmily.zeta.endpoint.ZetaEndpoint;
 import io.github.hyshmily.zeta.heat.TopKey;
+import io.github.hyshmily.zeta.policy.KeyDecoder;
 import io.github.hyshmily.zeta.sync.DecisionProperties;
 import io.github.hyshmily.zeta.sync.local.CacheSyncProperties;
 import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
@@ -38,7 +39,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.aot.generate.GenerationContext;
+import org.springframework.aot.hint.MemberCategory;
 import org.springframework.aot.hint.RuntimeHints;
+import org.springframework.aot.hint.TypeHint;
 import org.springframework.aot.hint.predicate.RuntimeHintsPredicates;
 import org.springframework.beans.factory.aot.BeanRegistrationAotContribution;
 import org.springframework.beans.factory.aot.BeanRegistrationCode;
@@ -57,11 +60,29 @@ class ZetaRuntimeHintsTest {
     }
   }
 
+  enum HintMode {
+    FAST,
+    SAFE,
+  }
+
+  static class SampleDecoder implements KeyDecoder {
+
+    @Override
+    public Object[] decode(String key) {
+      return new Object[0];
+    }
+  }
+
   static class AnnotatedBean {
 
     @ZetaCached(key = "'k:' + #id")
     public String read(String id) {
       return id;
+    }
+
+    @ZetaCached(pattern = "mode:{mode}:{id}", decoder = SampleDecoder.class)
+    public String warmWithDecoderAndEnum(HintMode mode, Long id) {
+      return mode + ":" + id;
     }
 
     @ZetaPut(key = "'a:' + #id")
@@ -138,6 +159,9 @@ class ZetaRuntimeHintsTest {
     contribution.applyTo(generationContext, org.mockito.Mockito.mock(BeanRegistrationCode.class));
 
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "read").invoke()).accepts(hints);
+    assertThat(
+      RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "warmWithDecoderAndEnum").invoke()
+    ).accepts(hints);
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "write").invoke()).accepts(hints);
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "writeContainer").invoke()).accepts(
       hints
@@ -147,6 +171,43 @@ class ZetaRuntimeHintsTest {
       hints
     );
     assertThat(RuntimeHintsPredicates.reflection().onMethod(AnnotatedBean.class, "untouched").invoke()).rejects(hints);
+
+    TypeHint decoderHint = hints.reflection().getTypeHint(SampleDecoder.class);
+    assertThat(decoderHint).isNotNull();
+    assertThat(decoderHint.getMemberCategories()).contains(MemberCategory.INVOKE_DECLARED_CONSTRUCTORS);
+
+    TypeHint enumHint = hints.reflection().getTypeHint(HintMode.class);
+    assertThat(enumHint).isNotNull();
+    assertThat(enumHint.getMemberCategories()).contains(MemberCategory.INVOKE_PUBLIC_METHODS);
+
+    assertThat(hints.reflection().getTypeHint(KeyDecoder.None.class)).isNull();
+    assertThat(hints.reflection().getTypeHint(KeyDecoder.class)).isNull();
+  }
+
+  static class ForegroundEnumBean {
+
+    @ZetaCached(key = "'plain:' + #mode")
+    public String read(HintMode mode) {
+      return mode.name();
+    }
+  }
+
+  @Test
+  void annotationAotProcessorSkipsEnumHintWithoutWarmPattern() {
+    DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
+    beanFactory.registerBeanDefinition("fg", new RootBeanDefinition(ForegroundEnumBean.class));
+    BeanRegistrationAotContribution contribution = new ZetaAnnotationAotProcessor().processAheadOfTime(
+      RegisteredBean.of(beanFactory, "fg")
+    );
+    assertThat(contribution).isNotNull();
+
+    RuntimeHints hints = new RuntimeHints();
+    GenerationContext generationContext = org.mockito.Mockito.mock(GenerationContext.class);
+    org.mockito.Mockito.when(generationContext.getRuntimeHints()).thenReturn(hints);
+    contribution.applyTo(generationContext, org.mockito.Mockito.mock(BeanRegistrationCode.class));
+
+    assertThat(hints.reflection().getTypeHint(HintMode.class)).isNull();
+    assertThat(hints.reflection().getTypeHint(KeyDecoder.None.class)).isNull();
   }
 
   @Test

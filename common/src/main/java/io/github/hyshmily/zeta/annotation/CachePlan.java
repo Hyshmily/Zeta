@@ -21,7 +21,9 @@ import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlDeclaration;
 import io.github.hyshmily.zeta.cache.cachesupport.lifecycle.TtlPolicy;
 import io.github.hyshmily.zeta.policy.GetPolicy;
 import io.github.hyshmily.zeta.policy.InvalidatePolicy;
+import io.github.hyshmily.zeta.policy.KeyTemplate;
 import io.github.hyshmily.zeta.policy.PutPolicy;
+import io.github.hyshmily.zeta.policy.ScalarCodec;
 import io.github.hyshmily.zeta.policy.StalePolicy;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import java.lang.reflect.Array;
@@ -765,7 +767,7 @@ sealed interface CachePlan {
     if (value == null) {
       return null;
     }
-    if (value.getClass().isArray() || value instanceof Collection<?> || value instanceof Map<?, ?>) {
+    if (ScalarCodec.isContainer(value)) {
       throw new IllegalStateException(
         role +
           " on " +
@@ -829,40 +831,27 @@ sealed interface CachePlan {
   }
 
   /**
-   * A method's key in exactly one of three shapes: a key folded to one constant at resolution, an
-   * argument slot addressed directly ({@code key = "#p0"}), or the compiled expression that produces
-   * one per call. The shape is chosen once, so a plain hit never reclassifies it.
-   *
-   * <p><b>A key is the caller's own text.</b> The expression's result <em>is</em> the cache key —
-   * there is no implicit namespace and no encoding to apply — so the only work left here is the
-   * conversion rule, and it lives in {@link CachePlan#stringifyKey}. An explicit
-   * {@code @ZetaInvalidate(keyPrefix = ...)} adds one literal prefix after resolution, and is
-   * never applied to a {@code null} result: a result-dependent key that safely navigates to
-   * {@code null} stays {@code null} and skips rather than becoming the bare prefix.
-   *
-   * <p><b>A bare argument reference skips the SpEL context.</b> {@code key = "#p0"} is the common
-   * declaration on a single-argument method, and evaluating it would build an evaluation context
-   * bound to the arguments on every call. The slot form reads the argument directly and still goes
-   * through {@link CachePlan#stringifyKey}, so it keeps the conversion contract without paying for
-   * a context the expression never needed. Its {@code "'prefix:' + #p0"} sibling behaves the same
-   * way and refuses a {@code null} argument with the null-key failure instead of concatenating
-   * {@code "prefix:null"}.
+   * A method's key in one exclusive shape: a startup constant, a compiled {@link KeyTemplate}, a
+   * zero-SpEL string-concat chain, a bare argument slot ({@code key = "#p0"}), or a general SpEL
+   * expression. The shape is chosen once so steady-state hits never reclassify it.
    */
   final class Key {
 
     private final int slot;
     private final String role;
     private final Method method;
-    private final @Nullable String prefix;
-    private final @Nullable String keyPrefix;
+    private final @Nullable Concat concat;
     private final @Nullable String constant;
+    private final @Nullable String keyPrefix;
     private final CompiledExpression expression;
+    private final @Nullable KeyTemplate template;
 
     private Key(
       Method method,
       String role,
       @Nullable String constant,
-      @Nullable String prefix,
+      @Nullable KeyTemplate template,
+      @Nullable Concat concat,
       @Nullable String keyPrefix,
       int slot,
       CompiledExpression expression
@@ -870,10 +859,32 @@ sealed interface CachePlan {
       this.slot = slot;
       this.role = role;
       this.method = method;
-      this.prefix = prefix;
-      this.keyPrefix = keyPrefix;
+      this.concat = concat;
       this.constant = constant;
+      this.keyPrefix = keyPrefix;
       this.expression = expression;
+      this.template = template;
+    }
+
+    private record Concat(String[] literals, int[] slots, boolean[] canBeContainer, int capacity, int prefixLength) {
+      static Concat of(CompiledExpression.ConcatTemplate compiled, @Nullable String keyPrefix) {
+        String[] literals = compiled.literals();
+        int prefixLength = 0;
+        if (keyPrefix != null) {
+          literals = literals.clone();
+          literals[0] = keyPrefix + literals[0];
+          prefixLength = keyPrefix.length();
+        }
+        int capacity = compiled.slots().length * 8;
+        for (String literal : literals) {
+          capacity += literal.length();
+        }
+        return new Concat(literals, compiled.slots(), compiled.canBeContainer(), capacity, prefixLength);
+      }
+    }
+
+    private boolean isSpel() {
+      return slot < 0 && template == null && concat == null;
     }
 
     /** Whether this key folded to a startup constant independent of any invocation argument. */
@@ -883,83 +894,92 @@ sealed interface CachePlan {
 
     /** Whether the key reads the post-body {@code #result}, so it cannot resolve before the body. */
     boolean resultDependent() {
-      return slot < 0 && expression.referencesResult();
+      return isSpel() && expression.referencesResult();
     }
 
     /** Whether resolution needs a SpEL context. */
     boolean needsContext() {
-      return slot < 0 && expression.needsContext();
+      return isSpel() && expression.needsContext();
     }
 
     /** Whether resolving this key reads {@code #root}. */
     boolean referencesRoot() {
-      return slot < 0 && expression.referencesRoot();
+      return isSpel() && expression.referencesRoot();
     }
 
     /** Whether resolving this key references a Spring bean ({@code @beanName}). */
     boolean referencesBean() {
-      return slot < 0 && expression.referencesBean();
+      return isSpel() && expression.referencesBean();
     }
 
     /** Whether resolving this key reads the invocation arguments. */
     boolean readsArguments() {
-      return slot >= 0 || expression.referencesInvocationContext();
-    }
-
-    /** The folded constant key when {@link #isConstant()}, or {@code null}. */
-    @Nullable
-    String constantKey() {
-      return constant;
-    }
-
-    /** The literal prefix folded from {@code keyPrefix} and any {@code "'prefix:' + #arg"} form. */
-    @Nullable
-    String effectivePrefix() {
-      return prefix != null ? prefix : keyPrefix;
-    }
-
-    /** Whether this key is a bare or prefixed single-argument slot. */
-    boolean isDirectOrPrefixedSlot() {
-      return slot >= 0;
+      return !isSpel() || expression.referencesInvocationContext();
     }
 
     /**
      * The key, or {@code null} when the expression resolved to {@code null}.
      *
-     * <p>A {@code null} expression result yields {@code null}: the caller decides whether that is
-     * fatal (a read or a result-independent removal) or a no-op (a {@code #result}-dependent
-     * removal that safely navigated to {@code null}). A literal {@link #keyPrefix} is prepended
-     * only to a non-{@code null} key.
+     * <p>A {@code null} expression result yields {@code null} for direct-slot and general SpEL
+     * shapes; the caller decides whether that is fatal or a no-op. Template and concat shapes fail
+     * fast on any {@code null} slot. A literal {@link #keyPrefix} is prepended only to a
+     * non-{@code null} key.
      */
     @Nullable
     String resolveOrNull(@Nullable Object[] args, @Nullable ZetaEvaluationContext context) {
       if (constant != null) {
         return constant;
       }
-      if (prefix != null) {
-        Object argument = args[slot];
-        if (argument == null) {
+      if (template != null) {
+        return template.format(args, method, role);
+      }
+      if (concat != null) {
+        return formatConcat(args, concat);
+      }
+      Object value = slot >= 0 ? args[slot] : expression.getValue(context);
+      String text = stringifyKey(value, method, role);
+      return text == null || keyPrefix == null ? text : keyPrefix + text;
+    }
+
+    private String formatConcat(@Nullable Object[] args, Concat plan) {
+      int[] slots = plan.slots();
+      String[] literals = plan.literals();
+      boolean[] containerChecks = plan.canBeContainer();
+      StringBuilder out = new StringBuilder(plan.capacity());
+      for (int i = 0; i < slots.length; i++) {
+        out.append(literals[i]);
+        Object value = args[slots[i]];
+        if (value == null) {
           throw nullKeyException(expression, method, role);
         }
-        if (argument.getClass().isArray() || argument instanceof Collection<?> || argument instanceof Map<?, ?>) {
+        if (containerChecks[i] && ScalarCodec.isContainer(value)) {
           throw new IllegalStateException(
             role +
               " on " +
               method +
               " resolved to a container (" +
-              argument.getClass().getName() +
+              value.getClass().getName() +
               "); build an explicit String key in SpEL"
           );
         }
-        String text = prefix + argument;
-        if (text.isBlank()) {
-          throw blankKeyException(role, method);
-        }
-        return text;
+        out.append(value instanceof String text ? text : String.valueOf(value));
       }
-      Object value = slot >= 0 ? args[slot] : expression.getValue(context);
-      String text = stringifyKey(value, method, role);
-      return text == null || keyPrefix == null ? text : keyPrefix + text;
+      String text = out.append(literals[slots.length]).toString();
+      if (plan.prefixLength() == 0 ? text.isBlank() : isBlankFrom(text, plan.prefixLength())) {
+        throw blankKeyException(role, method);
+      }
+      return text;
+    }
+
+    private static boolean isBlankFrom(String text, int start) {
+      for (int i = start, length = text.length(); i < length; ) {
+        int codePoint = text.codePointAt(i);
+        if (!Character.isWhitespace(codePoint)) {
+          return false;
+        }
+        i += Character.charCount(codePoint);
+      }
+      return true;
     }
 
     /**
@@ -975,22 +995,20 @@ sealed interface CachePlan {
       throw nullKeyException(expression, method, role);
     }
 
+    /** Creates a constant key directly from a validated literal such as an exact warm pattern. */
+    static Key ofConstant(Method method, String role, String constant) {
+      return new Key(method, role, constant, null, null, null, -1, CompiledExpression.ABSENT);
+    }
+
+    /** Creates a zero-SpEL key backed by a compiled {@link KeyTemplate}. */
+    static Key ofTemplate(Method method, String role, KeyTemplate template) {
+      return new Key(method, role, null, template, null, null, -1, CompiledExpression.ABSENT);
+    }
+
     /**
      * Resolves one declaration's key or prefix shape, folding a context-free expression to its
-     * constant, a bare argument reference to its slot, or {@code 'prefix:' + #arg} to a prefixed
-     * slot, optionally prepending a literal {@code keyPrefix} to every non-{@code null} resolved
-     * key (the {@code @ZetaInvalidate(keyPrefix = ...)} form).
-     *
-     * <p>A missing expression is a declaration error rather than an empty string: the annotation
-     * layer already makes the attribute mandatory, so reaching here without one means a composed
-     * annotation blanked it, and folding that to a shared empty key would let two methods collide.
-     *
-     * @param method    the method the declaration belongs to
-     * @param compiled  the compiled expression
-     * @param bindings  the method's parameter bindings, consulted for the direct-slot form
-     * @param role      diagnostic label ({@code "cache key"} or {@code "cache prefix"})
-     * @param keyPrefix a non-blank literal prefix to prepend, or {@code null}/blank for none
-     * @return the resolved key shape
+     * constant, a bare argument reference to its slot, or a proven string-concat {@code OpPlus}
+     * chain to a zero-SpEL formatter, optionally prepending a literal {@code keyPrefix}.
      */
     static Key of(
       Method method,
@@ -1010,14 +1028,13 @@ sealed interface CachePlan {
       }
       int directSlot = compiled.directArgumentSlot(method, bindings);
       if (directSlot >= 0) {
-        return new Key(method, role, null, null, literalPrefix, directSlot, compiled);
+        return new Key(method, role, null, null, null, literalPrefix, directSlot, compiled);
       }
-      CompiledExpression.PrefixedSlot prefixed = compiled.prefixedArgumentSlot(method, bindings);
-      if (prefixed != null) {
-        String mergedPrefix = literalPrefix == null ? prefixed.prefix() : literalPrefix + prefixed.prefix();
-        return new Key(method, role, null, mergedPrefix, null, prefixed.slot(), compiled);
+      CompiledExpression.ConcatTemplate concat = compiled.concatTemplate(method, bindings);
+      if (concat != null) {
+        return new Key(method, role, null, null, Concat.of(concat, literalPrefix), null, -1, compiled);
       }
-      return new Key(method, role, null, null, literalPrefix, -1, compiled);
+      return new Key(method, role, null, null, null, literalPrefix, -1, compiled);
     }
 
     /** Folds a context-free expression to the one key it produces. */
@@ -1036,7 +1053,7 @@ sealed interface CachePlan {
         throw nullKeyException(compiled, method, role);
       }
       String prefixed = keyPrefix == null ? folded : keyPrefix + folded;
-      return new Key(method, role, prefixed, null, null, -1, CompiledExpression.ABSENT);
+      return new Key(method, role, prefixed, null, null, null, -1, CompiledExpression.ABSENT);
     }
   }
 

@@ -26,9 +26,11 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
@@ -53,7 +55,7 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
   @Override
   public void pattern(String pattern, Consumer<KeyRegistration> spec) {
     Objects.requireNonNull(spec, "spec");
-    Registration registration = new Registration(KeyPattern.parse(pattern));
+    Registration registration = new Registration(KeyPattern.parseTemplate(pattern));
     try {
       spec.accept(registration);
     } finally {
@@ -77,6 +79,7 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
   private final class Registration implements KeyRegistration {
 
     private final KeyPattern pattern;
+    private final KeyPattern.ParsedTemplate parsed;
     private long softTtlMs;
     private long hardTtlMs;
     private boolean sealed;
@@ -85,8 +88,9 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
     private @Nullable CacheLoader<Object> loader;
     private @Nullable BatchCacheLoader<Object> batchLoader;
 
-    private Registration(KeyPattern pattern) {
-      this.pattern = pattern;
+    private Registration(KeyPattern.ParsedTemplate parsed) {
+      this.parsed = parsed;
+      this.pattern = parsed.pattern();
     }
 
     @Override
@@ -309,6 +313,109 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
       return this;
     }
 
+    @Override
+    @SuppressWarnings("unchecked")
+    public <A> KeyRegistration templateLoader(Class<A> type, Function<A, ? extends @Nullable Object> loader) {
+      assertOpen();
+      requireLoaderUnset();
+      Objects.requireNonNull(type, "type");
+      Objects.requireNonNull(loader, "loader");
+      KeyTemplate template = compileTemplate(new Class<?>[] { type });
+      this.loader = key -> {
+        Object[] args = template.decode(key);
+        return args == null ? null : loader.apply((A) args[0]);
+      };
+      return this;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public <A, B> KeyRegistration templateLoader(
+      Class<A> firstType,
+      Class<B> secondType,
+      BiFunction<A, B, ? extends @Nullable Object> loader
+    ) {
+      assertOpen();
+      requireLoaderUnset();
+      Objects.requireNonNull(firstType, "firstType");
+      Objects.requireNonNull(secondType, "secondType");
+      Objects.requireNonNull(loader, "loader");
+      KeyTemplate template = compileTemplate(new Class<?>[] { firstType, secondType });
+      this.loader = key -> {
+        Object[] args = template.decode(key);
+        return args == null ? null : loader.apply((A) args[0], (B) args[1]);
+      };
+      return this;
+    }
+
+    @Override
+    public KeyRegistration templateLoader(
+      List<Class<?>> slotTypes,
+      Function<Object[], ? extends @Nullable Object> loader
+    ) {
+      assertOpen();
+      requireLoaderUnset();
+      List<Class<?>> types = List.copyOf(Objects.requireNonNull(slotTypes, "slotTypes"));
+      Objects.requireNonNull(loader, "loader");
+      KeyTemplate template = compileTemplate(types.toArray(Class<?>[]::new));
+      this.loader = key -> {
+        Object[] args = template.decode(key);
+        return args == null ? null : loader.apply(args);
+      };
+      return this;
+    }
+
+    @Override
+    public KeyRegistration decodedLoader(
+      KeyDecoder decoder,
+      Function<@Nullable Object[], ? extends @Nullable Object> loader
+    ) {
+      assertOpen();
+      requireLoaderUnset();
+      Objects.requireNonNull(decoder, "decoder");
+      Objects.requireNonNull(loader, "loader");
+      if (pattern.isExact()) {
+        throw new IllegalStateException(
+          "pattern '" + displayPattern() + "' is an exact key; use loader(...) instead of decodedLoader(...)"
+        );
+      }
+      this.loader = key -> {
+        @Nullable
+        Object[] args = decoder.decode(key);
+        return args == null ? null : loader.apply(args);
+      };
+      return this;
+    }
+
+    private KeyTemplate compileTemplate(Class<?>[] slotTypes) {
+      if (pattern.isExact()) {
+        throw new IllegalStateException(
+          "pattern '" + displayPattern() + "' is an exact key; use loader(...) instead of templateLoader(...)"
+        );
+      }
+      if (pattern.isPrefix()) {
+        if (slotTypes.length != 1) {
+          throw new IllegalStateException(
+            "pattern '" + displayPattern() + "' expects 1 slot type, got " + slotTypes.length
+          );
+        }
+        String[] literals = parsed.literals().length == 2 ? parsed.literals() : new String[] { pattern.literal(), "" };
+        return KeyTemplate.compile(pattern, literals, slotTypes);
+      }
+      if (slotTypes.length != pattern.slotCount()) {
+        throw new IllegalStateException(
+          "pattern '" +
+            displayPattern() +
+            "' declares " +
+            pattern.slotCount() +
+            " slots, but templateLoader received " +
+            slotTypes.length +
+            " types"
+        );
+      }
+      return KeyTemplate.compile(pattern, parsed.literals(), slotTypes);
+    }
+
     private void requireLoaderUnset() {
       if (this.loader != null) {
         throw new IllegalStateException("pattern '" + displayPattern() + "' loader is already set");
@@ -323,11 +430,14 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
 
     private void requirePrefixForSuffix(String method, String alternative) {
       if (!pattern.isPrefix()) {
+        String hint = pattern.isTemplate() ? "templateLoader" : alternative;
         throw new IllegalStateException(
           "pattern '" +
             displayPattern() +
-            "' is an exact key, not a prefix pattern; use " +
-            alternative +
+            "' is " +
+            (pattern.isTemplate() ? "a template pattern" : "an exact key") +
+            ", not a prefix pattern; use " +
+            hint +
             "(...) instead of " +
             method +
             "(...)"

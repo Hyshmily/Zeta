@@ -605,7 +605,7 @@ class AnnotationExtensionsTest {
   static Stream<Arguments> rejectedTargets() {
     return Stream.of(
       Arguments.of(new PreBodyResultConditionInvalidator(), new String[] { "cannot use #result" }),
-      Arguments.of(new KeylessCacheService(), new String[] { "no key expression" }),
+      Arguments.of(new KeylessCacheService(), new String[] { "neither key nor pattern" }),
       Arguments.of(new BlankConstantKeyService(), new String[] { "blank string" }),
       Arguments.of(new KeysAndPrefixInvalidator(), new String[] { "mutually exclusive" }),
       Arguments.of(new CachedAndPutService(), new String[] { "mutually exclusive" }),

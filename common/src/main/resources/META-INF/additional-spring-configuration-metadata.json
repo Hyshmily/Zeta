@@ -109,7 +109,7 @@
     },
     {
       "name": "zeta.warm.overrides",
-      "description": "Operator trigger overrides keyed by key pattern ('users:*' or an exact key). Overrides only prewarm/keep-warm triggers, never TTLs or loaders."
+      "description": "Operator trigger overrides keyed by key pattern ('users:*', a composite template such as 'catalog:{0}:{1}', or an exact key). Overrides only prewarm/keep-warm triggers, never TTLs or loaders."
     },
     {
       "name": "zeta.circuit-breaker.enabled",

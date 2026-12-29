@@ -31,23 +31,23 @@ import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Tests Zeta 2.0 annotation contracts: {@link WarmTrigger}, auto-derived patterns, quoted prefix rejection, repeatable {@link ZetaPut}, and {@link ZetaInvalidate#immediate()}. */
+/** Tests Zeta 2.0 annotation contracts: {@link WarmTrigger}, explicit {@code pattern} requirement, quoted prefix rejection, repeatable {@link ZetaPut}, and {@link ZetaInvalidate#immediate()}. */
 @ZetaUnitTest
 class AnnotationZetaV2Test {
 
   static class WarmService {
 
-    @ZetaCached(key = "#id", keyPrefix = "auto:", prewarm = WarmTrigger.LOCAL, keepWarm = WarmTrigger.OFF)
+    @ZetaCached(pattern = "auto:{id}", prewarm = WarmTrigger.LOCAL, keepWarm = WarmTrigger.OFF)
     public String loadAuto(String id) {
       return "v:" + id;
     }
 
-    @ZetaCached(key = "'singleton'", prewarm = WarmTrigger.CLUSTER)
+    @ZetaCached(pattern = "singleton", prewarm = WarmTrigger.CLUSTER)
     public String loadSingleton() {
       return "one";
     }
 
-    @ZetaCached(key = "#id", keyPrefix = "inh:", prewarm = WarmTrigger.INHERIT, keepWarm = WarmTrigger.INHERIT)
+    @ZetaCached(pattern = "inh:{id}", prewarm = WarmTrigger.INHERIT, keepWarm = WarmTrigger.INHERIT)
     public String loadInherit(String id) {
       return "i:" + id;
     }
@@ -83,8 +83,16 @@ class AnnotationZetaV2Test {
     }
   }
 
+  static class TriggerWithoutPatternService {
+
+    @ZetaCached(key = "'orphan:' + #id", prewarm = WarmTrigger.LOCAL)
+    public String broken(String id) {
+      return id;
+    }
+  }
+
   @Test
-  void autoDerivesPatternsAndDistinguishesOffFromInherit() {
+  void explicitPatternsBindDeclaredTriggersAndDistinguishOffFromInherit() {
     try (
       ZetaFixture fixture = ZetaFixture.builder()
         .freezePolicies(false)
@@ -110,6 +118,15 @@ class AnnotationZetaV2Test {
       assertThat(policies.resolve("singleton").prewarm()).isEqualTo(HeatTrigger.CLUSTER);
       assertThat(policies.resolve("inh:9").prewarm()).isEqualTo(HeatTrigger.ANY);
       assertThat(policies.resolve("inh:9").keepWarm()).isEqualTo(HeatTrigger.ANY);
+    }
+  }
+
+  @Test
+  void triggerWithoutPatternFailsFastAtPlanResolution() {
+    try (AnnotationHarness harness = AnnotationHarness.create()) {
+      assertThatThrownBy(() -> harness.proxy(new TriggerWithoutPatternService()))
+        .hasRootCauseInstanceOf(IllegalStateException.class)
+        .hasStackTraceContaining("without pattern");
     }
   }
 

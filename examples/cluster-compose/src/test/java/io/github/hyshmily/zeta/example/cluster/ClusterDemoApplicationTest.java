@@ -20,6 +20,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -31,6 +32,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
+@AutoConfigureObservability
 @SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "zeta.cluster.enabled=false")
 class ClusterDemoApplicationTest {
 
@@ -172,5 +174,66 @@ class ClusterDemoApplicationTest {
     assertThat(actuator.getBody().get("appName")).isEqualTo("demo-cluster");
     assertThat(liveness.getStatusCode()).isEqualTo(HttpStatus.OK);
     assertThat(readiness.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+    ResponseEntity<String> prometheus = rest.getForEntity("/actuator/prometheus", String.class);
+    assertThat(prometheus.getStatusCode()).isEqualTo(HttpStatus.OK);
+    assertThat(prometheus.getBody()).contains("zeta_");
+  }
+
+  @Test
+  void compositeTemplateAndDecoderRoutesWireAndCacheCleanly() {
+    ParameterizedTypeReference<List<CompositeDemo.Product>> productList = new ParameterizedTypeReference<>() {};
+    ResponseEntity<List<CompositeDemo.Product>> firstPage = rest.exchange(
+      "/catalog?categoryId=7&page=2",
+      HttpMethod.GET,
+      null,
+      productList
+    );
+    ResponseEntity<List<CompositeDemo.Product>> secondPage = rest.exchange(
+      "/catalog?categoryId=7&page=2",
+      HttpMethod.GET,
+      null,
+      productList
+    );
+    assertThat(firstPage.getStatusCode()).isEqualTo(HttpStatus.OK);
+    assertThat(secondPage.getBody()).isEqualTo(firstPage.getBody());
+    CompositeDemo.CompositePeek catalogPeek = rest.getForObject(
+      "/catalog/peek?categoryId=7&page=2",
+      CompositeDemo.CompositePeek.class
+    );
+    assertThat(catalogPeek).isNotNull();
+    assertThat(catalogPeek.key()).isEqualTo("catalog:7:2");
+    assertThat(catalogPeek.resident()).isTrue();
+    assertThat(catalogPeek.keyOriginLoads()).isEqualTo(1L);
+
+    KeyPolicyView catalogPolicy = zeta.warm().resolve("catalog:7:2");
+    assertThat(catalogPolicy.matchedPattern()).isEqualTo("catalog:{0}:{1}");
+    assertThat(catalogPolicy.hasLoader()).isTrue();
+    assertThat(catalogPolicy.prewarm()).isEqualTo(HeatTrigger.CLUSTER);
+    assertThat(catalogPolicy.keepWarm()).isEqualTo(HeatTrigger.ANY);
+    assertThat(catalogPolicy.ttl()).isEqualTo(Ttl.of(Duration.ofSeconds(8), Duration.ofSeconds(3)));
+
+    CompositeDemo.TenantItem tenantItem = rest.getForObject(
+      "/tenants?tenantId=org:acme&region=EU&itemId=42",
+      CompositeDemo.TenantItem.class
+    );
+    assertThat(tenantItem).isNotNull();
+    assertThat(tenantItem.tenantId()).isEqualTo("org:acme");
+    assertThat(tenantItem.region()).isEqualTo(CompositeDemo.Region.EU);
+    assertThat(tenantItem.itemId()).isEqualTo(42L);
+    KeyPolicyView tenantPolicy = zeta.warm().resolve("tenants:org:acme:EU:42");
+    assertThat(tenantPolicy.matchedPattern()).isEqualTo("tenants:{0}:{1}:{2}");
+    assertThat(tenantPolicy.hasLoader()).isTrue();
+
+    CompositeDemo.Order order = rest.getForObject("/orders?tenant=acme&orderId=ord-1", CompositeDemo.Order.class);
+    assertThat(order).isNotNull();
+    assertThat(order.tenant()).isEqualTo("acme");
+    assertThat(order.orderId()).isEqualTo("ord-1");
+    CompositeDemo.OrderKeyDecoder decoder = context.getBean(CompositeDemo.OrderKeyDecoder.class);
+    assertThat(decoder.decode("orders:org:acme:ord-1")).containsExactly("org:acme", "ord-1");
+    assertThat(decoder.decode("orders:bad")).isNull();
+    KeyPolicyView orderPolicy = zeta.warm().resolve("orders:acme:ord-1");
+    assertThat(orderPolicy.matchedPattern()).isEqualTo("orders:{0}:{1}");
+    assertThat(orderPolicy.hasLoader()).isTrue();
   }
 }

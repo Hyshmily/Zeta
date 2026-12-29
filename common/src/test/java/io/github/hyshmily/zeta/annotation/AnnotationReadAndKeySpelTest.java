@@ -131,7 +131,7 @@ class AnnotationReadAndKeySpelTest {
 
     final AtomicInteger calls = new AtomicInteger();
 
-    @ZetaCached(key = "#p0", keyPrefix = "users:", pattern = "users:*")
+    @ZetaCached(key = "#p0", keyPrefix = "users:")
     public String load(String id) {
       calls.incrementAndGet();
       return "real-" + id;
@@ -139,7 +139,7 @@ class AnnotationReadAndKeySpelTest {
   }
 
   @Test
-  void keyPrefixBuildsFamilyKeyWithoutSpelAndStillSatisfiesPattern() {
+  void keyPrefixBuildsFamilyKeyWithoutSpel() {
     PrefixedReader target = new PrefixedReader();
     PrefixedReader service = proxy(target);
     miss();

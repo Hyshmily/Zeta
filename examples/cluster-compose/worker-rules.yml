@@ -20,11 +20,29 @@ zeta:
       hot-qps: 20
       cool-qps: 5
       cool-for: 10s
-    # Explicit prefix rule for `items:*` keys (priority 10) exercised by the demo workload.
-    # 针对演示流量中 `items:*` 前缀 key 的显式检测规则（优先级 10）。
+    # Explicit prefix rules (priority 10) for each demo key family so Worker /actuator/zeta shows per-rule stats.
+    # 针对各演示 key 前缀的显式检测规则（优先级 10），便于 Worker /actuator/zeta 展示按规则维度的统计信息。
     rules:
       - id: items-prefix
         match: "items:*"
+        priority: 10
+        hot-qps: 20
+        cool-qps: 5
+        cool-for: 10s
+      - id: catalog-prefix
+        match: "catalog:*"
+        priority: 10
+        hot-qps: 20
+        cool-qps: 5
+        cool-for: 10s
+      - id: tenants-prefix
+        match: "tenants:*"
+        priority: 10
+        hot-qps: 20
+        cool-qps: 5
+        cool-for: 10s
+      - id: orders-prefix
+        match: "orders:*"
         priority: 10
         hot-qps: 20
         cool-qps: 5

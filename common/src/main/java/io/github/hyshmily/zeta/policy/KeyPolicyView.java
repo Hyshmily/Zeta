@@ -21,7 +21,7 @@ import org.jspecify.annotations.Nullable;
 /**
  * Loader-free read-only projection of a key's effective policy.
  *
- * @param matchedPattern the raw matched pattern (e.g. {@code "users:*"}), or {@code null} for the global default
+ * @param matchedPattern the canonical matched pattern (e.g. {@code "users:*"} or {@code "catalog:{0}:{1}"}), or {@code null} for the global default
  * @param ttl            the resolved pattern TTL baseline
  * @param prewarm        the effective prewarm trigger
  * @param keepWarm       the effective keep-warm trigger

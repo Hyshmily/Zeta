@@ -1025,15 +1025,21 @@ receiver with no proxy behind it — a custom `MethodInvocation` without `getPro
 the refresh itself. Owner: `ZetaCacheInterceptor.resolveProxyPlan`,
 `ZetaCacheInterceptor.invokeBypassingCache`.
 
-**An implicit default key, and auto-reversing an arbitrary SpEL key.** An omitted `key` is refused
-because one method could otherwise serve another's value and fail as a `ClassCastException`; `key`
-stays mandatory. Auto-reversal is bounded to the key shapes `AnnotatedWarmLoader` can rebuild
-losslessly: a 0-argument method with an exact pattern key equal to the pattern text, or a
-1-scalar-parameter method whose key is the prefix literal followed only by that argument
-(`@ZetaCached(pattern = ...)`). A general SpEL key such as `#req.userId` cannot be inverted to a
-`UserRequest` parameter, so it is refused at startup and the loader is declared through
-`ZetaKeyPolicyConfigurer` receiving the business key verbatim. Owner: `CachePlan.Key`,
-`AnnotatedWarmLoader`, `ZetaKeyPolicyConfigurer`.
+**An implicit default key, SpEL `pattern` auto-derivation, and auto-reversing an arbitrary SpEL key.**
+_Partially reversed (multi-parameter templates and `KeyDecoder` added; SpEL auto-derivation removed)._
+Previously, auto-reversal was bounded to 0-argument exact keys or 1-scalar-parameter prefix keys
+validated via `AnnotatedWarmLoader.probeValues` / `PlanResolver.requireInvertibleKey`, and omitting
+`pattern` with a non-`INHERIT` trigger auto-derived it from invertible SpEL keys. That shape could
+not auto-warm multi-parameter methods such as `CatalogService.listProducts(Long categoryId, int page)`,
+could not prove delimiter unambiguity (`LocalTime` with `:`, negatives with `-`, multi-`String`
+slots), and let swapped same-type SpEL args survive identical probes. `@ZetaCached` now unifies
+around structured flat-key `TEMPLATE` patterns (`catalog:{categoryId}:{page}`) proven unambiguous
+at startup by Meet-in-the-Middle anchor characters in `KeyTemplate`, with an explicit `KeyDecoder`
+escape hatch for ambiguous or multi-`String` keys; omitting `key` when `pattern` is absent remains
+refused, and an arbitrary SpEL `key` (such as `#req.userId`) is still refused for auto-reversal
+unless paired with an explicit `KeyDecoder` (or bound verbatim via `ZetaKeyPolicyConfigurer`). SpEL
+`pattern` auto-derivation is withdrawn so warming is always declared explicitly. Owner:
+`CachePlan.Key`, `KeyTemplate`, `KeyDecoder`, `AnnotatedWarmLoader`, `ZetaKeyPolicyConfigurer`.
 
 **Swallowing an after-the-body invalidation failure by phase alone.** _Ruled out._ The rule was that
 the body already committed, so no removal failure could reach the caller. It also turned a

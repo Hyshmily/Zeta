@@ -70,7 +70,7 @@ class ZetaCachedAsyncTest {
 
   static class InvalidStageWarmService {
 
-    @ZetaCached(key = "'u:' + #id", pattern = "u:*")
+    @ZetaCached(pattern = "u:{id}")
     public CompletionStage<String> load(String id) {
       return CompletableFuture.completedFuture(id);
     }
@@ -78,7 +78,7 @@ class ZetaCachedAsyncTest {
 
   static class InvalidMonoWarmService {
 
-    @ZetaCached(key = "'m:' + #id", pattern = "m:*")
+    @ZetaCached(pattern = "m:{id}")
     public Mono<String> load(String id) {
       return Mono.just(id);
     }

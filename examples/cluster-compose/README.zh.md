@@ -5,9 +5,11 @@
 通过 Docker Compose 在本地启动两个 App 实例（`app-1` 监听 `:8081`，`app-2` 监听 `:8082`）与两个 Zeta Worker（`worker-1`、`worker-2`）。
 借助较低的 Worker 阈值（`hot-qps: 20`、`cool-qps: 5`、`cool-for: 10s`），数秒内即可完整演示
 `HOT -> 对等节点预热 -> Keep-Warm -> 跨节点失效 -> COOL`。
-App 侧同时演示模式级 TTL 继承（`ZetaKeyPolicyConfigurer`）、编程式批量读取 `zeta.getAll`（`GET /items?ids=a,b`）、
-`HeatListener`、`SyncListener`、`ZetaErrorListener`、共享流鉴权令牌（`zeta.transport.auth-tokens`）、
-存活/就绪探针以及加固的非 root 分层镜像。
+App 侧同时演示统一多参数 `@ZetaCached` 模板（`catalog:{categoryId}:{page}`）、中间汇合解码
+（`tenants:{tenantId}:{region}:{itemId}`，支持 `org:acme` 等内嵌冒号）、显式 Spring 托管 `KeyDecoder`
+（`orders:{tenant}:{orderId}`）、模式级 TTL 继承（`ZetaKeyPolicyConfigurer`）、编程式批量读取 `zeta.getAll`
+（`GET /items?ids=a,b`）、`HeatListener`、`SyncListener`、`ZetaErrorListener`、共享流鉴权令牌
+（`zeta.transport.auth-tokens`）、存活/就绪探针、Prometheus 指标（`/actuator/prometheus`）以及加固的非 root 分层镜像。
 
 实时 QPS 与跨节点命中率曲线见[仓库首页 README](../../README.zh.md)。
 
@@ -64,17 +66,36 @@ curl -s "http://127.0.0.1:8081/items?ids=a,b"
 ## 预期输出
 
 ```text
-[1/5] Waiting for app-1 and app-2 health plus 2 connected Workers...
-      app-2 before burst (hot-1700000000): resident=False originLoads=0
-[2/5] Bursting GET http://127.0.0.1:8081/items/hot-1700000000 until Worker broadcasts HOT...
-      app-1 clusterHot=True keepWarmArmed=True originLoads=1
-      app-2 clusterHot=True resident=True keepWarmArmed=False originLoads=1
-[3/5] Reading prewarmed item on app-2 (expecting L1 hit with zero extra origin load)...
-      app-2 item={'id': 'hot-1700000000', 'name': 'Item hot-1700000000'} originLoads=1 cacheHits=1 keepWarmArmed=True
-[4/5] Updating item on app-1 and verifying cross-node invalidation on app-2...
-      app-1 wrote {'id': 'hot-1700000000', 'name': 'Updated by app-1'}; app-2 peek confirmed resident=False
-[5/5] Waiting for COOL broadcast (cool-for=10s)...
-      PASS: both app-1 and app-2 returned to clusterHot=False
+[0/3] Waiting for app-1 and app-2 health plus 2 connected Workers...
+[composite 1/5] Confirming all 3 composite keys are cold on app-2...
+                catalog-template: key=catalog:1700000000:2 resident=False clusterHot=False
+                tenant-meet-in-middle: key=tenants:org:acme:EU:1700000000 resident=False clusterHot=False
+                order-key-decoder: key=orders:org:acme:ord-1700000000 resident=False clusterHot=False
+[composite 2/5] Bursting app-1 for all 3 composite keys until Worker promotes HOT & app-2 prewarms...
+                catalog-template: HOT + app-2 auto-prewarmed (key=catalog:1700000000:2 loads=1 gen=1)
+                tenant-meet-in-middle: HOT + app-2 auto-prewarmed (key=tenants:org:acme:EU:1700000000 loads=1 gen=1)
+                order-key-decoder: HOT + app-2 auto-prewarmed (key=orders:org:acme:ord-1700000000 loads=1 gen=1)
+[composite 3/5] Reading each prewarmed key once on app-2 (expecting L1 hit with 0 extra origin load)...
+                catalog-template: L1 HIT ok loads=1 gen=1 keepWarmArmed=True
+                tenant-meet-in-middle: L1 HIT ok loads=1 gen=1 keepWarmArmed=True
+                order-key-decoder: L1 HIT ok loads=1 gen=1 keepWarmArmed=True
+[composite 4/5] Keeping keys HOT via app-1 only; proving 2 keepWarm cycles on app-2 (1 L1-hit read per cycle for local-read gate)...
+                catalog-template: cycle #1 refreshed (loads 1 -> 2, gen=2); gate L1-hit OK
+                tenant-meet-in-middle: cycle #1 refreshed (loads 1 -> 2, gen=2); gate L1-hit OK
+                order-key-decoder: cycle #1 refreshed (loads 1 -> 2, gen=2); gate L1-hit OK
+                catalog-template: cycle #2 refreshed (loads 1 -> 3, gen=3, clusterHot=True)
+                tenant-meet-in-middle: cycle #2 refreshed (loads 1 -> 3, gen=3, clusterHot=True)
+                order-key-decoder: cycle #2 refreshed (loads 1 -> 3, gen=3, clusterHot=True)
+[composite 5/5] Stopping app-1 traffic; waiting for COOL and asserting 0 post-COOL keepWarm loads...
+                all COOL & disarmed; baseline loads={'catalog-template': 3, 'tenant-meet-in-middle': 3, 'order-key-decoder': 3}; waiting 12s (> hardTtl 8s + softTtl 3s)...
+                catalog-template: post-COOL OK (loads=3, resident=False)
+                tenant-meet-in-middle: post-COOL OK (loads=3, resident=False)
+                order-key-decoder: post-COOL OK (loads=3, resident=False)
+[items] Bursting GET http://127.0.0.1:8081/items/hot-1700000000 until HOT, prewarm, PUT invalidation, and COOL...
+        prewarm+hit OK item={'id': 'hot-1700000000', 'name': 'Item hot-1700000000'} originLoads=1 cacheHits=10
+        cross-node PUT invalidation OK (app-2 resident=False)
+        items COOL OK
+PASS: composite (template, Meet-in-the-Middle, KeyDecoder) and items lifecycles verified end-to-end
 ```
 
 ## 测试

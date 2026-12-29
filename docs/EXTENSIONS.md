@@ -6,16 +6,17 @@ Extension points for observing heat leases and sync outcomes, replacing default 
 
 ## 1. Extension Point Overview
 
-| Extension Point                         | Bean Cardinality & Order                  | Execution Thread                                                                        | Typical Use Case                                                                 |
-| --------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `HeatListener`                          | Multi-bean (`@Order`)                     | Ordered decision dispatcher; passive ends on Caffeine maintenance executor              | Metrics, audit trails, business heat state tracking                              |
-| `SyncListener`                          | Multi-bean (`@Order`)                     | Ordered dispatcher (non-load hooks); `zetaPeerRefreshExecutor` (peer `REFRESH` results) | Sync latency/degradation auditing and alerting                                   |
-| `ZetaErrorListener`                     | Multi-bean (`@Order`)                     | Failing task's thread (defaults to `WARN` log if no bean registered)                    | Routing uncaught executor/scheduler/refresher exceptions to metrics or telemetry |
-| `HeatPolicy`                            | Single bean (`@ConditionalOnMissingBean`) | Ordered per-key decision dispatcher                                                     | Custom prewarm, immediate `renew()`, and keep-warm gating on `HOT` / `COOL`      |
-| `SyncPolicy`                            | Single bean (`@ConditionalOnMissingBean`) | Ordered dispatcher (`admit`); `zetaPeerRefreshExecutor` (`settle`)                      | Filtering, downgrading, or masking peer `REFRESH` / `INVALIDATE` / clear events  |
-| `ZetaCacheCustomizer`                   | Multi-bean (`@Order`)                     | Context startup (before `zeta.cache.max-size` fallback)                                 | Weight-based eviction (`maximumWeight`), removal listeners, custom ticker/pool   |
-| `WorkerDiscovery`                       | Single bean (`@ConditionalOnMissingBean`) | Transport scheduler / push callback thread                                              | Native Nacos, Consul, or Kubernetes EndpointSlice discovery without Spring Cloud |
-| `ZetaTestClock` / `ZetaWorkerContainer` | Test helper (not Spring beans)            | Caller test thread                                                                      | Deterministic virtual-time unit tests & Testcontainers Worker integration tests  |
+| Extension Point                         | Bean Cardinality & Order                  | Execution Thread                                                                        | Typical Use Case                                                                                                                           |
+| --------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `HeatListener`                          | Multi-bean (`@Order`)                     | Ordered decision dispatcher; passive ends on Caffeine maintenance executor              | Metrics, audit trails, business heat state tracking                                                                                        |
+| `SyncListener`                          | Multi-bean (`@Order`)                     | Ordered dispatcher (non-load hooks); `zetaPeerRefreshExecutor` (peer `REFRESH` results) | Sync latency/degradation auditing and alerting                                                                                             |
+| `ZetaErrorListener`                     | Multi-bean (`@Order`)                     | Failing task's thread (defaults to `WARN` log if no bean registered)                    | Routing uncaught executor/scheduler/refresher exceptions to metrics or telemetry                                                           |
+| `HeatPolicy`                            | Single bean (`@ConditionalOnMissingBean`) | Ordered per-key decision dispatcher                                                     | Custom prewarm, immediate `renew()`, and keep-warm gating on `HOT` / `COOL`                                                                |
+| `SyncPolicy`                            | Single bean (`@ConditionalOnMissingBean`) | Ordered dispatcher (`admit`); `zetaPeerRefreshExecutor` (`settle`)                      | Filtering, downgrading, or masking peer `REFRESH` / `INVALIDATE` / clear events                                                            |
+| `ZetaCacheCustomizer`                   | Multi-bean (`@Order`)                     | Context startup (before `zeta.cache.max-size` fallback)                                 | Weight-based eviction (`maximumWeight`), removal listeners, custom ticker/pool                                                             |
+| `WorkerDiscovery`                       | Single bean (`@ConditionalOnMissingBean`) | Transport scheduler / push callback thread                                              | Native Nacos, Consul, or Kubernetes EndpointSlice discovery without Spring Cloud                                                           |
+| `KeyDecoder`                            | Optional bean (or concrete no-arg ctor)   | Background warm / reload thread                                                         | Custom reverse decoding for multi-parameter `@ZetaCached` / `KeyPolicyRegistry` templates (see [API §5](API.md#5-declarative-annotations)) |
+| `ZetaTestClock` / `ZetaWorkerContainer` | Test helper (not Spring beans)            | Caller test thread                                                                      | Deterministic virtual-time unit tests & Testcontainers Worker integration tests                                                            |
 
 ---
 
@@ -296,7 +297,7 @@ For full Nacos / Consul / Eureka setup, Spring Cloud `discovery://`, and custom 
 @TestConfiguration
 static class TestClockConfig {
 
-  @Bean
+  @Bean(destroyMethod = "close")
   ZetaTestClock zetaTestClock() {
     return ZetaTestClock.fixed();
   }
@@ -307,7 +308,7 @@ static class TestClockConfig {
   }
 }
 
-// Inside the test (with @Autowired Zeta zeta and ZetaTestClock clock):
+// Inside the test (with @Autowired Zeta zeta and ZetaTestClock clock; standalone tests can use try-with-resources):
 zeta.put("items:1", "v1", PutPolicy.hardTtl(Duration.ofSeconds(30)));
 
 clock.advance(Duration.ofSeconds(31));

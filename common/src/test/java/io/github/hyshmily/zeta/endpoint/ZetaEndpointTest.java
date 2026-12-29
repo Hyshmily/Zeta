@@ -94,6 +94,9 @@ class ZetaEndpointTest {
     DefaultKeyPolicyRegistry.create(policyStore).pattern("users:*", rule ->
       rule.hardTtl(Duration.ofMinutes(1)).loader(k -> "v")
     );
+    DefaultKeyPolicyRegistry.create(policyStore).pattern("catalog:{categoryId}:{page}", rule ->
+      rule.hardTtl(Duration.ofMinutes(1)).loader(k -> "v")
+    );
     policyStore.validateAndFreeze();
     keepWarm = mock(KeepWarm.class);
     circuitBreakers = mock(CircuitBreakerRegistry.class);
@@ -164,7 +167,7 @@ class ZetaEndpointTest {
       .containsEntry("cacheHitRate", 0.5d)
       .containsEntry("topKSize", 2)
       .containsEntry("topKCount", 200L)
-      .containsEntry("policyRules", 1)
+      .containsEntry("policyRules", 2)
       .containsEntry("keepWarmArmed", 3)
       .containsEntry("circuitBreakerOpenShards", 1);
     List<Map<String, Object>> topKeys = (List<Map<String, Object>>) local.get("topKeys");
@@ -247,8 +250,24 @@ class ZetaEndpointTest {
     assertThat((Map<String, Object>) keyInfo.get("policy"))
       .containsEntry("matchedPattern", "users:*")
       .containsEntry("prewarm", "OFF")
+      .containsEntry("prewarmSource", "GLOBAL")
       .containsEntry("keepWarm", "OFF")
-      .containsEntry("hasLoader", true);
+      .containsEntry("keepWarmSource", "GLOBAL")
+      .containsEntry("hasLoader", true)
+      .containsEntry("hasBatchLoader", false)
+      .containsEntry("warmEnabled", true)
+      .containsEntry("shard", "users:");
+
+    assertThat((Map<String, Object>) fullEndpoint(KeyRedactor.of(true)).info("catalog:42:1").get("policy"))
+      .containsEntry("matchedPattern", "catalog:{0}:{1}")
+      .containsEntry("prewarm", "OFF")
+      .containsEntry("prewarmSource", "GLOBAL")
+      .containsEntry("keepWarm", "OFF")
+      .containsEntry("keepWarmSource", "GLOBAL")
+      .containsEntry("hasLoader", true)
+      .containsEntry("hasBatchLoader", false)
+      .containsEntry("warmEnabled", true)
+      .containsEntry("shard", "catalog:{0}:{1}");
   }
 
   @Test
