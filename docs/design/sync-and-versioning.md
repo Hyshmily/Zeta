@@ -351,9 +351,12 @@ carriers unpacked into per-key `INVALIDATE` / `REFRESH` events by `WireCodec.dec
 `WireCodec`, before a listener sees the message; self-ignore, clear-family and jitter requirements
 are predicates on that enum, so the listener, the dispatcher and the handler never re-compare a
 value. An unknown type, a non-positive version or a self-origin frame is dropped in the decoder and
-never enters the collision probe, the body decode or the ordered dispatcher. The origin instance is
-read once per delivery and shared by the self-filter and the node-id collision diagnostic. Owner:
-`SyncType`, `WireCodec`, `SyncReceiver`.
+never enters the collision probe, the body decode or the ordered dispatcher. When `selfInstance` is
+ASCII, `WireCodec.decodeSync` compares the raw origin bytes directly via
+`matchesAsciiNullableString` before allocating a `String`, avoiding per-echo `String` garbage on
+large-bucket `exclude = null` `TAG_BATCH` relays; otherwise the origin instance is read once per
+delivery and shared by the self-filter and the node-id collision diagnostic. Owner: `SyncType`,
+`WireCodec`, `ByteReader`, `SyncReceiver`.
 
 **The decision plane uses the same decoded-type shape, keeping `DecisionKind` pure domain.**
 `WorkerDecision(id, key, stamp)` carries one `DecisionStamp(version, nodeId, epoch, kind)`, where
@@ -686,10 +689,11 @@ set: a dropped batch is re-covered by the next write, periodic broadcast or hard
 decoder unpacks before any policy runs, so no policy could ever observe it — along with
 `wireCode()`, `fromWire(byte)`, `priority()`, `isControl()` and `needsJitter()`. A policy that
 switched over the enum therefore carried a dead branch, and four of its predicates described the
-transport, not the operation. `SyncType` now holds the four business operations with
-`isClear`/`isRefresh`; the byte, the batch carrier and the dispatcher/reducer rules moved into
-`WireCodec` (five internal wire constants), and `SyncType.priority()` is the one equal-version
-tie-break shared by the batch reducer and the publisher, so no enum leaks a wire or dispatcher API. `SyncEvent.withVersion`
+transport, not the operation. `SyncType` now holds the four business operations with `isClear`/`isRefresh`; the byte, the batch
+carrier and the dispatcher/reducer rules moved into `WireCodec` (six internal wire constants,
+`SYNC_WIRE_INVALIDATE`..`SYNC_WIRE_REFRESH_BATCH`, codes `1..6`), and `SyncType.priority()` is the
+one equal-version tie-break shared by the batch reducer and the publisher, so no enum leaks a wire
+or dispatcher API. `SyncEvent.withVersion`
 became package-private for the same reason: re-stamping is the plane's clock-drift repair, and a
 policy that re-stamped would have its answer applied at a version no peer ever published. Owner:
 `SyncType`, `SyncEvent`, `WireCodec`, `SyncReceiver`, `Batch`,
@@ -744,17 +748,17 @@ highest removal it covered. Those stamps are resolved independently, and a clock
 re-stamped lower on one of them: the covered INVALIDATE may end up **above** the value it arrived
 with. The value is then refused and the covered removal applied at its own stamp — in the
 pre-check branch, in `settleStaleValue`, and on all three synchronous degradation paths
-(`INVALIDATE_LOCAL`, a cold refusal, no loader). The comparison runs before the loader, not only on
-the stale branch: a drift-inverted value that reached the loader wrote L1 and fired
-`afterRefresh` exactly before the covered fallback deleted the entry it had just announced.
+(`SyncPolicy.Admission.INVALIDATE`, a cold refusal, no loader). The comparison runs before the
+loader, not only on the stale branch: a drift-inverted value that reached the loader wrote L1 and
+fired `afterRefresh` exactly before the covered fallback deleted the entry it had just announced.
 The failure this closes: `applyValue` compared only the value's stamp against the resident, found
 nothing stale, degraded the value to an eviction at the _value's_ version — below the resident — and
 returned, so the newer removal was never applied and the key served pre-invalidation data until its
 hard TTL. `degradeSlot` applies whatever covered stamp the released slot still owed before the slot
-disappears, and `collectMarks` maps each clear stamp to its effective value **before** taking the
-maximum: taking the raw maximum first published a stamp the local clock never accepted. Owner:
-`SyncContext.applyValue`, `settleStaleValue`, `degradeWithCovered`, `degradeSlot`,
-`collectMarks`.
+disappears, and `resolveClearStamps` maps each clear stamp to its effective value **before** taking
+the maximum: taking the raw maximum first published a stamp the local clock never accepted. Owner:
+`SyncContext.applyValue`, `settleStaleValue`, `rejectOrFoldValue`, `degradeToInvalidate`,
+`degradeSlot`, `resolveClearStamps`.
 
 **A clear is deduplicated against the one ledger every removal path writes.** `isClearAlreadyCovered`
 reads the full-clear stamp from `EntryLifecycle` and, for duplicates inside one batch, against the
@@ -780,6 +784,7 @@ before closing the dispatcher and `onFrame` returns on it, matching `WorkerListe
 this closes: frames in flight during shutdown still decoded, mutated the stamp clock, triggered a
 node-id collision heal, incremented `syncDispatchRejections` on a dispatcher that can only refuse,
 and ran `fallbackEvict` — a refused clear could even start an O(N) sweep on the shutdown thread.
+Owner: `SyncReceiver.destroy`, `SyncReceiver.onFrame`.
 
 ## Dedup lifecycle
 
@@ -1165,9 +1170,8 @@ so chunk order adds no ordering requirement. Owner: `BroadcastBuffer.submitSendC
 `BroadcastBuffer.submitSendChunk`.
 
 **The batch is the unit of work, and it is reduced before anything is applied.** The receive side
-does not preserve an origin's send order: the ordered dispatcher runs on
-the ordered dispatcher lanes (default 6) that deliver concurrently, and the publisher
-submits each message type independently, so even one origin's `[REFRESH v10, INVALIDATE v5]` can
+does not preserve an origin's send order: the ordered dispatcher runs on parallel scheduler lanes
+(default 6) that deliver concurrently, and the publisher submits each message type independently, so even one origin's `[REFRESH v10, INVALIDATE v5]` can
 reach the dispatcher with the INVALIDATE first. `KeyDispatcher` therefore hands a key's whole
 granted batch to `Batch.reduce`, and the handler keeps only its highest-version message: the
 final state of a key is decided by that one message, so every message it covers would be applied

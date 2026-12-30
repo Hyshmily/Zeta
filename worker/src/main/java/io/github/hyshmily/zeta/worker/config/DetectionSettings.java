@@ -18,7 +18,6 @@ package io.github.hyshmily.zeta.worker.config;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import java.time.Duration;
@@ -92,7 +91,6 @@ public record DetectionSettings(
   public static final long MAX_DECISION_AGE_MS = 30_000L;
 
   private static final String DEFAULT_RULE_ID = "defaults";
-  private static final String REGEX_PREFIX = "regex:";
   private static final long MIN_COOL_AFTER_MS = 1_000L;
 
   /**
@@ -154,6 +152,13 @@ public record DetectionSettings(
     mergeDefaults(base.getDefaults(), spec.getDefaults(), merged.getDefaults());
     merged.setRules(effectiveRules(base, spec));
     return of(merged, emitWarnings);
+  }
+
+  /** Returns a defensive copy of {@code source} defaults. */
+  static WorkerProperties.RuleDefaults copyDefaults(WorkerProperties.RuleDefaults source) {
+    WorkerProperties.RuleDefaults copy = new WorkerProperties.RuleDefaults();
+    mergeDefaults(source, null, copy);
+    return copy;
   }
 
   /** Returns a snapshot copy of the effective inline/inherited defaults for startup-baseline fallback. */
@@ -293,7 +298,7 @@ public record DetectionSettings(
       throw new IllegalArgumentException("rule payload must not be empty");
     }
     WorkerProperties.RuleSpec spec = new WorkerProperties.RuleSpec();
-    spec.setMode(RuleMode.SHADOW);
+    spec.setMode(HotKeyRule.Mode.SHADOW);
     for (Map.Entry<String, Object> entry : payload.entrySet()) {
       String key = entry.getKey();
       Object value = entry.getValue();
@@ -311,7 +316,7 @@ public record DetectionSettings(
         case "cool-qps", "coolQps" -> spec.setCoolQps(value == null ? null : requireInt(key, value));
         case "cool-for", "coolFor" -> spec.setCoolFor(value == null ? null : requireDuration(key, value));
         case "cool-after", "coolAfter" -> spec.setCoolAfter(value == null ? null : requireDuration(key, value));
-        case "mode" -> spec.setMode(value == null ? RuleMode.SHADOW : requireRuleMode(value));
+        case "mode" -> spec.setMode(value == null ? HotKeyRule.Mode.SHADOW : requireRuleMode(value));
         default -> throw new IllegalArgumentException("unknown rule field '" + key + "'");
       }
     }
@@ -326,17 +331,11 @@ public record DetectionSettings(
   }
 
   private static int requireInt(String field, Object value) {
-    if (value instanceof Integer i) {
-      return i;
+    if (value instanceof Byte || value instanceof Short || value instanceof Integer) {
+      return ((Number) value).intValue();
     }
     if (value instanceof Long l && l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
       return l.intValue();
-    }
-    if (value instanceof Short s) {
-      return s.intValue();
-    }
-    if (value instanceof Byte b) {
-      return b.intValue();
     }
     throw new IllegalArgumentException("rule '" + field + "' must be an integer");
   }
@@ -365,13 +364,13 @@ public record DetectionSettings(
     throw new IllegalArgumentException("rule '" + field + "' must be a duration string");
   }
 
-  private static RuleMode requireRuleMode(Object value) {
-    if (value instanceof RuleMode mode) {
+  private static HotKeyRule.Mode requireRuleMode(Object value) {
+    if (value instanceof HotKeyRule.Mode mode) {
       return mode;
     }
     if (value instanceof String text && !text.isBlank()) {
       try {
-        return RuleMode.valueOf(text.trim().toUpperCase(Locale.ROOT));
+        return HotKeyRule.Mode.valueOf(text.trim().toUpperCase(Locale.ROOT));
       } catch (IllegalArgumentException e) {
         throw new IllegalArgumentException("rule 'mode' must be ACTIVE or SHADOW, got '" + text + "'", e);
       }
@@ -406,9 +405,6 @@ public record DetectionSettings(
     int target = Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
     return CoolingWheels.alignPowerOfTwo(target);
   }
-
-  /** Parses the unified {@code match} grammar into matcher type and normalized pattern. */
-  record ParsedMatch(MatchType type, String pattern) {}
 
   private static final class Validator {
 
@@ -594,7 +590,7 @@ public record DetectionSettings(
         defaults.getCoolQps(),
         defaults.getCoolFor(),
         defaults.getCoolAfter(),
-        RuleMode.ACTIVE
+        HotKeyRule.Mode.ACTIVE
       );
     }
 
@@ -623,7 +619,7 @@ public record DetectionSettings(
     }
 
     private @Nullable HotKeyRule resolveExplicitRule(String id, WorkerProperties.RuleSpec spec, int order) {
-      ParsedMatch parsed = parseMatch(id, spec.getMatch());
+      MatchType.Parsed parsed = parseMatch(id, spec.getMatch());
       if (parsed == null) {
         return null;
       }
@@ -632,7 +628,7 @@ public record DetectionSettings(
         errors.add("rule '" + id + "'.hot-qps is required");
         return null;
       }
-      RuleMode mode = spec.getMode();
+      HotKeyRule.Mode mode = spec.getMode();
       if (mode == null) {
         errors.add("rule '" + id + "'.mode must not be null");
         return null;
@@ -653,32 +649,13 @@ public record DetectionSettings(
       );
     }
 
-    /**
-     * Unified {@code match} grammar: {@code regex:<pattern>} selects regex, {@code <prefix>*} with
-     * a single trailing {@code *} selects prefix, and anything else selects exact match.
-     */
-    private @Nullable ParsedMatch parseMatch(String id, @Nullable String rawMatch) {
-      if (rawMatch == null || rawMatch.isBlank()) {
-        errors.add("rule '" + id + "' has a blank match");
+    private MatchType.@Nullable Parsed parseMatch(String id, @Nullable String rawMatch) {
+      try {
+        return MatchType.parse(rawMatch);
+      } catch (IllegalArgumentException e) {
+        errors.add("rule '" + id + "' has a " + e.getMessage());
         return null;
       }
-      if (rawMatch.startsWith(REGEX_PREFIX)) {
-        String pattern = rawMatch.substring(REGEX_PREFIX.length());
-        if (pattern.isBlank()) {
-          errors.add("rule '" + id + "' has a blank regex match");
-          return null;
-        }
-        return new ParsedMatch(MatchType.REGEX, pattern);
-      }
-      if (rawMatch.endsWith("*") && rawMatch.indexOf('*') == rawMatch.length() - 1) {
-        String prefix = rawMatch.substring(0, rawMatch.length() - 1);
-        if (prefix.isBlank()) {
-          errors.add("rule '" + id + "' has a blank prefix match '*'");
-          return null;
-        }
-        return new ParsedMatch(MatchType.PREFIX, prefix);
-      }
-      return new ParsedMatch(MatchType.EXACT, rawMatch);
     }
 
     private @Nullable HotKeyRule resolveRule(
@@ -693,7 +670,7 @@ public record DetectionSettings(
       @Nullable Integer coolQps,
       @Nullable Duration coolFor,
       @Nullable Duration coolAfter,
-      RuleMode mode
+      HotKeyRule.Mode mode
     ) {
       if (hotQps < 1) {
         errors.add("rule '" + id + "'.hot-qps must be >= 1");

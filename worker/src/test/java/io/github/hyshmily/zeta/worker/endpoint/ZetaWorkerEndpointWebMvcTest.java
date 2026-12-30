@@ -25,8 +25,6 @@ import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleAdmin;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleReloader;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
@@ -161,15 +159,12 @@ class ZetaWorkerEndpointWebMvcTest {
         null,
         0.0d,
         0.0d,
-        RuleMode.ACTIVE
+        HotKeyRule.Mode.ACTIVE
       );
       WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(null, "orders");
       SlidingWindowDetector detector = new SlidingWindowDetector(window, 100L, 0);
       ShadowTracker shadow = new ShadowTracker(16);
       RuleResolver resolver = new RuleResolver(RuleSet.of(List.of(), defaults), 16, metrics, window, null, 0L, shadow);
-      RuleAdmin admin = new RuleAdmin(resolver, (payload, order) ->
-        DetectionSettings.resolveSingleRule(window, DetectionSettings.parseRuleSpec(payload), order)
-      );
       RuleReloader reloader = new RuleReloader() {
         @Override
         public ReloadResult reload() {
@@ -199,7 +194,8 @@ class ZetaWorkerEndpointWebMvcTest {
             "web-secret"::equals,
             null,
             shadow,
-            admin,
+            (payload, order) ->
+              DetectionSettings.resolveSingleRule(window, DetectionSettings.parseRuleSpec(payload), order),
             null
           )
         ),

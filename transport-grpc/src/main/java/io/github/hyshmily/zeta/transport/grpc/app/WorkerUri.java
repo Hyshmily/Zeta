@@ -15,16 +15,24 @@
  */
 package io.github.hyshmily.zeta.transport.grpc.app;
 
+import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import java.net.URI;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
-/** Shared URI, port, and pool-group validation helpers for Worker discovery implementations. */
+/** Shared URI, query, port, ordering, and pool-group helpers for Worker discovery implementations. */
 final class WorkerUri {
 
-  static final Pattern GROUP_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
   static final int MIN_PORT = 1;
   static final int MAX_PORT = 65_535;
+  static final Pattern GROUP_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
+  static final Comparator<WorkerEndpoint> ENDPOINT_ORDER = Comparator.comparing(WorkerEndpoint::host).thenComparingInt(
+    WorkerEndpoint::port
+  );
 
   private WorkerUri() {}
 
@@ -90,20 +98,39 @@ final class WorkerUri {
     return trimmed;
   }
 
-  /** Rejects duplicate or blank values for one query parameter. */
-  static String requireUniqueQueryValue(
-    @Nullable String current,
-    String key,
-    String value,
+  /** Parses unique non-blank {@code key=value} query parameters, rejecting unknown or duplicate keys. */
+  static Map<String, String> parseQueryParams(
+    @Nullable String rawQuery,
     String label,
-    @Nullable String uri
+    String uri,
+    Set<String> allowedKeys
   ) {
-    if (current != null) {
-      throw new IllegalArgumentException("Duplicate " + key + " parameter in Worker " + label + " URI: " + uri);
+    if (rawQuery == null || rawQuery.isEmpty()) {
+      return Map.of();
     }
-    if (value.isBlank()) {
-      throw new IllegalArgumentException(key + " must not be blank in Worker " + label + " URI: " + uri);
+    Map<String, String> params = new HashMap<>(4);
+    for (String param : rawQuery.split("&")) {
+      if (param.isEmpty()) {
+        continue;
+      }
+      int eq = param.indexOf('=');
+      if (eq <= 0 || eq == param.length() - 1) {
+        throw new IllegalArgumentException("Invalid query parameter in Worker " + label + " URI: " + uri);
+      }
+      String key = param.substring(0, eq);
+      String value = param.substring(eq + 1);
+      if (!allowedKeys.contains(key)) {
+        throw new IllegalArgumentException(
+          "Unsupported query parameter '" + key + "' in Worker " + label + " URI: " + uri
+        );
+      }
+      if (value.isBlank()) {
+        throw new IllegalArgumentException(key + " must not be blank in Worker " + label + " URI: " + uri);
+      }
+      if (params.put(key, value.trim()) != null) {
+        throw new IllegalArgumentException("Duplicate " + key + " parameter in Worker " + label + " URI: " + uri);
+      }
     }
-    return value.trim();
+    return params;
   }
 }

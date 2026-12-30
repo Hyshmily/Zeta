@@ -208,7 +208,9 @@ rather than answering it.
 (`ofConstant`), a bare non-varargs parameter slot (`#id`/`#p0`), a zero-SpEL `ConcatTemplate`
 (merging `keyPrefix` and `OpPlus` chains recognized by `CompiledExpression.concatTemplate`,
 requiring at least one proven `String` operand on every `OpPlus` node and no `#result` or `#root`
-reference), a compiled `KeyTemplate` (`ofTemplate`), or a general compiled expression — so a
+reference; `CachePlan.Key.Concat` precomputes `checkBlank = false` whenever any SpEL literal before
+`keyPrefix` is non-blank so steady-state L1 hits skip the O(|key|) whitespace scan, and leaves
+`canBeContainer = null` when every slot's declared parameter type is final and non-container), a compiled `KeyTemplate` (`ofTemplate`), or a general compiled expression — so a
 constant key carrying a retained expression is not representable, the common single-id, prefixed-id,
 and multi-parameter concat forms skip `ZetaEvaluationContext` allocation entirely (writing straight
 into a pre-sized `StringBuilder`), and the hit-path `resolve` call stays monomorphic. A context-free
@@ -999,11 +1001,13 @@ Owner: `ZetaCacheInterceptor`, `CacheLoader`, `HotKeyCache.get`.
 
 ## Annotation attributes
 
-**The shared attribute is `key`, and it is mandatory.** There is no encoded prefix and no implicit
-default key: with no prefix keeping two methods apart, an omitted `key` would let
-`find(Long id)` and `find(String id)` both address `"42"`, so one method would serve the other's
-value as a `ClassCastException` at read time. Declaring the attribute without a default makes the
-omission a compile error instead. `key` is SpEL evaluated once per call in
+**No implicit default key: every annotation declares its target explicitly.** There is no encoded
+prefix and no implicit default key: with no prefix keeping two methods apart, an omitted key would
+let `find(Long id)` and `find(String id)` both address `"42"`, so one method would serve the other's
+value as a `ClassCastException` at read time. `@ZetaPut.key()` has no default (a compile error when
+omitted); `@ZetaCached` defaults `key` to `""` only so `pattern` can supply a template or exact key
+without duplication, rejecting blank `key` + blank `pattern` at startup; `@ZetaInvalidate` requires
+exactly one of `key`, `keys`, or `clearPrefix`. When `key` is supplied, it is SpEL evaluated once per call in
 `ZetaEvaluationContext` (an `EvaluationContext` implementation with shared reflective delegates,
 `#p0`/`#a0`/parameter-name bindings read straight from the invocation arguments (the names come
 from the annotation-declaring view, falling back to the most-specific method) and `#root.*`). The
@@ -1378,22 +1382,6 @@ active parent. Flat prefixes nest, which turns that scan from a filter into a le
 
 **An enabled trigger needs a loader.** Global prewarm and
 keep-warm default to `OFF`, and registering a loader does not opt a pattern into spending background
-
-**Opt-in `zeta.warm.prewarm-jitter` disperses fleet-wide origin loads on cluster-triggered prewarms.**
-Worker-side replay pacing (`50 keys/s`) still fans each single key out to every connected App pod
-simultaneously (e.g., 200 pods × 50 keys/s = 10k DB QPS spike), and raising `zeta.decision.jitter`
-delays `HeatDirectory.grant` and `HeatListener.onHot`. `zeta.warm.prewarm-jitter` (`Duration`,
-default `0s`, max `30s`) delays only cluster-triggered `WarmGate.prewarm` calls on `zetaScheduler`
-(always present even when `KeepWarm` is disabled) with zero overhead or allocation when `0s`.
-Immediately before firing, `runDelayedPrewarm` re-checks `isWarmEnabled()`, `hasLiveEntry(key)`,
-loader presence, trigger, and `heatView.matches(trigger, key)`, skipping origin loads if a real
-read or `COOL` arrived during the jitter window. It catches `RejectedExecutionException` on
-shutdown to complete the returned `CompletableFuture<WarmOutcome>` with `SATURATED` / `DISABLED`
-so caller stages never hang, and `DelayedPrewarmFuture.cancel` cancels the scheduled task if the
-caller cancels the stage. Failure prevented: synchronized M-pod origin spikes during predictive
-replay or flash crowds, hanging prewarm stages on shutdown, and wasted loads after a key became
-resident or cooled mid-jitter. Owner: `ZetaWarmProperties`, `WarmGate`, `DefaultHeatContextFactory`,
-`ZetaClusterAutoConfiguration`.
 loads: `prewarm`, `keepWarm` and `softTtl` are independent, so a soft-TTL edit can never switch
 renewal on. Freeze rejects a pattern that enables either trigger without a loader (its own,
 inherited, the deployment-wide fallback or an annotated `pattern` loader), naming the pattern
@@ -1402,6 +1390,27 @@ application registered (exact, template, or prefix), one a wider declared prefix
 loader serves; it never declares a loader or a TTL, and an override naming a pattern nothing
 declares fails startup, because an emergency stop must not be silently swallowed by a typo. Owner:
 `KeyPolicyStore.validateAndFreeze`, `Ttl`.
+
+**Opt-in `zeta.warm.prewarm-jitter` disperses fleet-wide origin loads on cluster-triggered prewarms.**
+Worker-side replay pacing (`50 keys/s`) still fans each single key out to every connected App pod
+simultaneously (e.g., 200 pods × 50 keys/s = 10k DB QPS spike), and raising `zeta.decision.jitter`
+delays `HeatDirectory.grant` and `HeatListener.onHot`. `zeta.warm.prewarm-jitter` (`Duration`,
+default `0s`, max `30s`) delays only cluster-triggered `WarmGate.prewarm` calls on `zetaScheduler`
+(always present even when `KeepWarm` is disabled) with zero overhead or allocation when `0s`. Both
+the 4-arg and 6-arg `WarmGate.prewarm` overloads share one cheapest-first admission sequence
+(`DISABLED` → `NO_LOADER` → `prewarm == OFF` → `ALREADY_RESIDENT` → `heatView.matches`) executed
+_before_ drawing jitter — avoiding a second `policies.resolve(key)` when `delayMs == 0` — and
+re-run the exact same gates when `scheduleDelayedPrewarm`'s task fires so origin loads are skipped
+if a real read or `COOL` arrived mid-jitter. On shutdown, catching `RejectedExecutionException`
+returns the cached `WarmOutcome.SATURATED.stage()` or `DISABLED.stage()` without allocating a
+future, and `DelayedPrewarmFuture.cancel` cancels the scheduled task if the caller cancels the
+stage. Failures prevented: synchronized M-pod origin spikes during predictive replay or flash
+crowds, flooding `zetaScheduler` with 0–30 s delayed no-op tasks for `OFF`/`NO_LOADER` hot keys,
+gate-order drift when resident, hanging prewarm stages on shutdown, and wasted loads after a key
+became resident or cooled mid-jitter. Previous shape: the 6-arg overload checked only
+`isWarmEnabled()` and `hasLiveEntry(key)` before scheduling, deferring `NO_LOADER` and
+`prewarm == OFF` until the delayed task fired. Owner: `ZetaWarmProperties`, `WarmGate`,
+`DefaultHeatContextFactory`, `ZetaClusterAutoConfiguration`.
 
 **The frozen snapshot is one immutable value, and the diagnostic view reads the same one.**
 `validateAndFreeze()` publishes the resolved policies, the default and the keep-warm aggregates
@@ -1467,8 +1476,9 @@ parsed the remaining suffix. That shape could not warm multi-parameter methods l
 (`LocalTime` emitting 1 or 2 colons so `(12:30:01, 2:03)` and `(12:30, 1:02:03)` collide on
 `12:30:01:02:03`, negative numbers with `"-"`, `BigDecimal` with `"."`/`"+"`/`"E"`, `Enum`
 constants containing `"_"`), and let swapped same-type SpEL args pass identical single-slot probes.
-`KeyTemplate` (backed by pre-resolved `ScalarCodec[]` profiles with 128-bit ASCII masks for 17 JDK
-scalars and canonical enums with prebuilt lookup maps; `ParameterBindings.templateSlotOf` lets
+`KeyTemplate` (backed by its nested package-private `KeyTemplate.ScalarCodec` profiles with 128-bit
+ASCII masks for 17 JDK scalars — direct canonical decoders for `String`/`Character`/`Boolean`/`Enum`
+and wrapped round-trip parsers for the other 14 — plus prebuilt enum lookup maps; `ParameterBindings.templateSlotOf` lets
 named slots resolve `root`/`this`/`result` parameters without colliding with SpEL aliases) proves
 unambiguity at startup without backtracking: from the left
 (`left = 0`), a slot steps past a fixed width (`UUID` = 36, `char` = 1 — safe even over `"-"` or
@@ -1495,11 +1505,13 @@ for a primitive, or non-assignable element types (checked against `ResolvableTyp
 parameter types). `PlanResolver.warmSpecs` is keyed by canonical `KeyPattern`, deduplicating
 interface/implementation pairs via `sameWarmDeclaration` and publishing atomically with rollback.
 Owner: `PlanResolver`, `AnnotatedWarmLoader`, `WarmLoaderBinder`, `ZetaCached`, `KeyTemplate`,
-`ScalarCodec`, `KeyDecoder`.
+`KeyDecoder`.
 
 **One warm startup order.** `ZetaAutoConfiguration.zetaPolicyFinalizer` runs the configurers,
-invokes `WarmLoaderBinder` beans (including `AnnotatedWarmLoader`), freezes the policy store, and
-only then attaches `KeepWarm` to the cache, access counter and detector. Two independent
+invokes `WarmLoaderBinder` beans (including `AnnotatedWarmLoader`), freezes the policy store,
+resolves `SubscriptionTracker` (`wireSubscriptionTracker`, installing key/prefix/unbounded
+observers on `HotKeyCache`, `AccessCounter`, and `PlanResolver`), and only then attaches `KeepWarm`
+to the cache, access counter and detector. Two independent
 `SmartInitializingSingleton` beans previously ran in registration order, so the renewal scheduler
 could observe the store before the freeze and a task armed against an unfrozen policy could be
 cancelled by the first resolution after it. One initializer makes the order a property of the code

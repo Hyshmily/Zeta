@@ -45,6 +45,15 @@ public record HotspotSnapshot(
   /** Maximum accepted serialized snapshot payload size (4 MiB) checked prior to JSON parsing. */
   public static final int MAX_BYTES = 4 * 1024 * 1024;
 
+  /** Snapshot export and replay validation bounds shared by configuration and HTTP overrides. */
+  public static final long MIN_EXPORT_INTERVAL_MS = 10_000L;
+  public static final long MIN_HOLD_MS = 1_000L;
+  public static final long MAX_HOLD_MS = 86_400_000L;
+  public static final int MIN_ENTRIES = 1;
+  public static final int MAX_ENTRIES = 100_000;
+  public static final int MIN_RATE = 1;
+  public static final int MAX_RATE = 10_000;
+
   public HotspotSnapshot {
     entries = entries == null ? List.of() : List.copyOf(entries);
   }
@@ -60,4 +69,22 @@ public record HotspotSnapshot(
    */
   @Internal
   public record Entry(String key, long windowSum, long effectiveQps, String ruleId, long hotDurationMs) {}
+
+  /**
+   * Validated per-tenant snapshot export and replay settings shared across configuration, runtime
+   * wiring, {@link HotspotReplayer}, and {@code ZetaWorkerEndpoint}.
+   */
+  @Internal
+  public record Settings(
+    boolean enabled,
+    String dir,
+    String epochFile,
+    long exportIntervalMs,
+    boolean exportOnShutdown,
+    boolean replayOnStartup,
+    int maxEntries,
+    long maxAgeMs,
+    int replayRate,
+    long replayHoldMs
+  ) {}
 }

@@ -24,7 +24,7 @@ import io.github.hyshmily.zeta.testkit.junit.ZetaContractTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
 import io.github.hyshmily.zeta.testkit.sync.RaceGate;
 import io.github.hyshmily.zeta.testkit.time.VirtualClock;
-import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
@@ -137,8 +137,8 @@ class DispatcherLifecycleAndSnapshotTest {
       .count();
   }
 
-  private static SessionTarget wildcardTarget() {
-    return new SessionTarget() {
+  private static FrameSender.Target wildcardTarget() {
+    return new FrameSender.Target() {
       @Override
       public PrefixSubscription subscription() {
         return PrefixSubscription.WILDCARD;
@@ -167,12 +167,12 @@ class DispatcherLifecycleAndSnapshotTest {
   @Test
   void submitSnapshotTargetsCoalescesIntoOneBatchAndRejectsUnwiredPublisher(VirtualClock clock) {
     dispatcher = manual(1_000, 1_000, 8, 8, clock);
-    SessionTarget first = wildcardTarget();
-    SessionTarget second = wildcardTarget();
+    FrameSender.Target first = wildcardTarget();
+    FrameSender.Target second = wildcardTarget();
 
     assertThatThrownBy(() -> dispatcher.submitSnapshot(first)).isInstanceOf(IllegalStateException.class);
 
-    List<List<SessionTarget>> batches = new CopyOnWriteArrayList<>();
+    List<List<FrameSender.Target>> batches = new CopyOnWriteArrayList<>();
     dispatcher.setSnapshotPublisher(batches::add);
     dispatcher.submitSnapshot(first);
     dispatcher.submitSnapshot(second);

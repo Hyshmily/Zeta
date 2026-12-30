@@ -354,7 +354,7 @@ zeta:
     - "discovery://zeta-worker?port-meta=zeta.grpc.port&default-port=9090"
 ```
 
-`DiscoveryClientWorkerDiscovery` 读取 `port-meta` 元数据键（默认 `zeta.grpc.port`，缺失时回退 `default-port=9090`）与可选 `group` / `group-meta` 过滤条件（默认 `zeta.group`，与 `AppProperties.getGroup()` 一致），自动监听 Spring Cloud `HeartbeatEvent` 与 `InstanceRegisteredEvent` 触发推送刷新，并保留 `zeta.transport.discovery-refresh`（默认 `30s`）作为轮询兜底。空列表或查询异常不会断开已有活跃连接。
+`DiscoveryClientWorkerDiscovery` 读取 `port-meta` 元数据键（默认 `zeta.grpc.port`，缺失时回退 `default-port=9090`）与可选 `group` / `group-meta` 过滤条件（默认 `zeta.group`，与 `ZetaAppProperties.getGroup()` 一致），自动监听 Spring Cloud `HeartbeatEvent` 与 `InstanceRegisteredEvent` 触发推送刷新，并保留 `zeta.transport.discovery-refresh`（默认 `30s`）作为轮询兜底。空列表或查询异常不会断开已有活跃连接。
 
 **自定义 `WorkerDiscovery` SPI（非 Spring Cloud 场景）**：接入原生 Nacos `NamingService`、Consul 客户端或 Kubernetes EndpointSlice Watch 时，注册 `@Bean WorkerDiscovery`（完整契约见 [EXTENSIONS §6](EXTENSIONS.zh.md#6-自定义-worker-服务发现workerdiscovery-spi)）即可自动激活集群模式，无需配置 `zeta.workers`（`zeta.cluster.enabled=false` 仍可显式关闭）：
 
@@ -533,7 +533,7 @@ zeta:
         cool-after: 10m
 ```
 
-`WorkerConfigReloader` 自动监听 `zeta.worker.rules-file`（留空时取 `spring.config.additional-location` / `SPRING_CONFIG_ADDITIONAL_LOCATION` 中首个存在的 `file:` 路径，目录按 `application.yml` → `application.yaml` 探测）。当显式配置了 `zeta.worker.rules-file`（或多租户 `zeta.worker.tenants.<app>.rules-file`）且文件在启动时存在，Zeta 会立即加载其中的初始规则、`zeta.transport.auth-tokens` 与 `zeta.transport.tls.allowed-client-identities`（YAML 或配置非法时启动期快速失败），无需重复配置 `spring.config.additional-location`（文件暂不存在时打印 `WARN` 并暂用内联/默认配置直至文件出现）。编辑 ConfigMap 后无需重启即可热更新规则（及 YAML 中声明的 `zeta.transport.auth-tokens` 与 `zeta.transport.tls.allowed-client-identities`；若文件中省略 `zeta.worker.defaults` 或 `zeta.worker.rules`，例如仅轮换凭据或 `{}`，则保留内联/继承的启动基线，显式写 `rules: []` 会清空规则）—— kubelet 刷新 `..data` 软链后原子切换 `RuleResolver.reload`，保留活跃 `HOT` 租约与规则计数，解析或校验失败时保留上一份有效快照（在 Docker/Compose 中请挂载目录如 `./config:/etc/zeta:ro` 而非单文件，以免原子重命名更换 inode 后无法观察到更新）：
+`WorkerConfigReloader` 自动监听 `zeta.worker.rules-file`（留空时回退 `spring.config.additional-location` 中首个存在的 `file:` 路径；启动期加载、省略字段保留基线及 `rules: []` 语义见 [CONFIG §9](CONFIG.zh.md#9-worker-配置与规则)）。编辑 ConfigMap 后无需重启即可热更新规则、`zeta.transport.auth-tokens` 与 `zeta.transport.tls.allowed-client-identities` —— kubelet 刷新 `..data` 软链后原子切换 `RuleResolver.reload`，保留活跃 `HOT` 租约与规则计数，解析或校验失败时保留上一份有效快照（在 Docker/Compose 中请挂载目录如 `./config:/etc/zeta:ro` 而非单文件，以免原子重命名更换 inode 后无法观察到更新）：
 
 ```bash
 kubectl -n orders edit configmap zeta-worker-config

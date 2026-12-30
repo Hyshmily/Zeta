@@ -80,6 +80,8 @@
           <ignoredUsedUndeclaredDependencies>
             <dep>com.github.ben-manes.caffeine:caffeine</dep>
             <dep>io.micrometer:micrometer-core</dep>
+            <dep>io.grpc:grpc-api</dep>
+            <dep>io.grpc:grpc-netty-shaded</dep>
             <dep>io.grpc:grpc-stub</dep>
           </ignoredUsedUndeclaredDependencies>
         </configuration>

@@ -728,7 +728,7 @@ slot) so `DetectionPipeline.promoteWarmKeys()` evaluates warm keys accurately up
 instead of reading stale un-decayed baselines or window-0 `Infinity`. Owner:
 `SurgeTracker`, `HotKeyRule`, `RuleBinding`, `RuleResolver`.
 
-**Shadow rule evaluation isolates candidate rules through candidate precedence, bounded `ShadowTracker`, and sweep-only cooling (`RuleMode.SHADOW`).**
+**Shadow rule evaluation isolates candidate rules through candidate precedence, bounded `ShadowTracker`, and sweep-only cooling (`HotKeyRule.Mode.SHADOW`).**
 Evaluating a prospective rule (`mode: SHADOW`) must observe live traffic without affecting active
 `HOT`/`COOL` decisions, seat limits, `minHotCount`, or wire broadcasts. `RuleSet` separates
 `activeRules()` and `shadowRules()` while computing `candidateRules()` (ranking `SHADOW` ahead of
@@ -743,8 +743,8 @@ branch. `ShadowTracker` keeps its own `Semaphore(maxHotKeys)` seat table outside
 report, evaluates shadow candidates even for already-active-hot keys, passes
 `bypassCap = shadowTracker.isHot(key)` (and `bypassGate = true` for effective exact shadow rules or
 already-shadow-hot keys), and runs all shadow cooling solely on `workerSweepScheduler`
-(`min(1000ms, windowMs)` with an empty-map short-circuit). `RuleAdmin` (`upsert`, `promote`,
-`discard`) mutates rules atomically under `RuleResolver.reloadLock` (global lock order
+(`min(1000ms, windowMs)` with an empty-map short-circuit). `RuleResolver` (`upsert`, `promote`,
+`discard`) mutates rules atomically under `reloadLock` (global lock order
 `WorkerConfigReloader.reloadLock -> RuleResolver.reloadLock`), resetting `RuleCounters` and swapping
 meters on `SHADOW <-> ACTIVE` flips while reusing `SliceTotalWindow` and `SurgeTracker` when
 `(id, type, pattern)` match; `RuleResolver.reload(RuleSet, false)` clears `runtimeOverride` even
@@ -760,8 +760,8 @@ double-counting shadow traffic in `zeta.worker.rule.window.total` or cold-starti
 JSON-object `String` (capped at 4 MiB and parsed by Jackson) because Spring Boot 3.5 Actuator's
 `AbstractWebMvcEndpointHandlerMapping$OperationHandler` binds request bodies as
 `Map<String, String>`, rejecting nested JSON objects with HTTP 400 (`HttpMessageNotReadableException`).
-Owner: `RuleMode`, `HotKeyRule`, `RuleSet`, `RuleResolver`,
-`ShadowTracker`, `RuleAdmin`, `DetectionPipeline`, `SlidingWindowDetector`, `ZetaWorkerEndpoint`.
+Owner: `HotKeyRule`, `RuleSet`, `RuleResolver`, `ShadowTracker`, `DetectionPipeline`,
+`SlidingWindowDetector`, `ZetaWorkerEndpoint`.
 
 ### Measured Detection Accuracy (Rule 15 — 9-Scenario Offline Audit)
 
@@ -1098,7 +1098,7 @@ fsync) runs on the single `workerSweepScheduler` thread alongside replay ticks a
 which keeps default `1000`-entry exports off an extra executor thread. `WorkerGracefulShutdown.stop()` cancels replays on draining, runs
 `onShutdownExport` outside `lock` and **after** `onDraining`, and subtracts export elapsed time
 from `drainDelayMs` so fsync never delays `DRAINING` heartbeats or inflates shutdown latency.
-Owner: `HotspotSnapshot`, `SnapshotStore`, `HotspotReplayer`, `SnapshotAdmin`,
+Owner: `HotspotSnapshot`, `SnapshotStore`, `HotspotReplayer`, `ZetaWorkerEndpoint`,
 `WorkerGracefulShutdown`.
 
 **The wheel state is written under the wheel lock, except the registry's hand-off.** `schedule`,
@@ -1306,20 +1306,22 @@ the HOT set in chunks whose estimated entries stay at most 48 KiB.
 The chunk size is counted in exact **UTF-8 bytes**, `ByteWriter.utf8Length(key) + 13`, not UTF-16
 chars. A CJK key is three bytes per char on the wire, so the old `key.length() + 9` estimate let a
 nominal 48 KiB chunk grow to almost 144 KiB; the `+ 13` is the entry's five-byte length varint and
-eight-byte version. The entry size alone is still not a frame bound: the chunk budget is the smaller
-of 48 KiB and `max-inbound-message-bytes` **minus the fixed frame header**
-(`46 + ByteWriter.utf8Length(appName) + ByteWriter.utf8Length(identity.nodeId())`), because the
-transport limits the whole frame, not its payload. A single
+eight-byte version. The entry size alone is still not a frame bound: the chunk budget is the smaller of 48 KiB and
+`zeta.transport.max-frame-size` **minus the fixed frame header**
+(`41 + ByteWriter.utf8Length(identity.nodeId())`; wire `v9` dropped per-frame `appName`), because
+the transport limits the whole frame, not its payload. A single
 key whose real encoding exceeds that budget cannot be published in any frame; it is skipped and logged
 rather than sent in a frame the peer must refuse. A configuration whose frame limit leaves no room
 for even the snapshot header fails in the constructor instead of publishing an empty snapshot on
 every connect while logging one WARN per hot key. The failure this closes is a reconnect loop, not one
-lost frame: a snapshot over `max-inbound-message-bytes` is answered with `RESOURCE_EXHAUSTED`, which
-resets the whole stream pair, and the reconnect produces the same oversize snapshot — every
+lost frame: a snapshot over `zeta.transport.max-frame-size` is answered with `RESOURCE_EXHAUSTED`,
+which resets the whole stream pair, and the reconnect produces the same oversize snapshot — every
 heartbeat, decision and sync frame on that link stops with it. Owner: `HotSnapshotPublisher`.
 
 **One reconnect burst shares one snapshot walk and groups chunk encoding by subscription.**
-`HotSnapshotPublisher.publishAll(List<SessionTarget>)` (single-target `publish` delegates to it)
+`HotSnapshotPublisher.publishAll(List<FrameSender.Target>)` (single-target `publish` delegates to
+it; `SessionRegistry.Session` implements `FrameSender.Target` directly, avoiding wrapper allocation
+and keeping identity deduplication exact across session open + widen events)
 deduplicates identical targets and groups them by canonical `PrefixSubscription` (fast-pathing
 wildcard-only batches without allocating a `LinkedHashMap`, and short-circuiting
 `PrefixSubscription.NONE` to one empty last chunk without walking `hotEntries()`).

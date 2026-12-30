@@ -304,7 +304,7 @@ public final class GrpcAppLinks implements AutoCloseable {
         widenedSubscription.updateAndGet(existing -> existing == null ? subscription : existing.union(subscription))
       );
     } catch (IllegalArgumentException e) {
-      log.warn("Ignored subscription widening ({}): {}", e.getMessage());
+      log.warn("Ignored subscription widening: {}", e.getMessage());
       return;
     }
     for (GrpcTransport transport : snapshot) {
@@ -324,10 +324,10 @@ public final class GrpcAppLinks implements AutoCloseable {
 
   void refresh() {
     boolean added = false;
+    List<String> removedNodes = null;
+    List<GrpcTransport> retired = null;
+    List<BufferedFrame> replayedFrames = null;
     List<GrpcTransport> addedTransports = null;
-    List<String> removedNodes = new ArrayList<>();
-    List<BufferedFrame> replayedFrames = new ArrayList<>();
-    List<GrpcTransport> retired = new ArrayList<>();
     resolveLock.lock();
     try {
       if (closed.get()) {
@@ -344,10 +344,13 @@ public final class GrpcAppLinks implements AutoCloseable {
 
       refreshLock.lock();
       try {
+        if (closed.get() || (connections.size() == wanted.size() && connections.keySet().containsAll(wanted))) {
+          return;
+        }
+        retired = new ArrayList<>();
+        removedNodes = new ArrayList<>();
+        replayedFrames = new ArrayList<>();
         try {
-          if (closed.get()) {
-            return;
-          }
           for (Iterator<Map.Entry<WorkerEndpoint, Link>> it = connections.entrySet().iterator(); it.hasNext(); ) {
             Map.Entry<WorkerEndpoint, Link> entry = it.next();
             if (!wanted.contains(entry.getKey())) {
@@ -410,9 +413,15 @@ public final class GrpcAppLinks implements AutoCloseable {
           }
         }
       }
-      retire(retired);
-      notifyRemoved(removedNodes);
-      replayFrames(replayedFrames);
+      if (retired != null) {
+        retire(retired);
+      }
+      if (removedNodes != null) {
+        notifyRemoved(removedNodes);
+      }
+      if (replayedFrames != null) {
+        replayFrames(replayedFrames);
+      }
     }
   }
 
@@ -579,11 +588,7 @@ public final class GrpcAppLinks implements AutoCloseable {
     if (closed.get()) {
       return;
     }
-    long nextDelay = byNodeId.isEmpty()
-      ? delayMs >= refreshMillis / 2L
-        ? refreshMillis
-        : delayMs * 2L
-      : refreshMillis;
+    long nextDelay = byNodeId.isEmpty() && delayMs < refreshMillis / 2L ? delayMs * 2L : refreshMillis;
     scheduleRefresh(nextDelay);
   }
 

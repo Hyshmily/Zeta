@@ -22,7 +22,7 @@ import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.junit.ZetaIntegrationTest;
 import io.github.hyshmily.zeta.testkit.sync.Await;
-import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.protocol.TransportMethods;
@@ -251,7 +251,7 @@ class GrpcWorkerServerDirectTest {
   void liveAdditiveSubscribeWidensSessionAndFiresHookWithTargetAndRejectsInvalidFlags() throws Exception {
     String serverName = InProcessServerBuilder.generateName();
     AtomicInteger widenedCount = new AtomicInteger();
-    AtomicReference<SessionTarget> widenedTarget = new AtomicReference<>();
+    AtomicReference<FrameSender.Target> widenedTarget = new AtomicReference<>();
     BlockingQueue<WireFrame> inbox = new LinkedBlockingQueue<>();
     try (GrpcWorkerServer server = GrpcWorkerServerTestAccess.inProcess(serverName, TUNING, "order", null, null)) {
       server.onSubscriptionWidened((tenant, target) -> {

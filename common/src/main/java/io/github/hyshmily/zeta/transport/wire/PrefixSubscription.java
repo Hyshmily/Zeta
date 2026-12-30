@@ -80,14 +80,14 @@ public final class PrefixSubscription {
       }
       if ("*".equals(prefix)) {
         wildcard = true;
-      } else {
+      } else if (!wildcard) {
         raw[i++] = prefix;
       }
     }
     if (wildcard) {
       return WILDCARD;
     }
-    return canonicalize(i == raw.length ? raw : java.util.Arrays.copyOf(raw, i));
+    return canonicalize(i == raw.length ? raw : Arrays.copyOf(raw, i));
   }
 
   /** Builds a canonical non-wildcard subscription from already-validated wire prefixes. */
@@ -100,9 +100,7 @@ public final class PrefixSubscription {
    * non-blank literal prefix containing no {@code '*'}.
    */
   public static boolean isValidEntry(@Nullable String entry) {
-    return (
-      !CacheKeysPolicy.invalidCacheKey(entry) && ("*".equals(entry) || Objects.requireNonNull(entry).indexOf('*') < 0)
-    );
+    return entry != null && !CacheKeysPolicy.invalidCacheKey(entry) && ("*".equals(entry) || entry.indexOf('*') < 0);
   }
 
   /**
@@ -113,13 +111,12 @@ public final class PrefixSubscription {
    *                                  {@code '*'} other than bare {@code "*"}
    */
   public static void requireValidEntry(@Nullable String entry) {
-    if (CacheKeysPolicy.invalidCacheKey(entry)) {
+    if (entry == null || CacheKeysPolicy.invalidCacheKey(entry)) {
       throw new IllegalArgumentException("subscription entry must not be null or blank");
     }
-    String nonNull = Objects.requireNonNull(entry);
-    if (!"*".equals(nonNull) && nonNull.indexOf('*') >= 0) {
-      String display = CacheKeysPolicy.formatForLog(nonNull);
-      String suggested = CacheKeysPolicy.formatForLog(nonNull.replace("*", ""));
+    if (!"*".equals(entry) && entry.indexOf('*') >= 0) {
+      String display = CacheKeysPolicy.formatForLog(entry);
+      String suggested = CacheKeysPolicy.formatForLog(entry.replace("*", ""));
       throw new IllegalArgumentException(
         "subscription prefix '" +
           display +
@@ -159,6 +156,11 @@ public final class PrefixSubscription {
     return List.of(prefixes);
   }
 
+  /** Returns the number of canonical literal prefixes ({@code 0} for wildcard or empty). */
+  public int prefixCount() {
+    return prefixes.length;
+  }
+
   /** Package-private zero-copy access to the immutable backing array for wire encoding. */
   String[] rawPrefixes() {
     return prefixes;
@@ -171,10 +173,7 @@ public final class PrefixSubscription {
    * @return {@code true} for wildcard or when some subscribed prefix is a prefix of {@code key}
    */
   public boolean matchesKey(String key) {
-    if (wildcard) {
-      return true;
-    }
-    return matchedPrefix(key) != null;
+    return wildcard || matchedPrefix(key) != null;
   }
 
   /**
@@ -192,11 +191,8 @@ public final class PrefixSubscription {
     if (idx >= 0) {
       return prefixes[idx];
     }
-    int insertion = -idx - 1;
-    if (insertion > 0 && key.startsWith(prefixes[insertion - 1])) {
-      return prefixes[insertion - 1];
-    }
-    return null;
+    int insertion = ~idx;
+    return insertion > 0 && key.startsWith(prefixes[insertion - 1]) ? prefixes[insertion - 1] : null;
   }
 
   /**
@@ -217,7 +213,7 @@ public final class PrefixSubscription {
     if (idx >= 0) {
       return true;
     }
-    int insertion = -idx - 1;
+    int insertion = ~idx;
     return (
       (insertion > 0 && prefix.startsWith(prefixes[insertion - 1])) ||
       (insertion < prefixes.length && prefixes[insertion].startsWith(prefix))

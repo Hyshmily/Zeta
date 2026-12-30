@@ -54,7 +54,7 @@ public class ZetaAppProperties {
   @Pattern(regexp = "^[A-Za-z0-9_-]+$", message = "group must match ^[A-Za-z0-9_-]+$")
   private String group = DEFAULT_GROUP;
 
-  /** Static Worker endpoints or a single {@code dns://...} discovery URI. */
+  /** Static Worker endpoints or a single {@code dns://...} / {@code discovery://...} URI. */
   @NotNull
   private List<String> workers = new ArrayList<>();
 

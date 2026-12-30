@@ -46,6 +46,7 @@ void     refreshAll(keys, batchLoader, RefreshPolicy)  // single batch reloadBat
 void     refreshAll(keys, RefreshPolicy)               // each key's own pattern loader
 void     tag(key, count, TagMode) / tagAll(...)        // manual access tagging (RECORD, DETECT_ONLY, REPORT_ONLY)
 ZetaCacheStats stats()                                 // request-level hit/miss + raw size/evictions
+Zeta.Async async()                                     // non-blocking CompletionStage get / getAll / refresh
 Zeta.Warm warm()                                       // async prewarm/prewarmAll, renew/renewAll (+ batch), policy & state
 Zeta.Detector detector()                               // isLocalHot, isClusterHot, isHot, clusterLease, localTopKeys
 Zeta.Unsafe unsafe()                                   // raw Caffeine table + forgetDedup
@@ -207,6 +208,17 @@ miss another. Owner: `HotKeyCache.warmOutcome`, `warmAsync`, `warmBatchAsync`,
 recency queue and the hit counter, so a dashboard polling `peekEntry` would keep cold keys alive and
 skew the eviction policy it is inspecting — and `recordStats`-based tests would have counted those
 probes as real hits. Owner: `HotKeyCache.residentEntry`.
+
+**Non-blocking facade (`Zeta.Async`) and reactive annotations (`@ZetaCached`).** Blocking
+`Zeta.get`/`refresh` calls tie up caller threads during origin I/O in async pipelines. `Zeta.async()`
+exposes `CompletionStage`-based `get`, `getAll`, and `refresh` overloads sharing `SingleFlight` and
+`HotKeyCache` read/write semantics. On the declarative plane, `@ZetaCached` supports `CompletionStage`,
+`CompletableFuture`, and optional Project Reactor `Mono` return types. `ReactiveBridge` isolates all
+`reactor.core.publisher.Mono` bytecode references behind a classpath presence check
+(`ClassUtils.isPresent`), so applications without `reactor-core` never load `Mono` or fail class
+verification. Failure prevented: `NoClassDefFoundError` in servlet apps lacking Reactor and blocked
+event-loop threads in reactive services. Owner: `Zeta.Async`, `DefaultZeta`, `ZetaCacheInterceptor`,
+`ReactiveBridge`.
 
 ### Options, SPIs and admission
 
@@ -386,11 +398,11 @@ Owner: `DefaultZeta.getAll*`, `HotKeyCache`, `HotKeyCache.commitRead`.
 **The decision context carries the event facts; the callback signature carries nothing else.**
 `HeatPolicy.onHot(HotContext)` and `HeatPolicy.onCool(CoolContext)` each take one argument.
 `HeatContext` exposes `decision()` and `fromSnapshot()` beside the shared read-only facts and heat
-queries, while `HotContext` adds `isNewlyHot()`, `lease()`, `replacedLease()`, and the warm actions,
+queries, while `HotContext` adds `newlyHot()`, `lease()`, `replacedLease()`, and the warm actions,
 and `CoolContext` adds `endedLease()`, `endReason()`, and `cancelKeepWarmIfCold()`, so a new
 per-decision fact is a getter rather than a fourth parameter on a method every handler overrides. A
 context is created per invocation and never memoized per key: the facts belong to one applied
-decision, and a cached instance would answer a later handler with the previous event's `isNewlyHot`.
+decision, and a cached instance would answer a later handler with the previous event's `newlyHot`.
 The previous shape passed `(decision, context, newlyHot)`: a repeat HOT and a first grant reached
 the handler through a positional boolean every override had to restate, and the next fact would have
 broken every override again. Owner: `HeatContext`, `HotContext`, `CoolContext`, `HeatContextFactory`,
@@ -409,7 +421,7 @@ rejected decision and never needed the guarded operations. Owner: `CoolContext`,
 
 **Eligibility is answered by the action, not by a sibling predicate.** `HeatContext` exposes
 `armKeepWarm(): boolean` and the `prewarm(...)`/`renew(...)` family returning
-`CompletableFuture<WarmOutcome>` instead of `canPrewarm()`/`shouldKeepWarm()`/`isTtlPrewarmable()`
+`CompletionStage<WarmOutcome>` instead of `canPrewarm()`/`shouldKeepWarm()`/`isTtlPrewarmable()`
 predicates. The action already re-checks the resolved policy, so a companion predicate would be a
 second copy of the same gates and would drift from the copy that decides; a predicate that answers
 "yes" while the action refuses is worse than no predicate at all. The same rule retired the side
@@ -573,6 +585,26 @@ the one definition of the value-reloading path. Both replaced idioms that call s
 without weakening disambiguation, and aligning `invalidateAll` makes every batch verb share the
 `*All` naming rule. Owner: `WorkerDecision`, `DecisionStamp`, `Zeta`, `DefaultZeta`.
 
+**Spring AOT reflection hints and deterministic public test clock.** Native-image compilation strips
+reflection metadata required by SpEL `#root`, `@ConfigurationProperties` binding, Actuator endpoints,
+wire frames, and reflective `@ZetaCached` background reloads. `ZetaRuntimeHints` (common, registered
+via `META-INF/spring/aot.factories`) and `WorkerRuntimeHints` (worker) register static reflection
+hints for configuration, snapshot, SpEL root, and endpoint types, while `ZetaAnnotationAotProcessor`
+(`BeanRegistrationAotProcessor`) scans user beans and registers `ExecutableMode.INVOKE` hints for
+methods annotated with `@ZetaCached`, `@ZetaPut`, `@ZetaPuts`, `@ZetaInvalidate`, or
+`@ZetaInvalidates`, `MemberCategory.INVOKE_DECLARED_CONSTRUCTORS` hints for every explicit
+`@ZetaCached#decoder()` class (discovered through `MergedAnnotations` so composed `@AliasFor`
+annotations are covered), and `MemberCategory.INVOKE_PUBLIC_METHODS` on `ResolvableType`-resolved
+`Enum` parameter types of `@ZetaCached(pattern = ...)` methods. For application tests outside `testing/testkit`, `ZetaTestClock` (public in
+`common`) provides a try-with-resources clock that freezes `TimeSource` and doubles as a Caffeine
+`Ticker` via `customizer()`. Both `wallMillis` and `monoMillis` are `final AtomicLong` fields written
+as a pair under `lock` via `set` and read lock-free via `get` (`wallMillis()`, `monoMillis()`,
+`read()`), removing the redundant mirror field and keeping `wallMillis()` free of lock acquisition
+during concurrent reads. Failure prevented:
+runtime `MissingReflectionRegistrationError` on native images and flaky `Thread.sleep` TTL tests in
+downstream applications. Owner:
+`ZetaRuntimeHints`, `ZetaAnnotationAotProcessor`, `WorkerRuntimeHints`, `ZetaTestClock`.
+
 ## Configuration surface
 
 **Spring metadata is hand-maintained and must match the properties the code reads.** Each module's
@@ -590,12 +622,14 @@ why a field no code reads is deleted rather than documented. Removed knobs (Redi
 carried forward.
 Owner: `ZetaClusterProperties`, `ZetaCacheProperties`, `CacheSyncProperties`, `DecisionProperties`, `TransportProperties`, `WorkerProperties`.
 
-**Top-level `zeta.workers` auto-activates cluster mode with an explicit kill-switch.** Requiring
+**Top-level `zeta.workers` or a `WorkerDiscovery` bean auto-activates cluster mode with an explicit kill-switch.** Requiring
 both `zeta.cluster.enabled: true` and an endpoint list caused silent no-ops when operators supplied
-endpoints alone. `zeta.cluster.enabled` now defaults to `null` (auto-enabled iff `zeta.workers` is
-non-empty), while explicit `zeta.cluster.enabled: false` disables the cluster plane without deleting
-endpoints. Failure prevented: a cluster deployment that starts silently in standalone mode after
-omitting a redundant boolean. Owner: `ZetaClusterProperties`, `ZetaAutoConfiguration`, `ZetaGrpcTransportAutoConfiguration`.
+endpoints or a discovery provider alone. `zeta.cluster.enabled` now defaults to `null` (auto-enabled
+in App mode iff `zeta.workers` is non-empty or a `WorkerDiscovery` bean is registered), while
+explicit `zeta.cluster.enabled: false` disables the cluster plane without deleting endpoints.
+Failure prevented: a cluster deployment that starts silently in standalone mode after omitting a
+redundant boolean. Owner: `ZetaClusterProperties`, `ZetaAutoConfiguration`,
+`ZetaGrpcTransportAutoConfiguration`.
 
 **Unified `/actuator/zeta` and normalized Micrometer naming.** Maintaining separate `/actuator/zetaring`
 and `/actuator/zetaworker` endpoints and `.total`-suffixed counters fragmented alerting rules and
@@ -611,9 +645,11 @@ knobs use `@DecimalMin` / `@DecimalMax`; `@Min` / `@Max` do not support `double`
 `spring-boot-starter-validation` on the classpath Hibernate Validator throws
 `UnexpectedTypeException` while binding the properties bean, so the application fails to start even
 though the default value is valid. Positive integer limits use `@Min(1)`. The circuit breaker's
-`windowTimeMs >= windowBuckets` is an `@AssertTrue` because a per-field range cannot express the
-relation; without it the invalid pair survives binding and crashes at the first
-`CircuitBreaker` construction, long after the operator could connect it to the configuration.
+`window` duration is checked by `@AssertTrue isWindowValid()` against
+`[WINDOW_BUCKETS (10 ms), MAX_WINDOW_MS]` (and `openDuration >= 1 ms` by `isOpenDurationValid()`)
+because a plain `@NotNull` on `Duration` cannot express millisecond bounds or overflow; without it
+an invalid duration survives binding and crashes at the first `CircuitBreaker` construction, long
+after the operator could connect it to the configuration.
 Owner: `ZetaCircuitBreakerProperties`, `ZetaCacheProperties`.
 
 **Nested transport settings are validated at binding time.** `@Validated` on `TransportProperties`
@@ -634,7 +670,7 @@ or a renamed package left the filter silently narrowed or, when every include na
 no exception as a failure and disabled the breaker exactly when it was needed. The properties
 validate every entry as a loadable `Throwable` subtype, and `CircuitBreaker` throws
 `IllegalArgumentException` for direct construction, so a bad name fails startup instead of
-disabling protection. Owner: `ZetaCircuitBreakerProperties`, `CircuitBreaker.resolveClasses`.
+disabling protection. Owner: `ZetaCircuitBreakerProperties`, `ZetaCircuitBreakerProperties.resolveThrowableClasses`.
 
 **Monitoring knobs share one prefix and endpoint enablement is Spring Boot's own.** Key redaction
 used a scatter of `@Value("${zeta.monitor.redact-keys}")` bindings while `zeta.actuator.ring-enabled`
@@ -645,10 +681,12 @@ and Worker endpoints, and endpoint registration follows the native
 `management.endpoint.zeta.enabled` switch (both App and Worker use `/actuator/zeta`; `RingEndpoint` is removed). Owner:
 `ZetaMonitorProperties`, `ZetaActuatorAutoConfiguration`.
 
-**The detector scheduling switch stops only detector ticks.** Detector maintenance scheduling
-previously could starve the 5 s cleanup tick for L1, `HeatDirectory` and `KeepWarm`, leaking expired
-entries and dead leases on idle caches. The cleanup tick always runs while its collaborator exists.
-Owner: `ZetaSchedulingAutoConfiguration`.
+**TopK maintenance ticks and the 5 s cache/lease cleanup tick are scheduled independently.**
+`ZetaSchedulingAutoConfiguration` registers `cleanHotKeys` (20 s) and `drainExpelled` (10 s) only
+when `TopK` beans are present, while the 5 s `cleanUpMaintenance` tick (for `l1Cache`,
+`heatDirectory`, `workerListener`, and `keepWarm`) always runs whenever any of those collaborators
+exists. Previously, gating maintenance on detector scheduling could starve the 5 s cleanup tick and
+leak expired entries and dead leases on idle caches. Owner: `ZetaSchedulingAutoConfiguration`.
 
 **A nested configuration block is a live instance that cannot be rebound.** `broadcast`,
 `reportConsumer`, `heartbeat`, `detection` and detection's `window`/`defaults`/`cooling`/`limits`
@@ -694,37 +732,6 @@ readers. The version guard is re-checked inside the compute, so a decision made 
 reference cannot overwrite a concurrent write.
 
 Owner: `HeavyKeeper`, `HotKeyCache`.
-
-**Non-blocking facade (`Zeta.Async`) and reactive annotations (`@ZetaCached`).** Blocking
-`Zeta.get`/`refresh` calls tie up caller threads during origin I/O in async pipelines. `Zeta.async()`
-exposes `CompletionStage`-based `get`, `getAll`, and `refresh` overloads sharing `SingleFlight` and
-`HotKeyCache` read/write semantics. On the declarative plane, `@ZetaCached` supports `CompletionStage`,
-`CompletableFuture`, and optional Project Reactor `Mono` return types. `ReactiveBridge` isolates all
-`reactor.core.publisher.Mono` bytecode references behind a classpath presence check
-(`ClassUtils.isPresent`), so applications without `reactor-core` never load `Mono` or fail class
-verification. Failure prevented: `NoClassDefFoundError` in servlet apps lacking Reactor and blocked
-event-loop threads in reactive services. Owner: `Zeta.Async`, `DefaultZeta`, `ZetaCacheInterceptor`,
-`ReactiveBridge`.
-
-**Spring AOT reflection hints and deterministic public test clock.** Native-image compilation strips
-reflection metadata required by SpEL `#root`, `@ConfigurationProperties` binding, Actuator endpoints,
-wire frames, and reflective `@ZetaCached` background reloads. `ZetaRuntimeHints` (common, registered
-via `META-INF/spring/aot.factories`) and `WorkerRuntimeHints` (worker) register static reflection
-hints for configuration, snapshot, SpEL root, and endpoint types, while `ZetaAnnotationAotProcessor`
-(`BeanRegistrationAotProcessor`) scans user beans and registers `ExecutableMode.INVOKE` hints for
-methods annotated with `@ZetaCached`, `@ZetaPut`, `@ZetaPuts`, `@ZetaInvalidate`, or
-`@ZetaInvalidates`, `MemberCategory.INVOKE_DECLARED_CONSTRUCTORS` hints for every explicit
-`@ZetaCached#decoder()` class (discovered through `MergedAnnotations` so composed `@AliasFor`
-annotations are covered), and `MemberCategory.INVOKE_PUBLIC_METHODS` on `ResolvableType`-resolved
-`Enum` parameter types of `@ZetaCached(pattern = ...)` methods. For application tests outside `testing/testkit`, `ZetaTestClock` (public in
-`common`) provides a try-with-resources clock that freezes `TimeSource` and doubles as a Caffeine
-`Ticker` via `customizer()`. Both `wallMillis` and `monoMillis` are `final AtomicLong` fields written
-as a pair under `lock` via `set` and read lock-free via `get` (`wallMillis()`, `monoMillis()`,
-`read()`), removing the redundant mirror field and keeping `wallMillis()` free of lock acquisition
-during concurrent reads. Failure prevented:
-runtime `MissingReflectionRegistrationError` on native images and flaky `Thread.sleep` TTL tests in
-downstream applications. Owner:
-`ZetaRuntimeHints`, `ZetaAnnotationAotProcessor`, `WorkerRuntimeHints`, `ZetaTestClock`.
 
 ## Executors
 
@@ -1077,9 +1084,10 @@ traffic, not a lifetime count) — stays a gauge. Registering a monotonic total 
 dashboards a flat line and breaks `rate()`. Owner: `ZetaMicrometerAutoConfiguration`,
 `WorkerDetectionMetrics`.
 
-An unstarted component reads as `0` on its counters and `-1` on the live gauges that deliberately
-expose absence. A counter never returns `-1`, because a negative sample is not a valid counter
-value.
+An unstarted or unsampled component reads as `0` on its counters and `Double.NaN` on live
+Micrometer gauges that deliberately expose absence (while `/actuator/zeta` JSON uses `-1` for
+`msSinceLastAnyHeartbeat`). A counter never returns `-1` or `NaN`, because neither is a valid
+monotonic counter value.
 
 **A gauge whose state object is a binder-created method reference must opt into a strong
 reference.** Micrometer's `Gauge` holds its state object weakly by default. The queue-depth and
@@ -1155,11 +1163,11 @@ were load-bearing traps (`SingleFlight.loadAsync` blocked the caller and batch `
 a serial loop). A helper with one call site is a private method, not a file.
 
 **The inbound-plane configuration keeps sync and decision settings as separate `@ConfigurationProperties` beans.**
-`CacheSyncProperties` (`zeta.sync.*`) and `DecisionProperties` (`zeta.decision.*`) expose only the
-minimal plane enablement switches (plus `sync-targets` / `max-clear-prefixes` on sync) without
-duplicating transport knobs: the transport owns frame limits, per-session bounds, and keep-alive, so
-a plane cannot give the App two places to configure one bound. Owner: `CacheSyncProperties`,
-`DecisionProperties`, `ZetaClusterAutoConfiguration`.
+`CacheSyncProperties` (`zeta.sync.*`: `enabled`, `flush-delay`, `jitter`) and `DecisionProperties`
+(`zeta.decision.*`: `enabled`, `jitter`) expose only the minimal plane switches and timing knobs
+without duplicating transport knobs: the transport owns frame limits, per-session bounds, and
+keep-alive, so a plane cannot give the App two places to configure one bound. Owner:
+`CacheSyncProperties`, `DecisionProperties`, `ZetaClusterAutoConfiguration`.
 
 **Published strategy SPIs stay interfaces.** `SyncPolicy` and `HeatPolicy` are
 documented in the README as caller-replaceable: the interface's default methods are the standard
@@ -1169,8 +1177,9 @@ policy/handler is the published seam. The same applies to `CacheLoader`, `BatchC
 `SyncListener`, and `HeatListener` — each has a real second implementation (test doubles, benchmark
 stubs, or caller-supplied loaders).
 
-**Small helpers live with their only caller.** The TTL-jitter arithmetic lives in `TtlPolicy`; a
-helper with one call site is a method with a name, not a file.
+**Small helpers live with their only caller.** The TTL-jitter arithmetic lives in `TtlPolicy`, and
+the scalar codec table (`KeyTemplate.ScalarCodec`) lives inside `KeyTemplate`; a helper with one
+call site is a method or nested class, not a standalone file.
 
 **Proxy classification is one helper, not three parallel ones.** `ProxySupport` owns the nested-proxy
 unwrap walk, the authoritative target class, the business-view choice and the plain/proxy tests.

@@ -72,15 +72,7 @@ final class SurgeTracker {
     BaselineSlot slot = slots.get(key, ignored -> new BaselineSlot(windowIdx));
     synchronized (slot) {
       if (windowIdx > slot.windowIdx) {
-        slot.ewmaBaseline = !Double.isFinite(slot.ewmaBaseline)
-          ? slot.currentSum
-          : ALPHA * slot.currentSum + DECAY * slot.ewmaBaseline;
-        long gap = windowIdx - slot.windowIdx - 1L;
-        if (gap >= MAX_DECAY_STEPS) {
-          slot.ewmaBaseline = 0.0d;
-        } else if (gap > 0L) {
-          slot.ewmaBaseline *= DECAY_POWERS[(int) gap];
-        }
+        slot.ewmaBaseline = slot.rolledBaseline(windowIdx);
         slot.windowIdx = windowIdx;
         slot.currentSum = count;
         return slot.ewmaBaseline;
@@ -108,17 +100,7 @@ final class SurgeTracker {
       return Double.POSITIVE_INFINITY;
     }
     synchronized (slot) {
-      if (windowIdx > slot.windowIdx) {
-        double baseline = !Double.isFinite(slot.ewmaBaseline)
-          ? slot.currentSum
-          : ALPHA * slot.currentSum + DECAY * slot.ewmaBaseline;
-        long gap = windowIdx - slot.windowIdx - 1L;
-        if (gap >= MAX_DECAY_STEPS) {
-          return 0.0d;
-        }
-        return gap > 0L ? baseline * DECAY_POWERS[(int) gap] : baseline;
-      }
-      return slot.ewmaBaseline;
+      return windowIdx > slot.windowIdx ? slot.rolledBaseline(windowIdx) : slot.ewmaBaseline;
     }
   }
 
@@ -135,6 +117,16 @@ final class SurgeTracker {
 
     BaselineSlot(long windowIdx) {
       this.windowIdx = windowIdx;
+    }
+
+    @GuardedBy("this")
+    double rolledBaseline(long targetWindowIdx) {
+      double baseline = !Double.isFinite(ewmaBaseline) ? currentSum : ALPHA * currentSum + DECAY * ewmaBaseline;
+      long gap = targetWindowIdx - windowIdx - 1L;
+      if (gap >= MAX_DECAY_STEPS) {
+        return 0.0d;
+      }
+      return gap > 0L ? baseline * DECAY_POWERS[(int) gap] : baseline;
     }
   }
 }

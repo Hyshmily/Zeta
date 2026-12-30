@@ -253,7 +253,7 @@ public class WarmConfiguration {
 }
 ```
 
-**前缀定向下行推送（`SubscriptionMode`）**：在集群模式下，每个 App 在 `DOWNLINK` 请求中发送 `PrefixSubscription`（运行期扩围时经 `UPLINK` 发送增量更新），使 Worker 仅向匹配会话（及 `WILDCARD` 会话）推送按 Key 归属的 `HOT`/`COOL` 决策、`HOT` 快照与同步帧。通过 `zeta.cluster.subscription-mode`（默认 `AUTO`，可选 `STRICT`、`ALL`）与 `zeta.cluster.subscriptions` 控制行为（见 [CONFIG §1](CONFIG.zh.md#1-部署激活与租户身份)）：`AUTO` 在边界可证时收敛为已声明/显式前缀，遇到未覆盖的写入、失效、`REPORT_ONLY`/潮汐 Key 时永久升级为 `"*"`（若未显式声明订阅且存在自定义监听器/策略、兜底 Loader 或无界注解，则直接以 `"*"` 启动，见 [EXTENSIONS §2](EXTENSIONS.zh.md#2-事件监听器heatlistenersynclistenerzetaerrorlistener)）；`STRICT` 仅接收已声明/显式前缀，遇到未覆盖写入仅告警一次且不升级；`ALL` 始终订阅 `"*"`。
+**前缀定向下行推送（`SubscriptionMode`）**：在集群模式下，每个 App 在 `DOWNLINK` 请求中发送 `PrefixSubscription`（运行期扩围时经 `UPLINK` 发送增量更新），使 Worker 仅向匹配会话（及 `WILDCARD` 会话）推送按 Key 归属的 `HOT`/`COOL` 决策、`HOT` 快照与同步帧。通过 `zeta.cluster.subscription-mode`（默认 `AUTO`，可选 `STRICT`、`ALL`）与 `zeta.cluster.subscriptions` 控制行为（见 [CONFIG §1](CONFIG.zh.md#1-部署激活与租户身份)）：`AUTO` 在边界可证时收敛为已声明/显式前缀，遇到未覆盖的 Key、前缀、写入、失效或 `REPORT_ONLY`/潮汐访问时永久升级为 `"*"`（若存在自定义监听器/策略且未显式声明订阅，或存在兜底 Loader、无界动态注解或无窄前缀集合，则直接以 `"*"` 启动，见 [EXTENSIONS §2](EXTENSIONS.zh.md#2-事件监听器heatlistenersynclistenerzetaerrorlistener)）；`STRICT` 仅接收已声明/显式前缀，遇到未覆盖 Key 或前缀仅告警一次且不升级；`ALL` 始终订阅 `"*"`。
 
 **常见陷阱**：
 

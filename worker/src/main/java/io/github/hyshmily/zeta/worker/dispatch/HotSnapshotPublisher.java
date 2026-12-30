@@ -16,7 +16,7 @@
 package io.github.hyshmily.zeta.worker.dispatch;
 
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
-import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.ByteWriter;
 import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
@@ -70,11 +70,11 @@ public final class HotSnapshotPublisher {
   /** Per-entry overhead besides UTF-8 key bytes: 5-byte length varint + 8-byte version. */
   private static final int ENTRY_OVERHEAD_BYTES = 13;
 
-  private final HotKeyRegistry registry;
+  private final AtomicLong snapshotIds = new AtomicLong(TimeSource.currentTimeMillis());
   private final WorkerBroadcaster broadcaster;
+  private final HotKeyRegistry registry;
   private final WorkerIdentity identity;
   private final long chunkBudget;
-  private final AtomicLong snapshotIds = new AtomicLong(TimeSource.currentTimeMillis());
 
   /**
    * @param registry               the HOT set every entry is filtered through
@@ -105,7 +105,7 @@ public final class HotSnapshotPublisher {
   }
 
   /** Samples the HOT set once and offers matching chunks to {@code target}. */
-  public void publish(SessionTarget target) {
+  public void publish(FrameSender.Target target) {
     publishAll(List.of(target));
   }
 
@@ -115,19 +115,19 @@ public final class HotSnapshotPublisher {
    * deduplicated; {@link PrefixSubscription#NONE} targets receive a single empty last chunk without
    * walking {@link HotKeyRegistry#hotEntries()}.
    */
-  public void publishAll(List<SessionTarget> targets) {
+  public void publishAll(List<FrameSender.Target> targets) {
     if (targets.isEmpty()) {
       return;
     }
-    List<SessionTarget> unique = deduplicate(targets);
+    List<FrameSender.Target> unique = deduplicate(targets);
     long nowMs = TimeSource.monotonicMillis();
     long fenceVersion = registry.lastDecisionVersion();
     long snapshotId = snapshotIds.incrementAndGet();
 
-    List<SessionTarget> noneTargets = null;
-    List<SessionTarget> activeTargets = null;
+    List<FrameSender.Target> noneTargets = null;
+    List<FrameSender.Target> activeTargets = null;
     boolean allWildcard = true;
-    for (SessionTarget target : unique) {
+    for (FrameSender.Target target : unique) {
       PrefixSubscription sub = target.subscription();
       if (sub.isEmpty()) {
         if (noneTargets == null) {
@@ -152,17 +152,8 @@ public final class HotSnapshotPublisher {
     if (activeTargets == null) {
       return;
     }
-    if (allWildcard) {
-      deliverAll(activeTargets, encodeWildcardChunks(nowMs, fenceVersion, snapshotId), snapshotId);
-      return;
-    }
 
-    LinkedHashMap<PrefixSubscription, GroupState> groups = new LinkedHashMap<>();
-    for (SessionTarget target : activeTargets) {
-      PrefixSubscription sub = target.subscription();
-      groups.computeIfAbsent(sub, GroupState::new).targets.add(target);
-    }
-    List<GroupState> states = new ArrayList<>(groups.values());
+    List<GroupState> states = groupActiveTargets(activeTargets, allWildcard);
     for (HE entry : registry.hotEntries()) {
       String key = entry.key();
       long version = broadcaster.publishedHotVersion(key, entry.version(), nowMs);
@@ -196,13 +187,24 @@ public final class HotSnapshotPublisher {
     }
   }
 
-  private static List<SessionTarget> deduplicate(List<SessionTarget> targets) {
+  private List<GroupState> groupActiveTargets(List<FrameSender.Target> activeTargets, boolean allWildcard) {
+    if (allWildcard) {
+      return List.of(new GroupState(PrefixSubscription.WILDCARD, activeTargets));
+    }
+    LinkedHashMap<PrefixSubscription, GroupState> groups = new LinkedHashMap<>();
+    for (FrameSender.Target target : activeTargets) {
+      groups.computeIfAbsent(target.subscription(), GroupState::new).targets.add(target);
+    }
+    return new ArrayList<>(groups.values());
+  }
+
+  private static List<FrameSender.Target> deduplicate(List<FrameSender.Target> targets) {
     if (targets.size() == 1) {
       return targets;
     }
-    Set<SessionTarget> seen = Collections.newSetFromMap(new IdentityHashMap<>(targets.size()));
-    List<SessionTarget> unique = new ArrayList<>(targets.size());
-    for (SessionTarget target : targets) {
+    Set<FrameSender.Target> seen = Collections.newSetFromMap(new IdentityHashMap<>(targets.size()));
+    List<FrameSender.Target> unique = new ArrayList<>(targets.size());
+    for (FrameSender.Target target : targets) {
       if (seen.add(target)) {
         unique.add(target);
       }
@@ -210,33 +212,9 @@ public final class HotSnapshotPublisher {
     return unique;
   }
 
-  private List<WireFrame> encodeWildcardChunks(long nowMs, long fenceVersion, long snapshotId) {
-    GroupState wildcard = new GroupState(PrefixSubscription.WILDCARD);
-    for (HE entry : registry.hotEntries()) {
-      String key = entry.key();
-      long version = broadcaster.publishedHotVersion(key, entry.version(), nowMs);
-      if (version == 0L) {
-        continue;
-      }
-      long cost = (long) ByteWriter.utf8Length(key) + ENTRY_OVERHEAD_BYTES;
-      if (cost > chunkBudget) {
-        log.warn(
-          "Skipping a hot key of {} chars: its {} encoded bytes cannot fit the {} byte snapshot chunk budget",
-          key.length(),
-          cost,
-          chunkBudget
-        );
-        continue;
-      }
-      wildcard.append(new HotSnapshot.Entry(key, version), cost, snapshotId, fenceVersion);
-    }
-    wildcard.finish(snapshotId, fenceVersion);
-    return wildcard.frames;
-  }
-
-  private static void deliverAll(List<SessionTarget> targets, List<WireFrame> frames, long snapshotId) {
+  private static void deliverAll(List<FrameSender.Target> targets, List<WireFrame> frames, long snapshotId) {
     int frameCount = frames.size();
-    for (SessionTarget target : targets) {
+    for (FrameSender.Target target : targets) {
       for (int i = 0; i < frameCount; i++) {
         if (target.send(frames.get(i)) > 0) {
           continue;
@@ -255,15 +233,20 @@ public final class HotSnapshotPublisher {
 
   private final class GroupState {
 
-    private final PrefixSubscription subscription;
     private final List<WireFrame> frames = new ArrayList<>(4);
-    private final List<SessionTarget> targets = new ArrayList<>();
+    private final PrefixSubscription subscription;
+    private final List<FrameSender.Target> targets;
     private @Nullable List<HotSnapshot.Entry> chunk;
     private long chunkBytes;
     private int chunkIndex;
 
     private GroupState(PrefixSubscription subscription) {
+      this(subscription, new ArrayList<>());
+    }
+
+    private GroupState(PrefixSubscription subscription, List<FrameSender.Target> targets) {
       this.subscription = subscription;
+      this.targets = targets;
     }
 
     private void append(HotSnapshot.Entry entry, long cost, long snapshotId, long fenceVersion) {

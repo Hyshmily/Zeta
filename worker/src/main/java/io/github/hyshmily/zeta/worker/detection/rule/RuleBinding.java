@@ -44,10 +44,6 @@ public final class RuleBinding {
     this(rule, new RuleCounters(), null, null, null);
   }
 
-  RuleBinding(HotKeyRule rule, RuleCounters counters, @Nullable SliceTotalWindow trafficWindow) {
-    this(rule, counters, trafficWindow, null, null);
-  }
-
   RuleBinding(
     HotKeyRule rule,
     RuleCounters counters,

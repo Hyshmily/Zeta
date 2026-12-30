@@ -121,7 +121,7 @@ public final class SubscriptionTracker {
       "Resolved downlink subscription: mode={}, wildcard={}, prefixes={}",
       mode,
       initial.isWildcard(),
-      initial.prefixes().size()
+      initial.prefixCount()
     );
     Consumer<PrefixSubscription> cb = listener;
     if (cb != null) {
@@ -185,11 +185,7 @@ public final class SubscriptionTracker {
 
   /** Observes one key outside the L1 read-hit fast path. */
   public void observeKey(String key) {
-    PrefixSubscription cur = current;
-    if (dormant(cur) || cur.matchesKey(key)) {
-      return;
-    }
-    handleUncovered("key", key, true);
+    observeTarget("key", key);
   }
 
   /** Observes a batch of keys from one tide flush with a single wildcard check. */
@@ -209,11 +205,7 @@ public final class SubscriptionTracker {
 
   /** Observes a prefix sweep or late annotation literal, requiring full ancestor coverage. */
   public void observePrefix(String prefix) {
-    PrefixSubscription cur = current;
-    if (dormant(cur) || cur.matchesKey(prefix)) {
-      return;
-    }
-    handleUncovered("prefix", prefix, true);
+    observeTarget("prefix", prefix);
   }
 
   /** Observes a late-scanned annotation with no proven static leading literal. */
@@ -222,6 +214,13 @@ public final class SubscriptionTracker {
       return;
     }
     handleUncovered("annotation", "<unbounded-dynamic-key>", false);
+  }
+
+  private void observeTarget(String kind, String target) {
+    PrefixSubscription cur = current;
+    if (!dormant(cur) && !cur.matchesKey(target)) {
+      handleUncovered(kind, target, true);
+    }
   }
 
   private boolean dormant(PrefixSubscription cur) {

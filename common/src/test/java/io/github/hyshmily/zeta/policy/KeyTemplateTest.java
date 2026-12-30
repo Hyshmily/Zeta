@@ -36,7 +36,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Pins {@link KeyPattern}, {@link ScalarCodec}, and {@link KeyTemplate} parsing, injectivity, and canonical codecs. */
+/** Pins {@link KeyPattern} and {@link KeyTemplate} parsing, injectivity, and canonical codecs. */
 @ZetaUnitTest
 class KeyTemplateTest {
 
@@ -277,9 +277,9 @@ class KeyTemplateTest {
 
   @Test
   void rejectsUnsupportedTypesAndEnforcesForwardContract() {
-    assertThat(ScalarCodec.of(EmptyEnum.class)).isNull();
-    assertThat(ScalarCodec.of(CustomTextEnum.class)).isNull();
-    assertThat(ScalarCodec.of(Object.class)).isNull();
+    assertThat(KeyTemplate.ScalarCodec.of(EmptyEnum.class)).isNull();
+    assertThat(KeyTemplate.ScalarCodec.of(CustomTextEnum.class)).isNull();
+    assertThat(KeyTemplate.ScalarCodec.of(Object.class)).isNull();
 
     KeyPattern.ParsedTemplate parsed = KeyPattern.parseTemplate("orders:{0}:{1}");
     KeyTemplate forwardOnly = KeyTemplate.compileForward(

@@ -228,9 +228,8 @@ public class DetectionPipeline {
     }
 
     boolean activeHot = registry.isHot(key);
-    ShadowTracker tracker = this.shadowTracker;
-    boolean hasShadow = tracker != null && view.hasShadowRules();
-    boolean shadowHot = hasShadow && tracker != null && tracker.isHot(key);
+    ShadowTracker tracker = view.hasShadowRules() ? this.shadowTracker : null;
+    boolean shadowHot = tracker != null && tracker.isHot(key);
     RuleBinding activeBinding = view.hasShareRules() || view.hasSurgeRules() ? view.resolveBinding(key) : null;
     if (activeBinding != null && activeBinding.hasShare()) {
       // Count every report (including already-hot and single-hit keys) in the rule's traffic total.
@@ -239,7 +238,7 @@ public class DetectionPipeline {
     double activeBaseline =
       activeBinding != null && activeBinding.hasSurge() ? activeBinding.recordSurge(key, nowSlice, count) : 0.0d;
 
-    RuleBinding shadowBinding = hasShadow ? view.resolveShadow(key) : null;
+    RuleBinding shadowBinding = tracker != null ? view.resolveShadow(key) : null;
     if (shadowBinding != null && shadowBinding.hasShare()) {
       shadowBinding.recordTraffic(nowSlice, count);
     }
@@ -247,13 +246,15 @@ public class DetectionPipeline {
       shadowBinding != null && shadowBinding.hasSurge() ? shadowBinding.recordSurge(key, nowSlice, count) : 0.0d;
 
     if (activeHot) {
-      if (!hasShadow || shadowBinding == null || shadowHot || !promoteAllowed) {
+      if (tracker == null || shadowBinding == null || shadowHot || !promoteAllowed) {
         detector.recordCountAtSlice(key, count, nowSlice);
         return;
       }
       // Active-hot key already bypasses cap and gate; read the sum from the single write for shadow.
       long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, true, true), count);
-      evaluateShadow(view, key, shadowBinding, sum, nowSlice, shadowBaseline, true);
+      if (matchIfEligible(shadowBinding, sum, nowSlice, shadowBaseline)) {
+        tracker.promote(key, shadowBinding, view);
+      }
       return;
     }
 
@@ -261,20 +262,17 @@ public class DetectionPipeline {
     boolean activeExactMatch =
       activeBinding != null ? activeBinding.rule().type() == MatchType.EXACT : activeExact != null;
     boolean shadowExactMatch = shadowBinding != null && shadowBinding.rule().type() == MatchType.EXACT;
-    boolean bypassGate = activeExactMatch || shadowExactMatch || shadowHot;
     if (!promoteAllowed) {
       detector.recordWarmingCountAtSlice(key, count, nowSlice, activeExactMatch || shadowExactMatch);
       return;
     }
+
+    boolean bypassGate = activeExactMatch || shadowExactMatch || shadowHot;
     long sum = Math.max(detector.addCountAtSlice(key, count, nowSlice, bypassGate, shadowHot), count);
 
     if (activeBinding != null) {
-      if (sum >= activeBinding.rule().hotCount()) {
-        long ruleTotal = activeBinding.hasShare() ? Math.max(activeBinding.trafficSum(nowSlice), sum) : 0L;
-        if (activeBinding.rule().eligible(sum, ruleTotal, activeBaseline)) {
-          activeBinding.recordMatch();
-          promote(key, activeBinding);
-        }
+      if (matchIfEligible(activeBinding, sum, nowSlice, activeBaseline)) {
+        promote(key, activeBinding);
       }
     } else {
       RuleBinding resolved = view.resolveIfEligible(key, sum, activeExact);
@@ -283,35 +281,26 @@ public class DetectionPipeline {
       }
     }
 
-    if (shadowBinding != null && !shadowHot) {
-      evaluateShadow(view, key, shadowBinding, sum, nowSlice, shadowBaseline, promoteAllowed);
+    if (
+      tracker != null &&
+      shadowBinding != null &&
+      !shadowHot &&
+      matchIfEligible(shadowBinding, sum, nowSlice, shadowBaseline)
+    ) {
+      tracker.promote(key, shadowBinding, view);
     }
   }
 
-  private void evaluateShadow(
-    RuleResolver.View view,
-    String key,
-    RuleBinding shadowBinding,
-    long sum,
-    long nowSlice,
-    double baseline,
-    boolean promoteAllowed
-  ) {
-    if (!promoteAllowed || sum < shadowBinding.rule().hotCount()) {
-      return;
+  private static boolean matchIfEligible(RuleBinding binding, long sum, long nowSlice, double baseline) {
+    if (sum < binding.rule().hotCount()) {
+      return false;
     }
-    long ruleTotal = shadowBinding.hasShare() ? Math.max(shadowBinding.trafficSum(nowSlice), sum) : 0L;
-    if (!shadowBinding.rule().eligible(sum, ruleTotal, baseline)) {
-      return;
+    long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
+    if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
+      return false;
     }
-    shadowBinding.recordMatch();
-    promoteShadow(view, key, shadowBinding);
-  }
-
-  private void promoteShadow(RuleResolver.View view, String key, RuleBinding shadowBinding) {
-    if (shadowTracker != null) {
-      shadowTracker.promote(key, shadowBinding, view);
-    }
+    binding.recordMatch();
+    return true;
   }
 
   /**
@@ -327,44 +316,38 @@ public class DetectionPipeline {
     }
     long nowSlice = detector.sliceIndex(TimeSource.monotonicMillis());
     RuleResolver.View view = rules.current();
-    ShadowTracker tracker = this.shadowTracker;
-    boolean hasShadow = tracker != null && view.hasShadowRules();
+    ShadowTracker tracker = view.hasShadowRules() ? this.shadowTracker : null;
     long[] promotedCount = new long[1];
     detector.forEachWindowAbove(nowSlice, view.warmWalkFloor(), (key, sum) -> {
       if (!keepPromoting.getAsBoolean()) {
         return;
       }
       if (!registry.isHot(key) && sum >= view.globalFloor()) {
-        RuleBinding binding;
-        if (!view.hasShareRules() && !view.hasSurgeRules()) {
-          binding = view.resolveIfEligible(key, sum);
-        } else {
-          binding = view.resolveBinding(key);
-          if (sum < binding.rule().hotCount()) {
-            binding = null;
-          } else {
-            long ruleTotal = binding.hasShare() ? Math.max(binding.trafficSum(nowSlice), sum) : 0L;
-            double baseline = binding.hasSurge() ? binding.currentSurgeBaseline(key, nowSlice) : 0.0d;
-            if (!binding.rule().eligible(sum, ruleTotal, baseline)) {
-              binding = null;
-            } else {
-              binding.recordMatch();
-            }
-          }
-        }
+        RuleBinding binding = resolveWarmActive(view, key, sum, nowSlice);
         if (binding != null && promote(key, binding)) {
           promotedCount[0]++;
         }
       }
-      if (hasShadow && tracker != null && !tracker.isHot(key) && keepPromoting.getAsBoolean()) {
+      if (tracker != null && !tracker.isHot(key) && keepPromoting.getAsBoolean()) {
         RuleBinding shadowBinding = view.resolveShadow(key);
         if (shadowBinding != null) {
           double baseline = shadowBinding.hasSurge() ? shadowBinding.currentSurgeBaseline(key, nowSlice) : 0.0d;
-          evaluateShadow(view, key, shadowBinding, sum, nowSlice, baseline, true);
+          if (matchIfEligible(shadowBinding, sum, nowSlice, baseline)) {
+            tracker.promote(key, shadowBinding, view);
+          }
         }
       }
     });
     return promotedCount[0];
+  }
+
+  private static @Nullable RuleBinding resolveWarmActive(RuleResolver.View view, String key, long sum, long nowSlice) {
+    if (!view.hasShareRules() && !view.hasSurgeRules()) {
+      return view.resolveIfEligible(key, sum);
+    }
+    RuleBinding binding = view.resolveBinding(key);
+    double baseline = binding.hasSurge() ? binding.currentSurgeBaseline(key, nowSlice) : 0.0d;
+    return matchIfEligible(binding, sum, nowSlice, baseline) ? binding : null;
   }
 
   private boolean promote(String key, RuleBinding binding) {

@@ -66,14 +66,17 @@ public class TransportProperties {
   /** Default Worker downlink micro-batch linger duration. */
   public static final Duration DEFAULT_BATCH_LINGER = Duration.ofMillis(2);
 
+  /** Maximum accepted Worker downlink micro-batch linger duration in milliseconds. */
+  public static final long MAX_BATCH_LINGER_MS = 100L;
+
   /** gRPC metadata header carrying the shared cluster auth token. */
   public static final String AUTH_HEADER = "x-zeta-auth";
 
   private static final long MIN_FRAME_BYTES = 1024L;
-  private static final long MAX_BATCH_LINGER_MS = 100L;
   private static final long MIN_KEEP_ALIVE_MS = 10_000L;
   private static final long MIN_KEEP_ALIVE_TIMEOUT_MS = 10L;
   private static final long DEFAULT_MAX_FRAME_BYTES = 8L * 1024L * 1024L;
+  private static final Duration MAX_BATCH_LINGER = Duration.ofMillis(MAX_BATCH_LINGER_MS);
 
   /** Worker listen port for the stream endpoint; {@code 0} binds an ephemeral port. */
   @Min(0)
@@ -255,52 +258,39 @@ public class TransportProperties {
   @JsonIgnore
   @AssertTrue(message = "zeta.transport.keep-alive-time must be >= 10s")
   public boolean isKeepAliveTimeValid() {
-    if (keepAliveTime == null) {
-      return false;
-    }
-    try {
-      return keepAliveTime.toMillis() >= MIN_KEEP_ALIVE_MS;
-    } catch (ArithmeticException e) {
-      return false;
-    }
+    return isAtLeastMillis(keepAliveTime, MIN_KEEP_ALIVE_MS);
   }
 
   /** Validates that {@link #keepAliveTimeout} is at least 10 milliseconds. */
   @JsonIgnore
   @AssertTrue(message = "zeta.transport.keep-alive-timeout must be >= 10ms")
   public boolean isKeepAliveTimeoutValid() {
-    if (keepAliveTimeout == null) {
-      return false;
-    }
-    try {
-      return keepAliveTimeout.toMillis() >= MIN_KEEP_ALIVE_TIMEOUT_MS;
-    } catch (ArithmeticException e) {
-      return false;
-    }
+    return isAtLeastMillis(keepAliveTimeout, MIN_KEEP_ALIVE_TIMEOUT_MS);
   }
 
   /** Validates that {@link #discoveryRefresh} is at least 1 millisecond. */
   @JsonIgnore
   @AssertTrue(message = "zeta.transport.discovery-refresh must be >= 1ms")
   public boolean isDiscoveryRefreshValid() {
-    if (discoveryRefresh == null) {
-      return false;
-    }
-    try {
-      return discoveryRefresh.toMillis() >= 1L;
-    } catch (ArithmeticException e) {
-      return false;
-    }
+    return isAtLeastMillis(discoveryRefresh, 1L);
   }
 
   /** Validates that {@link #batchLinger} lies in {@code [0ms, 100ms]}. */
   @JsonIgnore
   @AssertTrue(message = "zeta.transport.batch-linger must be between 0ms and 100ms")
   public boolean isBatchLingerValid() {
-    if (batchLinger == null || batchLinger.isNegative()) {
+    return batchLinger != null && !batchLinger.isNegative() && batchLinger.compareTo(MAX_BATCH_LINGER) <= 0;
+  }
+
+  private static boolean isAtLeastMillis(@Nullable Duration duration, long minMillis) {
+    if (duration == null) {
       return false;
     }
-    return batchLinger.compareTo(Duration.ofMillis(MAX_BATCH_LINGER_MS)) <= 0;
+    try {
+      return duration.toMillis() >= minMillis;
+    } catch (ArithmeticException e) {
+      return false;
+    }
   }
 
   /** Validates that {@link #authTokens} is non-null and contains no {@code null} or blank entries. */

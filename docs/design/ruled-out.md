@@ -458,8 +458,8 @@ removed the replacement that had just been installed under the same id: the new 
 HTTP/2 and silently received no decision. The empty-set removal was also a check-then-act race — a
 concurrent `open` could add to the set between `isEmpty()` and `remove(appName, sessions)` — and
 closing a displaced session inside the map's `compute` inverted the lock order against the
-broadcast's session write. The index is now one flat `instance -> session` map (the endpoint is
-single-tenant, so a tenant level would group sessions no broadcast can distinguish), removal is
+broadcast's session write. The index is now one flat `instance -> session` map (each tenant owns its own `SessionRegistry`, so
+a tenant level inside the registry would group sessions no broadcast can distinguish), removal is
 `remove(instanceId, session)` identity-checked, and close hooks run outside every bin lock. Owner:
 `SessionRegistry`.
 
@@ -614,10 +614,10 @@ path already dominated by the map lookup. `KeyWindow` stays. Owner: `SlidingWind
 the heartbeat and ordered by a wall-clock timestamp lets a restart or a scale-out outrank — and
 therefore overwrite — cluster-wide changes made earlier, because the fresh process's clock is
 always the newest; a rolling restart then silently resets the cluster to its YAML values. Rules
-stay local to each Worker: each Worker builds its `RuleResolver` once from its startup
-configuration, and cross-Worker consistency is observed through the `rulesHash` each detection
-endpoint reports,
-never negotiated.
+stay local to each Worker (loaded from startup configuration, file-watched hot-reloads, or
+authenticated local `/actuator/zeta/rules` mutations), and cross-Worker consistency is observed
+through the `rulesHash` each detection endpoint reports, never negotiated or gossiped across
+Workers.
 
 **A rule subsystem (blacklist/whitelist with `ZetaBlockedException`).** No in-tree caller; the
 three annotation verbs cover the declarative surface, and admission decisions belong to the
@@ -787,11 +787,11 @@ no object header or inflation path. Owner: `SlidingWindowDetector.advance`,
 
 **Starting the Worker's wheel and drain threads from their constructors.** _Ruled out._ It made the
 components runnable before the context had published the meter binder and the rest of the Worker,
-could leave those threads running through a failed refresh, and broke restart: `start()` was empty
-while the stopped threads were gone, so a container pause/resume silently disabled cooling and
-delivery. Both components now create their
-threads in `start()` and stop them once in `shutdown()`, which is also what keeps a blocked transport
-call from being joined twice on close. Owner: `CoolingScheduler`, `DecisionDispatcher`.
+could leave those threads running through a failed refresh, and left `start()` as a no-op if a
+stopped instance was ever restarted (silently disabling cooling and delivery). Both components now
+create their threads in `start()`, stop them once in `shutdown()`, and reject post-shutdown
+restarts explicitly, which also keeps a blocked transport call from being joined twice on close.
+Owner: `CoolingScheduler`, `DecisionDispatcher`.
 
 **An atomic seat ledger bounding the window table.** `SamplingReclaimer` reserved one seat per window
 before creation, released it from the tombstone CAS winner, and enforced the soft cap plus

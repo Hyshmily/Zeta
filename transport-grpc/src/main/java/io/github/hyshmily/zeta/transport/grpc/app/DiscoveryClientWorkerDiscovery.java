@@ -21,7 +21,6 @@ import io.github.hyshmily.zeta.transport.WorkerDiscovery;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.util.Internal;
 import java.net.URI;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -60,9 +59,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
   /** Prefix identifying Spring Cloud discovery URIs in {@code zeta.workers}. */
   static final String URI_SCHEME = "discovery://";
 
-  private static final Comparator<WorkerEndpoint> ENDPOINT_ORDER = Comparator.comparing(
-    WorkerEndpoint::host
-  ).thenComparingInt(WorkerEndpoint::port);
+  private static final Set<String> ALLOWED_QUERY_KEYS = Set.of("port-meta", "default-port", "group", "group-meta");
 
   private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
   private final AtomicBoolean badPortWarned = new AtomicBoolean();
@@ -99,21 +96,23 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
       configuredGroup == null ? null : WorkerUri.requireGroup(configuredGroup, "zeta.group");
     URI parsed = WorkerUri.parseServiceUri(rawUri, "discovery", URI_SCHEME, "discovery");
     QueryOptions options = parseQuery(parsed.getRawQuery(), rawUri, fallbackPort);
-    String effectiveGroup;
-    if (normalizedConfigured == null) {
-      effectiveGroup = options.group() != null ? options.group() : ZetaAppProperties.DEFAULT_GROUP;
-    } else if (options.group() != null && !options.group().equals(normalizedConfigured)) {
+    String optionGroup = options.group();
+    if (normalizedConfigured != null && optionGroup != null && !optionGroup.equals(normalizedConfigured)) {
       throw new IllegalArgumentException(
         "Worker discovery URI group '" +
-          options.group() +
+          optionGroup +
           "' conflicts with zeta.group '" +
           normalizedConfigured +
           "': " +
           rawUri
       );
-    } else {
-      effectiveGroup = normalizedConfigured;
     }
+    String effectiveGroup =
+      normalizedConfigured != null
+        ? normalizedConfigured
+        : optionGroup != null
+          ? optionGroup
+          : ZetaAppProperties.DEFAULT_GROUP;
     return new DiscoveryClientWorkerDiscovery(
       parsed.getHost(),
       options.portMetaKey(),
@@ -164,7 +163,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
 
   @Override
   public List<WorkerEndpoint> resolve() {
-    Set<WorkerEndpoint> unique = new TreeSet<>(ENDPOINT_ORDER);
+    Set<WorkerEndpoint> unique = new TreeSet<>(WorkerUri.ENDPOINT_ORDER);
     boolean sawBadPort = false;
     try {
       List<ServiceInstance> instances = client.getInstances(serviceId);
@@ -177,12 +176,12 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
           if (host == null || host.isBlank()) {
             continue;
           }
-          int port = resolvePort(instance);
+          int port = resolvePort(instance, host);
           if (port <= 0) {
             sawBadPort = true;
             continue;
           }
-          unique.add(new WorkerEndpoint(host.trim(), port));
+          unique.add(new WorkerEndpoint(host, port));
         }
       }
     } catch (RuntimeException e) {
@@ -229,7 +228,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     return group.equals(instanceGroup);
   }
 
-  private int resolvePort(ServiceInstance instance) {
+  private int resolvePort(ServiceInstance instance, String host) {
     Map<String, String> metadata = instance.getMetadata();
     String rawPort = metadata == null ? null : metadata.get(portMetaKey);
     if (rawPort == null || rawPort.isBlank()) {
@@ -243,7 +242,7 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
     } catch (NumberFormatException ignored) {
       // Reported by warnBadPort below.
     }
-    warnBadPort(instance.getHost(), rawPort);
+    warnBadPort(host, rawPort);
     return -1;
   }
 
@@ -268,58 +267,19 @@ public final class DiscoveryClientWorkerDiscovery implements WorkerDiscovery {
   }
 
   private static QueryOptions parseQuery(@Nullable String rawQuery, String uri, int fallbackPort) {
-    if (rawQuery == null || rawQuery.isEmpty()) {
+    Map<String, String> params = WorkerUri.parseQueryParams(rawQuery, "discovery", uri, ALLOWED_QUERY_KEYS);
+    if (params.isEmpty()) {
       return new QueryOptions(DEFAULT_PORT_META, fallbackPort, null, DEFAULT_GROUP_META);
     }
-    String groupMetaKey = null;
-    String portMetaKey = null;
-    int defaultPort = -1;
-    String group = null;
-    for (String param : rawQuery.split("&")) {
-      if (param.isEmpty()) {
-        continue;
-      }
-      int eq = param.indexOf('=');
-      if (eq <= 0 || eq == param.length() - 1) {
-        throw new IllegalArgumentException("Invalid query parameter in Worker discovery URI: " + uri);
-      }
-      String key = param.substring(0, eq);
-      String value = param.substring(eq + 1);
-      switch (key) {
-        case "port-meta" -> portMetaKey = WorkerUri.requireUniqueQueryValue(
-          portMetaKey,
-          "port-meta",
-          value,
-          "discovery",
-          uri
-        );
-        case "default-port" -> {
-          if (defaultPort != -1) {
-            throw new IllegalArgumentException("Duplicate default-port parameter in Worker discovery URI: " + uri);
-          }
-          defaultPort = WorkerUri.parsePort(value.trim(), "default-port", uri);
-        }
-        case "group" -> {
-          String unique = WorkerUri.requireUniqueQueryValue(group, "group", value, "discovery", uri);
-          group = WorkerUri.requireGroup(unique, "group");
-        }
-        case "group-meta" -> groupMetaKey = WorkerUri.requireUniqueQueryValue(
-          groupMetaKey,
-          "group-meta",
-          value,
-          "discovery",
-          uri
-        );
-        default -> throw new IllegalArgumentException(
-          "Worker discovery URI only supports port-meta, default-port, group, and group-meta, got: " + uri
-        );
-      }
-    }
+    String portMetaKey = params.get("port-meta");
+    String rawDefaultPort = params.get("default-port");
+    String rawGroup = params.get("group");
+    String groupMetaKey = params.get("group-meta");
     return new QueryOptions(
-      portMetaKey == null ? DEFAULT_PORT_META : portMetaKey,
-      defaultPort == -1 ? fallbackPort : defaultPort,
-      group,
-      groupMetaKey == null ? DEFAULT_GROUP_META : groupMetaKey
+      portMetaKey != null ? portMetaKey : DEFAULT_PORT_META,
+      rawDefaultPort != null ? WorkerUri.parsePort(rawDefaultPort, "default-port", uri) : fallbackPort,
+      rawGroup != null ? WorkerUri.requireGroup(rawGroup, "group") : null,
+      groupMetaKey != null ? groupMetaKey : DEFAULT_GROUP_META
     );
   }
 

@@ -447,13 +447,11 @@ public class WorkerListener {
       HeatLease grantedLease = result.grantedLease();
       if (grantedLease != null) {
         invokeHotPolicy(decision, result.newlyHot(), grantedLease, endedLease, fromSnapshot);
-      }
-      if (!listeners.isEmpty() && grantedLease != null) {
-        // An applied HOT always carries its lease; the guard is what proves that to the compiler
-        // instead of a dereference that would only fail on a broken invariant.
-        fireListeners("onHot", decision.key(), listener ->
-          listener.onHot(new HeatListener.HotEvent(grantedLease, result.newlyHot(), fromSnapshot))
-        );
+        if (!listeners.isEmpty()) {
+          fireListeners("onHot", decision.key(), listener ->
+            listener.onHot(new HeatListener.HotEvent(grantedLease, result.newlyHot(), fromSnapshot))
+          );
+        }
       }
     } else {
       invokeCoolPolicy(decision, endedLease, endReason, fromSnapshot);

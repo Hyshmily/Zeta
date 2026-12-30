@@ -28,6 +28,7 @@ import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.Merge;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -55,11 +56,13 @@ public final class KeyPolicyStore {
   private static final FrozenEntry[] EMPTY_ENTRIES = new FrozenEntry[0];
 
   private final ConcurrentMap<KeyPattern, ProgrammaticDeclaration> programmatic = new ConcurrentHashMap<>();
-  private final Set<String> explicitSubscriptions = new LinkedHashSet<>();
   private final Map<KeyPattern, TriggerOverride> yamlOverrides;
   private final ZetaCacheProperties cacheProperties;
   private final ZetaWarmProperties warmProperties;
   private final Object writeLock = new Object();
+
+  @GuardedBy("writeLock")
+  private final Set<String> explicitSubscriptions = new LinkedHashSet<>();
 
   private volatile @Nullable BatchCacheLoader<Object> fallbackBatchLoader;
   private volatile @Nullable CacheLoader<Object> fallbackLoader;
@@ -198,9 +201,7 @@ public final class KeyPolicyStore {
     }
     synchronized (writeLock) {
       assertNotFrozen("register subscriptions");
-      for (String prefix : prefixes) {
-        explicitSubscriptions.add(prefix);
-      }
+      Collections.addAll(explicitSubscriptions, prefixes);
     }
   }
 
@@ -279,30 +280,20 @@ public final class KeyPolicyStore {
     }
     nonExact.sort(KeyPattern.PRECEDENCE);
     int nonExactCount = nonExact.size();
-    String[] literals = EMPTY_STRINGS;
-    FrozenEntry[] prefixPolicies = EMPTY_ENTRIES;
-    KeyPattern[] nonExactPatterns = EMPTY_PATTERNS;
-    FrozenEntry[] nonExactPolicies = EMPTY_ENTRIES;
-    if (templateCount == 0) {
-      literals = new String[nonExactCount];
-      prefixPolicies = new FrozenEntry[nonExactCount];
-      for (int i = 0; i < nonExactCount; i++) {
-        KeyPattern pattern = nonExact.get(i);
+    String[] literals = templateCount == 0 && nonExactCount > 0 ? new String[nonExactCount] : EMPTY_STRINGS;
+    KeyPattern[] nonExactPatterns = templateCount > 0 ? nonExact.toArray(KeyPattern[]::new) : EMPTY_PATTERNS;
+    FrozenEntry[] nonExactPolicies = nonExactCount == 0 ? EMPTY_ENTRIES : new FrozenEntry[nonExactCount];
+    for (int i = 0; i < nonExactCount; i++) {
+      KeyPattern pattern = nonExact.get(i);
+      if (templateCount == 0) {
         literals[i] = pattern.literal();
-        prefixPolicies[i] = Objects.requireNonNull(byPattern.get(pattern));
       }
-    } else {
-      nonExactPatterns = nonExact.toArray(KeyPattern[]::new);
-      nonExactPolicies = new FrozenEntry[nonExactCount];
-      for (int i = 0; i < nonExactCount; i++) {
-        nonExactPolicies[i] = Objects.requireNonNull(byPattern.get(nonExactPatterns[i]));
-      }
+      nonExactPolicies[i] = Objects.requireNonNull(byPattern.get(pattern));
     }
 
     this.frozen = new FrozenSnapshot(
       Map.copyOf(exactPolicies),
       literals,
-      prefixPolicies,
       nonExactPatterns,
       nonExactPolicies,
       Map.copyOf(byPattern),
@@ -808,7 +799,6 @@ public final class KeyPolicyStore {
   private record FrozenSnapshot(
     Map<String, FrozenEntry> exactPolicies,
     String[] prefixesDesc,
-    FrozenEntry[] prefixPolicies,
     KeyPattern[] nonExactPatterns,
     FrozenEntry[] nonExactPolicies,
     Map<KeyPattern, FrozenEntry> byPattern,
@@ -827,11 +817,7 @@ public final class KeyPolicyStore {
           return exact;
         }
       }
-      if (nonExactPatterns.length == 0) {
-        int prefix = longestPrefixIndex(cacheKey);
-        return prefix < 0 ? defaultEntry : prefixPolicies[prefix];
-      }
-      int match = firstNonExactIndex(cacheKey);
+      int match = nonExactPatterns.length == 0 ? longestPrefixIndex(cacheKey) : firstNonExactIndex(cacheKey);
       return match < 0 ? defaultEntry : nonExactPolicies[match];
     }
 
@@ -840,8 +826,8 @@ public final class KeyPolicyStore {
         return cacheKey;
       }
       if (nonExactPatterns.length == 0) {
-        int prefix = longestPrefixIndex(cacheKey);
-        return prefix < 0 ? DEFAULT_SHARD : prefixesDesc[prefix];
+        int match = longestPrefixIndex(cacheKey);
+        return match < 0 ? DEFAULT_SHARD : prefixesDesc[match];
       }
       int match = firstNonExactIndex(cacheKey);
       return match < 0 ? DEFAULT_SHARD : nonExactPatterns[match].shardKey();

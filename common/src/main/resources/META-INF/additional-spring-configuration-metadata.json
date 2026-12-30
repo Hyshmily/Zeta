@@ -121,7 +121,8 @@
     },
     {
       "name": "zeta.warm.overrides",
-      "description": "Operator trigger overrides keyed by key pattern ('users:*', a composite template such as 'catalog:{0}:{1}', or an exact key). Overrides only prewarm/keep-warm triggers, never TTLs or loaders."
+      "description": "Operator trigger overrides keyed by key pattern ('users:*', a composite template such as 'catalog:{0}:{1}', or an exact key). Overrides only prewarm/keep-warm triggers, never TTLs or loaders.",
+      "defaultValue": {}
     },
     {
       "name": "zeta.circuit-breaker.enabled",
@@ -192,6 +193,18 @@
       "type": "java.lang.Integer",
       "description": "Minimum alive Workers for cluster health; 0 derives ceil(observed / 3) with floor 1.",
       "defaultValue": 0
+    },
+    {
+      "name": "zeta.cluster.subscription-mode",
+      "type": "io.github.hyshmily.zeta.policy.SubscriptionMode",
+      "description": "Downlink prefix subscription scoping mode (AUTO, STRICT, or ALL); active only when a cluster plane is enabled.",
+      "defaultValue": "AUTO"
+    },
+    {
+      "name": "zeta.cluster.subscriptions",
+      "type": "java.util.List<java.lang.String>",
+      "description": "Explicit literal downlink key prefixes (for example \"orders:\") or bare \"*\" subscribed in addition to declared patterns (max 4096 entries; embedded '*' is rejected).",
+      "defaultValue": []
     },
     {
       "name": "zeta.executors.core-pool-size",

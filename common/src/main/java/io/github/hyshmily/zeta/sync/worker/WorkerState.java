@@ -33,5 +33,10 @@ public enum WorkerState {
   /** Primary shard owner evaluating reports and broadcasting HOT/COOL decisions. */
   ACTIVE,
   /** Shutting down: excluded from new routing while preserving live leases for tail COOL delivery. */
-  DRAINING,
+  DRAINING;
+
+  /** Returns whichever of {@code this} and {@code incoming} is later in intra-epoch lifecycle order. */
+  public WorkerState advanceTo(WorkerState incoming) {
+    return incoming.ordinal() > ordinal() ? incoming : this;
+  }
 }

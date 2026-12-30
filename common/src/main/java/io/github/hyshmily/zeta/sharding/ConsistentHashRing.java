@@ -84,21 +84,21 @@ public class ConsistentHashRing {
   @Internal
   public static final class RingSnapshot {
 
-    /* Sorted hash values of all virtual nodes across {@code live}. */
+    /** Sorted hash values of all virtual nodes across {@code live}. */
     private final int[] hashes;
-    /* Index into {@code nodes} for each ring slot, aligned with {@code hashes}. */
+    /** Index into {@code nodes} for each ring slot, aligned with {@code hashes}. */
     private final int[] indexes;
-    /* Sorted physical node IDs: their index is the identity used by {@code warming} and dead-sets. */
+    /** Sorted physical node IDs: their index is the identity used by {@code warming} and dead-sets. */
     private final String[] nodes;
-    /* Per-node warming flag aligned with {@code nodes}, or {@code null} when no node is warming. */
+    /** Per-node warming flag aligned with {@code nodes}, or {@code null} when no node is warming. */
     private final boolean @Nullable [] warming;
-    /* True when at least one ACTIVE node is present in this snapshot. */
+    /** True when at least one ACTIVE node is present in this snapshot. */
     private final boolean hasActive;
-    /* Unmodifiable set of ACTIVE physical node IDs. */
+    /** Unmodifiable set of ACTIVE physical node IDs. */
     private final Set<String> active;
-    /* Unmodifiable set of WARMING physical node IDs. */
+    /** Unmodifiable set of WARMING physical node IDs. */
     private final Set<String> warmingNodes;
-    /* Unmodifiable union of ACTIVE and WARMING physical node IDs. */
+    /** Unmodifiable union of ACTIVE and WARMING physical node IDs. */
     private final Set<String> live;
 
     private RingSnapshot(
@@ -170,7 +170,8 @@ public class ConsistentHashRing {
      * admitted {@code WARMING} node only if no admitted {@code ACTIVE} node exists.
      */
     public @Nullable String locatePrimary(String key, Predicate<String> isAdmitted) {
-      if (hashes.length == 0) {
+      int slots = hashes.length;
+      if (slots == 0) {
         return null;
       }
       int start = slotFor(hashes, hash(key));
@@ -187,11 +188,14 @@ public class ConsistentHashRing {
       }
 
       int nodeCount = nodes.length;
-      long[] visited = new long[(nodeCount + 63) >>> 6];
-      visited[first >>> 6] |= 1L << (first & 63);
+      long visitedMask = nodeCount <= Long.SIZE ? 1L << first : 0L;
+      long[] visitedWords = nodeCount <= Long.SIZE ? null : new long[(nodeCount + 63) >>> 6];
+      if (visitedWords != null) {
+        visitedWords[first >>> 6] = 1L << (first & 63);
+      }
+
       int visitedCount = 1;
       int slot = start;
-      int slots = hashes.length;
       while (visitedCount < nodeCount) {
         if (++slot >= slots) {
           slot = 0;
@@ -200,13 +204,22 @@ public class ConsistentHashRing {
           break;
         }
         int node = indexes[slot];
-        int word = node >>> 6;
-        long bit = 1L << (node & 63);
-        if ((visited[word] & bit) != 0L) {
-          continue;
+        if (visitedWords == null) {
+          long bit = 1L << node;
+          if ((visitedMask & bit) != 0L) {
+            continue;
+          }
+          visitedMask |= bit;
+        } else {
+          int word = node >>> 6;
+          long bit = 1L << (node & 63);
+          if ((visitedWords[word] & bit) != 0L) {
+            continue;
+          }
+          visitedWords[word] |= bit;
         }
-        visited[word] |= bit;
         visitedCount++;
+
         String nodeId = nodes[node];
         boolean isWarming = mask != null && mask[node];
         if (!isWarming) {
@@ -218,6 +231,83 @@ public class ConsistentHashRing {
         }
       }
       return firstAdmittedWarming;
+    }
+
+    /**
+     * Walks distinct physical nodes clockwise from {@code key}'s slot against one monotonic clock
+     * sample. When {@code candidateOwner} is {@code null}, returns the first routable {@code ACTIVE}
+     * node or the first routable {@code WARMING} node if none is active. When {@code candidateOwner}
+     * is non-null, returns {@code candidateOwner} iff it is the first routable {@code ACTIVE} node
+     * or a routable {@code WARMING} node preceding it, else {@code null}.
+     */
+    private @Nullable String resolveOwner(String key, @Nullable String candidateOwner, HealthView healthView) {
+      int slots = hashes.length;
+      if (slots == 0) {
+        return null;
+      }
+
+      long now = TimeSource.monotonicMillis();
+      int start = slotFor(hashes, hash(key));
+      int first = indexes[start];
+      String firstId = nodes[first];
+      WorkerState firstState = healthView.routableStateOf(firstId, now);
+      if (firstState == WorkerState.ACTIVE) {
+        return candidateOwner == null || candidateOwner.equals(firstId) ? firstId : null;
+      }
+      if (firstState == WorkerState.WARMING && candidateOwner != null && candidateOwner.equals(firstId)) {
+        return firstId;
+      }
+
+      int nodeCount = nodes.length;
+      String firstWarming = candidateOwner == null && firstState == WorkerState.WARMING ? firstId : null;
+      long visitedMask = nodeCount <= Long.SIZE ? 1L << first : 0L;
+      long[] visitedWords = nodeCount <= Long.SIZE ? null : new long[(nodeCount + 63) >>> 6];
+      if (visitedWords != null) {
+        visitedWords[first >>> 6] = 1L << (first & 63);
+      }
+
+      int visitedCount = 1;
+      int slot = start;
+      while (visitedCount < nodeCount) {
+        if (++slot >= slots) {
+          slot = 0;
+        }
+        if (slot == start) {
+          break;
+        }
+        int node = indexes[slot];
+        if (visitedWords == null) {
+          long bit = 1L << node;
+          if ((visitedMask & bit) != 0L) {
+            continue;
+          }
+          visitedMask |= bit;
+        } else {
+          int word = node >>> 6;
+          long bit = 1L << (node & 63);
+          if ((visitedWords[word] & bit) != 0L) {
+            continue;
+          }
+          visitedWords[word] |= bit;
+        }
+        visitedCount++;
+
+        String nodeId = nodes[node];
+        WorkerState nodeState = healthView.routableStateOf(nodeId, now);
+        if (nodeState == WorkerState.ACTIVE) {
+          return candidateOwner == null || candidateOwner.equals(nodeId) ? nodeId : null;
+        }
+        if (nodeState == WorkerState.WARMING) {
+          if (candidateOwner != null) {
+            if (candidateOwner.equals(nodeId)) {
+              return nodeId;
+            }
+          } else if (firstWarming == null) {
+            firstWarming = nodeId;
+          }
+        }
+      }
+      return firstWarming;
     }
 
     /**
@@ -290,13 +380,9 @@ public class ConsistentHashRing {
   /** Current immutable ring snapshot, thread-safe via {@link AtomicReference}. */
   private final AtomicReference<RingSnapshot> currentState = new AtomicReference<>(EMPTY_SNAPSHOT);
 
-  /**
-   * The published snapshot. The reference starts at {@link #EMPTY_SNAPSHOT} and is only ever set to
-   * a non-null snapshot, so this never answers {@code null}.
-   */
+  /** The published snapshot; initialized to {@link #EMPTY_SNAPSHOT} and never set to {@code null}. */
   private RingSnapshot state() {
-    RingSnapshot ring = currentState.get();
-    return ring != null ? ring : EMPTY_SNAPSHOT;
+    return currentState.get();
   }
 
   /**
@@ -499,63 +585,16 @@ public class ConsistentHashRing {
    */
   public @Nullable String locateNode(String key, HealthView healthView) {
     RingSnapshot ring = state();
-    int[] hashes = ring.hashes;
-    int slots = hashes.length;
-    if (slots == 0) {
-      return null;
+    String target = ring.resolveOwner(key, null, healthView);
+    if (target == null && !ring.isEmpty()) {
+      log.debug(
+        "Completed a full ring cycle ({} slots) for key '{}' without finding a routable node, " +
+          "all ring nodes appear dead or draining. Discarding this key.",
+        ring.hashes.length,
+        key
+      );
     }
-
-    long now = TimeSource.monotonicMillis();
-    String[] nodes = ring.nodes;
-    int[] indexes = ring.indexes;
-    int start = slotFor(hashes, hash(key));
-    int first = indexes[start];
-    WorkerState firstState = healthView.routableStateOf(nodes[first], now);
-    if (firstState == WorkerState.ACTIVE) {
-      return nodes[first];
-    }
-
-    int nodeCount = nodes.length;
-    long[] visited = new long[(nodeCount + 63) >>> 6];
-    visited[first >>> 6] |= 1L << (first & 63);
-    String firstWarming = firstState == WorkerState.WARMING ? nodes[first] : null;
-    int visitedCount = 1;
-    int slot = start;
-
-    while (visitedCount < nodeCount) {
-      if (++slot >= slots) {
-        slot = 0;
-      }
-      if (slot == start) {
-        break;
-      }
-      int node = indexes[slot];
-      int word = node >>> 6;
-      long bit = 1L << (node & 63);
-      if ((visited[word] & bit) != 0L) {
-        continue;
-      }
-      visited[word] |= bit;
-      visitedCount++;
-      WorkerState nodeState = healthView.routableStateOf(nodes[node], now);
-      if (nodeState == WorkerState.ACTIVE) {
-        return nodes[node];
-      }
-      if (nodeState == WorkerState.WARMING && firstWarming == null) {
-        firstWarming = nodes[node];
-      }
-    }
-
-    if (firstWarming != null) {
-      return firstWarming;
-    }
-    log.debug(
-      "Completed a full ring cycle ({} slots) for key '{}' without finding a routable node, " +
-        "all ring nodes appear dead or draining. Discarding this key.",
-      slots,
-      key
-    );
-    return null;
+    return target;
   }
 
   /**
@@ -584,56 +623,7 @@ public class ConsistentHashRing {
    * newly activated Worker's live lease.
    */
   public boolean isOwner(String key, String candidateOwner, HealthView healthView) {
-    RingSnapshot ring = state();
-    int[] hashes = ring.hashes;
-    int slots = hashes.length;
-    if (slots == 0) {
-      return false;
-    }
-
-    long now = TimeSource.monotonicMillis();
-    String[] nodes = ring.nodes;
-    int[] indexes = ring.indexes;
-    int start = slotFor(hashes, hash(key));
-    int first = indexes[start];
-    WorkerState firstState = healthView.routableStateOf(nodes[first], now);
-    if (firstState == WorkerState.ACTIVE) {
-      return candidateOwner.equals(nodes[first]);
-    }
-    if (firstState == WorkerState.WARMING && candidateOwner.equals(nodes[first])) {
-      return true;
-    }
-
-    int nodeCount = nodes.length;
-    long[] visited = new long[(nodeCount + 63) >>> 6];
-    visited[first >>> 6] |= 1L << (first & 63);
-    int visitedCount = 1;
-    int slot = start;
-    while (visitedCount < nodeCount) {
-      if (++slot >= slots) {
-        slot = 0;
-      }
-      if (slot == start) {
-        break;
-      }
-      int node = indexes[slot];
-      int word = node >>> 6;
-      long bit = 1L << (node & 63);
-      if ((visited[word] & bit) != 0L) {
-        continue;
-      }
-      visited[word] |= bit;
-      visitedCount++;
-      String nodeId = nodes[node];
-      WorkerState nodeState = healthView.routableStateOf(nodeId, now);
-      if (nodeState == WorkerState.ACTIVE) {
-        return candidateOwner.equals(nodeId);
-      }
-      if (nodeState == WorkerState.WARMING && candidateOwner.equals(nodeId)) {
-        return true;
-      }
-    }
-    return false;
+    return state().resolveOwner(key, candidateOwner, healthView) != null;
   }
 
   /**

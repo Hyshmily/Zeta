@@ -18,7 +18,7 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.transport.ClientIdentityMatcher;
-import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.TransportProperties;
 import io.github.hyshmily.zeta.transport.grpc.ReloadableTls;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
@@ -64,7 +64,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -109,8 +108,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
 
   private final ReentrantLock lifecycleLock = new ReentrantLock();
   private final Supplier<ServerBuilder<?>> serverBuilderFactory;
-  private final Map<String, TenantEndpoint> tenants;
   private final @Nullable ReloadableTls reloadableTls;
+  private final Map<String, TenantEndpoint> tenants;
   private final @Nullable TenantEndpoint soleTenant;
   private final Object uplinkLock = new Object();
   private final boolean ownsLingerScheduler;
@@ -140,8 +139,8 @@ public final class GrpcWorkerServer implements AutoCloseable {
   private volatile int boundPort = -1;
 
   private volatile @Nullable Function<String, WireFrame> greeting;
-  private volatile @Nullable BiConsumer<String, SessionTarget> sessionOpened;
-  private volatile @Nullable BiConsumer<String, SessionTarget> subscriptionWidened;
+  private volatile @Nullable BiConsumer<String, FrameSender.Target> sessionOpened;
+  private volatile @Nullable BiConsumer<String, FrameSender.Target> subscriptionWidened;
 
   /**
    * Immutable server configuration covering single-tenant, multi-tenant, TLS, and test setups.
@@ -412,7 +411,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
    */
   public GrpcWorkerServer onSessionOpened(
     @Nullable Function<String, WireFrame> greeting,
-    @Nullable BiConsumer<String, SessionTarget> hook
+    @Nullable BiConsumer<String, FrameSender.Target> hook
   ) {
     lifecycleLock.lock();
     try {
@@ -428,7 +427,7 @@ public final class GrpcWorkerServer implements AutoCloseable {
   }
 
   /** Registers a callback invoked when a live session widens its subscription on the uplink. */
-  public GrpcWorkerServer onSubscriptionWidened(@Nullable BiConsumer<String, SessionTarget> hook) {
+  public GrpcWorkerServer onSubscriptionWidened(@Nullable BiConsumer<String, FrameSender.Target> hook) {
     lifecycleLock.lock();
     try {
       if (server != null || closed) {
@@ -792,9 +791,9 @@ public final class GrpcWorkerServer implements AutoCloseable {
       log.warn("Dropped non-additive TAG_SUBSCRIBE frame on uplink for app={}, instance={}", tenant, instanceId);
       return false;
     }
-    SessionTarget widened = endpoint.sessions.updateSubscription(instanceId, message.subscription(), true);
+    FrameSender.Target widened = endpoint.sessions.updateSubscription(instanceId, message.subscription(), true);
     if (widened != null) {
-      BiConsumer<String, SessionTarget> hook = subscriptionWidened;
+      BiConsumer<String, FrameSender.Target> hook = subscriptionWidened;
       if (hook != null) {
         try {
           hook.accept(tenant, widened);
@@ -881,9 +880,9 @@ public final class GrpcWorkerServer implements AutoCloseable {
       group,
       instanceId,
       openedSub.isWildcard(),
-      openedSub.prefixes().size()
+      openedSub.prefixCount()
     );
-    BiConsumer<String, SessionTarget> hook = sessionOpened;
+    BiConsumer<String, FrameSender.Target> hook = sessionOpened;
     if (hook != null) {
       try {
         hook.accept(tenant, endpoint.sessions.targetFor(session));
@@ -1036,33 +1035,45 @@ public final class GrpcWorkerServer implements AutoCloseable {
       String tenant = headers.get(TransportMethods.APP_NAME);
       String group = headers.get(TransportMethods.GROUP);
       String instance = headers.get(TransportMethods.INSTANCE_ID);
-      Status refusal;
       if (
         tenant == null || tenant.isBlank() || group == null || group.isBlank() || instance == null || instance.isBlank()
       ) {
-        refusal = Status.INVALID_ARGUMENT.withDescription("appName, group, and instanceId must not be blank");
-      } else if (!expectedGroup.equals(group)) {
-        refusal = Status.PERMISSION_DENIED.withDescription(
-          "this Worker serves group '" + expectedGroup + "', not '" + group + "'"
+        return reject(
+          call,
+          Status.INVALID_ARGUMENT.withDescription("appName, group, and instanceId must not be blank")
         );
-      } else {
-        TenantEndpoint endpoint = tenants.get(tenant);
-        if (endpoint == null) {
-          refusal = Status.PERMISSION_DENIED.withDescription("this Worker does not serve tenant '" + tenant + "'");
-        } else if (!endpoint.verifyAuthToken(headers.get(TransportMethods.AUTH_TOKEN))) {
-          refusal = Status.UNAUTHENTICATED.withDescription("invalid or missing auth token");
-        } else {
-          refusal = verifyPeerIdentity(call, tenant, endpoint);
-          if (refusal == null) {
-            Context context = Context.current()
-              .withValue(TransportMethods.PEER_APP_NAME, tenant)
-              .withValue(TransportMethods.PEER_GROUP, group)
-              .withValue(TransportMethods.PEER_INSTANCE_ID, instance);
-            return Contexts.interceptCall(context, call, headers, next);
-          }
-        }
+      }
+      if (!expectedGroup.equals(group)) {
+        return reject(
+          call,
+          Status.PERMISSION_DENIED.withDescription(
+            "this Worker serves group '" + expectedGroup + "', not '" + group + "'"
+          )
+        );
+      }
+      TenantEndpoint endpoint = tenants.get(tenant);
+      if (endpoint == null) {
+        return reject(
+          call,
+          Status.PERMISSION_DENIED.withDescription("this Worker does not serve tenant '" + tenant + "'")
+        );
+      }
+      if (!endpoint.verifyAuthToken(headers.get(TransportMethods.AUTH_TOKEN))) {
+        return reject(call, Status.UNAUTHENTICATED.withDescription("invalid or missing auth token"));
+      }
+      Status certRefusal = verifyPeerIdentity(call, tenant, endpoint);
+      if (certRefusal != null) {
+        return reject(call, certRefusal);
       }
 
+      Context context = Context.current()
+        .withValue(TransportMethods.PEER_APP_NAME, tenant)
+        .withValue(TransportMethods.PEER_GROUP, group)
+        .withValue(TransportMethods.PEER_INSTANCE_ID, instance);
+      return Contexts.interceptCall(context, call, headers, next);
+    }
+
+    private static <ReqT, RespT> ServerCall.Listener<ReqT> reject(ServerCall<ReqT, RespT> call, Status refusal) {
       call.close(refusal, new Metadata());
       log.warn("Rejected {} handshake: {}", call.getMethodDescriptor().getBareMethodName(), refusal.getDescription());
       return new ServerCall.Listener<>() {};

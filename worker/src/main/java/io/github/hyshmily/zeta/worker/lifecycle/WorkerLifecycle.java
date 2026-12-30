@@ -19,7 +19,6 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.sync.worker.WorkerState;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
-import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -51,8 +50,8 @@ public final class WorkerLifecycle implements AutoCloseable {
   private final CopyOnWriteArrayList<Runnable> activatedHooks = new CopyOnWriteArrayList<>();
   private final Consumer<BooleanSupplier> promoteWarmKeys;
   private final ScheduledExecutorService controlScheduler;
-  private final Consumer<WorkerState> emitHeartbeat;
   private final Object transitionLock = new Object();
+  private final Consumer<WorkerState> emitHeartbeat;
   private final Executor activationExecutor;
   private final long warmupDurationMs;
   private final String appName;
@@ -91,12 +90,12 @@ public final class WorkerLifecycle implements AutoCloseable {
     if (warmupDurationMs < 0L) {
       throw new IllegalArgumentException("warmupDurationMs must be >= 0, got " + warmupDurationMs);
     }
-    this.appName = Objects.requireNonNull(appName, "appName must not be null");
+    this.appName = appName;
     this.warmupDurationMs = warmupDurationMs;
-    this.controlScheduler = Objects.requireNonNull(controlScheduler, "controlScheduler must not be null");
-    this.activationExecutor = Objects.requireNonNull(activationExecutor, "activationExecutor must not be null");
-    this.emitHeartbeat = Objects.requireNonNull(emitHeartbeat, "emitHeartbeat must not be null");
-    this.promoteWarmKeys = Objects.requireNonNull(promoteWarmKeys, "promoteWarmKeys must not be null");
+    this.controlScheduler = controlScheduler;
+    this.activationExecutor = activationExecutor;
+    this.emitHeartbeat = emitHeartbeat;
+    this.promoteWarmKeys = promoteWarmKeys;
     boolean startActive = warmupDurationMs == 0L;
     this.state = startActive ? WorkerState.ACTIVE : WorkerState.WARMING;
     this.promoteEnabled = startActive;
@@ -144,7 +143,7 @@ public final class WorkerLifecycle implements AutoCloseable {
 
   /** Registers a hook executed on {@code activationExecutor} after transitioning to {@code ACTIVE}. */
   public void onActivated(Runnable hook) {
-    activatedHooks.add(Objects.requireNonNull(hook, "hook must not be null"));
+    activatedHooks.add(hook);
   }
 
   /**
@@ -180,10 +179,7 @@ public final class WorkerLifecycle implements AutoCloseable {
       if (state == WorkerState.DRAINING) {
         return;
       }
-      promoteEnabled = false;
-      state = WorkerState.DRAINING;
-      warmupEndsAtMonoMs = 0L;
-      cancelWarmupFuture();
+      enterDrainingLocked();
       emitHeartbeatSafely(WorkerState.DRAINING);
     }
     log.info("Worker entered DRAINING state for tenant '{}'", appName);
@@ -197,11 +193,16 @@ public final class WorkerLifecycle implements AutoCloseable {
         return;
       }
       closed = true;
-      promoteEnabled = false;
-      state = WorkerState.DRAINING;
-      warmupEndsAtMonoMs = 0L;
-      cancelWarmupFuture();
+      enterDrainingLocked();
     }
+  }
+
+  @GuardedBy("transitionLock")
+  private void enterDrainingLocked() {
+    promoteEnabled = false;
+    state = WorkerState.DRAINING;
+    warmupEndsAtMonoMs = 0L;
+    cancelWarmupFuture();
   }
 
   private void completeWarmup() {

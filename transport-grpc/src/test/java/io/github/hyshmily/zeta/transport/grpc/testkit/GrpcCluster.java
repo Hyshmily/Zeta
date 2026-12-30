@@ -18,7 +18,7 @@ package io.github.hyshmily.zeta.transport.grpc.testkit;
 import io.github.hyshmily.zeta.autoconfigure.ZetaAppProperties;
 import io.github.hyshmily.zeta.sync.worker.WorkerHeartbeatMessage;
 import io.github.hyshmily.zeta.testkit.sync.Await;
-import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.WorkerEndpoint;
 import io.github.hyshmily.zeta.transport.grpc.TransportTuning;
 import io.github.hyshmily.zeta.transport.grpc.app.GrpcAppLinks;
@@ -346,7 +346,7 @@ public final class GrpcCluster implements AutoCloseable {
       }
       SessionHook hook = builder.workerSessionHooks.get(w);
       if (hook != null) {
-        Consumer<SessionTarget> onOpened = hook.onOpened();
+        Consumer<FrameSender.Target> onOpened = hook.onOpened();
         worker.onSessionOpened(
           hook.greeting() == null ? null : ignored -> hook.greeting().get(),
           onOpened == null ? null : (ignored, target) -> onOpened.accept(target)
@@ -488,7 +488,7 @@ public final class GrpcCluster implements AutoCloseable {
     return ((long) appIdx << 32) | (workerIdx & 0xFFFF_FFFFL);
   }
 
-  private record SessionHook(@Nullable Supplier<WireFrame> greeting, @Nullable Consumer<SessionTarget> onOpened) {}
+  private record SessionHook(@Nullable Supplier<WireFrame> greeting, @Nullable Consumer<FrameSender.Target> onOpened) {}
 
   /** Programmatic builder for configuring and launching an in-process {@link GrpcCluster}. */
   public static final class Builder {
@@ -584,7 +584,7 @@ public final class GrpcCluster implements AutoCloseable {
     public Builder workerSessionOpened(
       int workerIdx,
       @Nullable Supplier<WireFrame> greeting,
-      @Nullable Consumer<SessionTarget> onOpened
+      @Nullable Consumer<FrameSender.Target> onOpened
     ) {
       workerSessionHooks.put(workerIdx, new SessionHook(greeting, onOpened));
       return this;

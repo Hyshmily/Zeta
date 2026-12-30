@@ -70,6 +70,8 @@ public final class SnapshotStore {
     .thenComparingLong(HotspotSnapshot.Entry::hotDurationMs)
     .thenComparing(HotspotSnapshot.Entry::key, Comparator.reverseOrder());
 
+  private static final Comparator<HotspotSnapshot.Entry> BEST_FIRST = WORSE_FIRST.reversed();
+
   private final ReentrantLock fileLock = new ReentrantLock();
   private final WorkerDetectionMetrics metrics;
   private final SlidingWindowDetector detector;
@@ -197,7 +199,7 @@ public final class SnapshotStore {
     }
 
     List<HotspotSnapshot.Entry> ordered = new ArrayList<>(heap);
-    ordered.sort(WORSE_FIRST.reversed());
+    ordered.sort(BEST_FIRST);
     return new HotspotSnapshot(HotspotSnapshot.VERSION, appName, workerId, epoch, nowWall, window.windowMs(), ordered);
   }
 
@@ -211,25 +213,16 @@ public final class SnapshotStore {
     try {
       HotspotSnapshot snapshot = capture(maxEntries);
       int count = snapshot.entries().size();
-      if (autoExport && count == 0) {
-        metrics.recordSnapshotExport(WorkerDetectionMetrics.SnapshotExportOutcome.EMPTY, 0);
-        lastExport = new ExportStatus("empty", 0, snapshot.exportedAtMs(), false, null);
-        return snapshot;
+      boolean persist = fileEnabled && !(autoExport && count == 0);
+      if (persist) {
+        writeAtomically(snapshot);
       }
-      if (!fileEnabled) {
-        metrics.recordSnapshotExport(
-          count == 0
-            ? WorkerDetectionMetrics.SnapshotExportOutcome.EMPTY
-            : WorkerDetectionMetrics.SnapshotExportOutcome.OK,
-          count
-        );
-        lastExport = new ExportStatus(count == 0 ? "empty" : "ok", count, snapshot.exportedAtMs(), false, null);
-        return snapshot;
-      }
-
-      writeAtomically(snapshot);
-      metrics.recordSnapshotExport(WorkerDetectionMetrics.SnapshotExportOutcome.OK, count);
-      lastExport = new ExportStatus("ok", count, snapshot.exportedAtMs(), true, null);
+      WorkerDetectionMetrics.SnapshotExportOutcome outcome =
+        count == 0 && (autoExport || !fileEnabled)
+          ? WorkerDetectionMetrics.SnapshotExportOutcome.EMPTY
+          : WorkerDetectionMetrics.SnapshotExportOutcome.OK;
+      metrics.recordSnapshotExport(outcome, count);
+      lastExport = new ExportStatus(outcome.tag(), count, snapshot.exportedAtMs(), persist, null);
       return snapshot;
     } catch (RuntimeException | IOException e) {
       String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
@@ -378,7 +371,7 @@ public final class SnapshotStore {
     }
 
     List<HotspotSnapshot.Entry> ordered = new ArrayList<>(dedup.values());
-    ordered.sort(WORSE_FIRST.reversed());
+    ordered.sort(BEST_FIRST);
     if (ordered.size() > effectiveLimit) {
       ordered = new ArrayList<>(ordered.subList(0, effectiveLimit));
     }

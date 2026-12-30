@@ -472,36 +472,17 @@ public class ZetaAutoConfiguration {
 
       SubscriptionTracker tracker = subscriptionTrackerProvider.getIfAvailable();
       if (tracker != null) {
-        PlanResolver resolver = planResolverProvider.getIfAvailable();
-        Set<String> annotationPrefixes = resolver != null ? resolver.staticPrefixes() : Set.of();
-        boolean unboundedDynamicKey = resolver != null && resolver.hasUnboundedDynamicKey();
-        String callbackReason = customCallbackReason(
+        wireSubscriptionTracker(
+          tracker,
+          store,
+          hotKeyCache,
+          accessCounter,
+          planResolverProvider.getIfAvailable(),
           heatListenersProvider,
           syncListenersProvider,
           heatPolicyProvider,
           syncPolicyProvider
         );
-        tracker.resolve(
-          store.explicitSubscriptions(),
-          store.declaredPrefixes(),
-          annotationPrefixes,
-          unboundedDynamicKey,
-          store.hasFallbackLoader(),
-          callbackReason != null,
-          callbackReason
-        );
-        hotKeyCache.setKeyObserver(tracker::observeKey);
-        hotKeyCache.setPrefixObserver(tracker::observePrefix);
-        accessCounter.setKeyObservers(tracker::observeKey, tracker::observeKeys);
-        if (resolver != null) {
-          resolver.setSubscriptionObserver(prefix -> {
-            if (prefix == null) {
-              tracker.observeUnbounded();
-            } else {
-              tracker.observePrefix(prefix);
-            }
-          });
-        }
       }
 
       KeepWarm scheduler = keepWarm.getIfAvailable();
@@ -511,6 +492,49 @@ public class ZetaAutoConfiguration {
         hotKeyDetector.setAdmittedSink(scheduler::onLocalAdmitted);
       }
     };
+  }
+
+  private static void wireSubscriptionTracker(
+    SubscriptionTracker tracker,
+    KeyPolicyStore store,
+    HotKeyCache hotKeyCache,
+    AccessCounter accessCounter,
+    @Nullable PlanResolver resolver,
+    ObjectProvider<HeatListener> heatListenersProvider,
+    ObjectProvider<SyncListener> syncListenersProvider,
+    ObjectProvider<HeatPolicy> heatPolicyProvider,
+    ObjectProvider<SyncPolicy> syncPolicyProvider
+  ) {
+    Set<String> annotationPrefixes = resolver != null ? resolver.staticPrefixes() : Set.of();
+    boolean unboundedDynamicKey = resolver != null && resolver.hasUnboundedDynamicKey();
+    String callbackReason = customCallbackReason(
+      heatListenersProvider,
+      syncListenersProvider,
+      heatPolicyProvider,
+      syncPolicyProvider
+    );
+    tracker.resolve(
+      store.explicitSubscriptions(),
+      store.declaredPrefixes(),
+      annotationPrefixes,
+      unboundedDynamicKey,
+      store.hasFallbackLoader(),
+      callbackReason != null,
+      callbackReason
+    );
+
+    hotKeyCache.setKeyObserver(tracker::observeKey);
+    hotKeyCache.setPrefixObserver(tracker::observePrefix);
+    accessCounter.setKeyObservers(tracker::observeKey, tracker::observeKeys);
+    if (resolver != null) {
+      resolver.setSubscriptionObserver(prefix -> {
+        if (prefix == null) {
+          tracker.observeUnbounded();
+        } else {
+          tracker.observePrefix(prefix);
+        }
+      });
+    }
   }
 
   private static @Nullable String customCallbackReason(

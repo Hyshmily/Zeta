@@ -27,7 +27,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.Hashtable;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -68,9 +67,10 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
 
   private static final int DEFAULT_NDOTS = 1;
   private static final int MAX_NDOTS = 15;
-  private static final Path RESOLV_CONF = Path.of("/etc/resolv.conf");
-  private static final Pattern WHITESPACE = Pattern.compile("\\s+");
   private static final String[] SRV = { "SRV" };
+  private static final Path RESOLV_CONF = Path.of("/etc/resolv.conf");
+  private static final Set<String> ALLOWED_QUERY_KEYS = Set.of("port");
+  private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
   /** Bounded JNDI environment so a broken resolver cannot block refresh threads indefinitely. */
   private static final Map<String, String> JNDI_ENV = Map.of(
@@ -115,8 +115,8 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
    */
   public static DnsWorkerDiscovery fromUri(String uri, int fallbackPort) {
     URI parsed = WorkerUri.parseServiceUri(uri, "dns", URI_SCHEME, "DNS");
-    String portName = parsePortQuery(parsed.getRawQuery(), uri);
-    return new DnsWorkerDiscovery(parsed.getHost(), portName, fallbackPort);
+    String portName = WorkerUri.parseQueryParams(parsed.getRawQuery(), "DNS", uri, ALLOWED_QUERY_KEYS).get("port");
+    return new DnsWorkerDiscovery(parsed.getHost(), portName != null ? portName : DEFAULT_PORT_NAME, fallbackPort);
   }
 
   /**
@@ -208,9 +208,7 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
 
   @Override
   public List<WorkerEndpoint> resolve() {
-    Set<WorkerEndpoint> unique = new TreeSet<>(
-      Comparator.comparing(WorkerEndpoint::host).thenComparingInt(WorkerEndpoint::port)
-    );
+    Set<WorkerEndpoint> unique = new TreeSet<>(WorkerUri.ENDPOINT_ORDER);
     try {
       for (String candidate : candidates) {
         List<String> records = lookup.lookup("_" + portName + "._tcp." + candidate);
@@ -231,7 +229,7 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
         List<String> addresses = addressLookup.lookup(candidate);
         for (String address : addresses) {
           if (address != null && !address.isBlank()) {
-            unique.add(new WorkerEndpoint(address.trim(), fallbackPort));
+            unique.add(new WorkerEndpoint(address, fallbackPort));
           }
         }
 
@@ -349,32 +347,6 @@ public final class DnsWorkerDiscovery implements WorkerDiscovery {
       }
     }
     return count;
-  }
-
-  private static String parsePortQuery(@Nullable String rawQuery, String uri) {
-    if (rawQuery == null || rawQuery.isEmpty()) {
-      return DEFAULT_PORT_NAME;
-    }
-
-    String portName = null;
-    for (String param : rawQuery.split("&")) {
-      if (param.isEmpty()) {
-        continue;
-      }
-
-      int eq = param.indexOf('=');
-      if (eq <= 0 || eq == param.length() - 1) {
-        throw new IllegalArgumentException("Invalid query parameter in Worker DNS URI: " + uri);
-      }
-
-      String key = param.substring(0, eq);
-      String value = param.substring(eq + 1);
-      if (!"port".equals(key)) {
-        throw new IllegalArgumentException("Worker DNS URI only supports non-blank ?port=<portName>, got: " + uri);
-      }
-      portName = WorkerUri.requireUniqueQueryValue(portName, "port", value, "DNS", uri);
-    }
-    return portName == null ? DEFAULT_PORT_NAME : portName;
   }
 
   private static @Nullable WorkerEndpoint parseSrv(String record) {

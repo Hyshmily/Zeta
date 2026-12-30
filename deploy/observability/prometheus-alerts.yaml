@@ -84,3 +84,13 @@ spec:
           annotations:
             summary: "Zeta Worker is dropping HOT/COOL decisions"
             description: "Tenant {{ $labels.app }} on {{ $labels.instance }} is dropping {{ $labels.kind }} decisions on publish failure, saturation, or shutdown."
+        # Worker failed to persist an organic HOT snapshot to disk; check snapshot directory permissions and available disk space.
+        # Worker 将自然热点快照持久化到磁盘失败；请检查快照目录权限与可用磁盘空间。
+        - alert: ZetaWorkerSnapshotExportFailed
+          expr: increase(zeta_worker_snapshot_exports_total{outcome="failed"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Zeta Worker failed to export a hotspot snapshot"
+            description: "Tenant {{ $labels.app }} on {{ $labels.instance }} recorded one or more failed hotspot snapshot exports in the last 15m."

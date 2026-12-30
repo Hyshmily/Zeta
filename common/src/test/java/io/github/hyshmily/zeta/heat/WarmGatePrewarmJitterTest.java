@@ -140,4 +140,31 @@ class WarmGatePrewarmJitterTest {
     }
     assertThat(outcome).isEqualTo(WarmOutcome.SATURATED);
   }
+
+  @Test
+  void jitterShortCircuitsMissingLoaderAndOffTriggerWithoutScheduling() {
+    KeyPolicyStore store = new KeyPolicyStore(new ZetaCacheProperties(), new ZetaWarmProperties());
+    store.registerProgrammaticPattern(KeyPattern.parse("off:*"), HeatTrigger.OFF, null, key -> "v", null, null);
+    store.validateAndFreeze();
+
+    HotKeyCache cache = mock(HotKeyCache.class);
+    when(cache.hasLiveEntry("resident:noloader")).thenReturn(true);
+    when(cache.hasLiveEntry("off:resident")).thenReturn(true);
+    HeatView heatView = mock(HeatView.class);
+    ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
+
+    assertThat(
+      WarmGate.prewarm("noloader:1", store, cache, heatView, 5_000L, scheduler).toCompletableFuture().join()
+    ).isEqualTo(WarmOutcome.NO_LOADER);
+    assertThat(
+      WarmGate.prewarm("resident:noloader", store, cache, heatView, 5_000L, scheduler).toCompletableFuture().join()
+    ).isEqualTo(WarmOutcome.NO_LOADER);
+    assertThat(
+      WarmGate.prewarm("off:1", store, cache, heatView, 5_000L, scheduler).toCompletableFuture().join()
+    ).isEqualTo(WarmOutcome.TRIGGER_REJECTED);
+    assertThat(
+      WarmGate.prewarm("off:resident", store, cache, heatView, 5_000L, scheduler).toCompletableFuture().join()
+    ).isEqualTo(WarmOutcome.TRIGGER_REJECTED);
+    assertThat(scheduler.pendingCount()).isZero();
+  }
 }

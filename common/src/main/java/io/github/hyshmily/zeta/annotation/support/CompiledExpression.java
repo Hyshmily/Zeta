@@ -15,7 +15,8 @@
  */
 package io.github.hyshmily.zeta.annotation.support;
 
-import io.github.hyshmily.zeta.policy.ScalarCodec;
+import io.github.hyshmily.zeta.policy.KeyPattern;
+import io.github.hyshmily.zeta.policy.KeyTemplate;
 import io.github.hyshmily.zeta.util.Internal;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -258,9 +259,10 @@ public final class CompiledExpression {
    *
    * @param literals       {@code slots.length + 1} literal segments
    * @param slots          non-varargs parameter slot indices
-   * @param canBeContainer whether each slot's declared type can hold a container at runtime
+   * @param canBeContainer per-slot container-check flags, or {@code null} when every slot is a
+   *                       statically non-container type
    */
-  public record ConcatTemplate(String[] literals, int[] slots, boolean[] canBeContainer) {}
+  public record ConcatTemplate(String[] literals, int[] slots, boolean @Nullable [] canBeContainer) {}
 
   /**
    * Walks the leftmost {@link OpPlus} spine and returns its proven non-blank leading
@@ -292,27 +294,37 @@ public final class CompiledExpression {
       return null;
     }
     SpelNode root = spel.getAST();
-    if (!(root instanceof OpPlus) || checkConcat(root, method, bindings) != CONCAT_STRING) {
+    if (!(root instanceof OpPlus)) {
       return null;
     }
+    Class<?>[] paramTypes = method.getParameterTypes();
+    if (checkConcat(root, method, bindings, paramTypes) != CONCAT_STRING) {
+      return null;
+    }
+
     List<String> literals = new ArrayList<>(4);
     List<Integer> slots = new ArrayList<>(3);
     StringBuilder pending = new StringBuilder();
     flattenConcat(root, method, bindings, literals, slots, pending);
     literals.add(pending.toString());
+
     int slotCount = slots.size();
     int[] slotArray = new int[slotCount];
-    boolean[] containerChecks = new boolean[slotCount];
-    Class<?>[] paramTypes = method.getParameterTypes();
+    boolean[] containerChecks = null;
     for (int i = 0; i < slotCount; i++) {
       int slot = slots.get(i);
       slotArray[i] = slot;
-      containerChecks[i] = ScalarCodec.canBeContainer(paramTypes[slot]);
+      if (KeyTemplate.canBeContainer(paramTypes[slot])) {
+        if (containerChecks == null) {
+          containerChecks = new boolean[slotCount];
+        }
+        containerChecks[i] = true;
+      }
     }
     return new ConcatTemplate(literals.toArray(String[]::new), slotArray, containerChecks);
   }
 
-  private static int checkConcat(SpelNode node, Method method, ParameterBindings bindings) {
+  private static int checkConcat(SpelNode node, Method method, ParameterBindings bindings, Class<?>[] paramTypes) {
     if (node instanceof StringLiteral literal) {
       return literal.getLiteralValue().getValue() instanceof String ? CONCAT_STRING : CONCAT_INVALID;
     }
@@ -321,14 +333,14 @@ public final class CompiledExpression {
       if (slot < 0) {
         return CONCAT_INVALID;
       }
-      return method.getParameterTypes()[slot] == String.class ? CONCAT_STRING : CONCAT_NON_STRING;
+      return paramTypes[slot] == String.class ? CONCAT_STRING : CONCAT_NON_STRING;
     }
     if (node instanceof OpPlus && node.getChildCount() == 2) {
-      int left = checkConcat(node.getChild(0), method, bindings);
+      int left = checkConcat(node.getChild(0), method, bindings, paramTypes);
       if (left == CONCAT_INVALID) {
         return CONCAT_INVALID;
       }
-      int right = checkConcat(node.getChild(1), method, bindings);
+      int right = checkConcat(node.getChild(1), method, bindings, paramTypes);
       if (right == CONCAT_INVALID || (left != CONCAT_STRING && right != CONCAT_STRING)) {
         return CONCAT_INVALID;
       }
@@ -470,27 +482,11 @@ public final class CompiledExpression {
    *         canonical positional name (e.g., non-numeric, leading zeros, or integer overflow)
    */
   public static int argumentIndex(String variable) {
-    int length = variable.length();
-    if (length < 2) {
+    if (variable.length() < 2) {
       return -1;
     }
     char prefix = variable.charAt(0);
-    if (prefix != 'p' && prefix != 'a') {
-      return -1;
-    }
-    int digits = length - 1;
-    if (digits > 10 || (digits > 1 && variable.charAt(1) == '0')) {
-      return -1;
-    }
-    long value = 0L;
-    for (int i = 1; i < length; i++) {
-      int digit = variable.charAt(i) - '0';
-      if (digit < 0 || digit > 9) {
-        return -1;
-      }
-      value = value * 10L + digit;
-    }
-    return value <= Integer.MAX_VALUE ? (int) value : -1;
+    return prefix == 'p' || prefix == 'a' ? KeyPattern.parseSlotIndex(variable, 1) : -1;
   }
 
   /**

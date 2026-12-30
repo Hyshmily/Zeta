@@ -29,7 +29,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Contracts for {@link RuleAdmin}: validation, promote/discard, window continuity, and override reset. */
+/** Contracts for {@link RuleResolver} mutations: validation, promote/discard, window continuity, and override reset. */
 @ZetaContractTest
 class RuleAdminTest {
 
@@ -47,14 +47,16 @@ class RuleAdminTest {
     null,
     0.0d,
     0.0d,
-    RuleMode.ACTIVE
+    HotKeyRule.Mode.ACTIVE
   );
+
+  private static final RuleResolver.RuleCompiler COMPILER = (payload, order) ->
+    DetectionSettings.resolveSingleRule(WINDOW, DetectionSettings.parseRuleSpec(payload), order);
 
   private SimpleMeterRegistry meterRegistry;
   private WorkerDetectionMetrics metrics;
   private RuleResolver resolver;
   private ShadowTracker shadow;
-  private RuleAdmin admin;
 
   @BeforeEach
   void setUp() {
@@ -73,13 +75,10 @@ class RuleAdminTest {
       null,
       0.0d,
       0.0d,
-      RuleMode.ACTIVE
+      HotKeyRule.Mode.ACTIVE
     );
     shadow = new ShadowTracker(16);
     resolver = new RuleResolver(RuleSet.of(List.of(existingActive), DEFAULTS), 16, metrics, WINDOW, null, 0L, shadow);
-    admin = new RuleAdmin(resolver, (payload, order) ->
-      DetectionSettings.resolveSingleRule(WINDOW, DetectionSettings.parseRuleSpec(payload), order)
-    );
   }
 
   @AfterEach
@@ -89,7 +88,7 @@ class RuleAdminTest {
 
   @Test
   void promoteSwapsMetersResetsCountersAndReusesTrafficWindowAndSurgeTracker() {
-    RuleAdmin.MutationResult upserted = admin.upsert(
+    RuleResolver.MutationResult upserted = resolver.upsert(
       Map.of(
         "id",
         "prod-v2",
@@ -105,10 +104,11 @@ class RuleAdminTest {
         "3s",
         "mode",
         "SHADOW"
-      )
+      ),
+      COMPILER
     );
     assertThat(upserted.changed()).isTrue();
-    assertThat(upserted.mode()).isEqualTo(RuleMode.SHADOW);
+    assertThat(upserted.mode()).isEqualTo(HotKeyRule.Mode.SHADOW);
     assertThat(upserted.runtimeOverride()).isTrue();
     assertThat(upserted.persisted()).isFalse();
 
@@ -124,9 +124,9 @@ class RuleAdminTest {
     ).isNotNull();
     assertThat(meterRegistry.find(WorkerDetectionMetrics.METRIC_RULE_PROMOTED).tag("rule", "prod-v2").meter()).isNull();
 
-    RuleAdmin.MutationResult promoted = admin.promote("prod-v2", true);
+    RuleResolver.MutationResult promoted = resolver.promote("prod-v2", true);
     assertThat(promoted.changed()).isTrue();
-    assertThat(promoted.mode()).isEqualTo(RuleMode.ACTIVE);
+    assertThat(promoted.mode()).isEqualTo(HotKeyRule.Mode.ACTIVE);
     assertThat(promoted.replacedActiveRuleIds()).containsExactly("prod-active");
     assertThat(promoted.runtimeOverride()).isTrue();
     assertThat(promoted.persisted()).isFalse();
@@ -159,9 +159,9 @@ class RuleAdminTest {
 
   @Test
   void promoteWithReplaceMatchingActiveFalseKeepsExistingActiveRule() {
-    admin.upsert(Map.of("id", "prod-keep", "match", "prod:*", "hot-qps", 40, "mode", "SHADOW"));
+    resolver.upsert(Map.of("id", "prod-keep", "match", "prod:*", "hot-qps", 40, "mode", "SHADOW"), COMPILER);
 
-    RuleAdmin.MutationResult promoted = admin.promote("prod-keep", false);
+    RuleResolver.MutationResult promoted = resolver.promote("prod-keep", false);
     assertThat(promoted.replacedActiveRuleIds()).isEmpty();
     assertThat(resolver.binding("prod-active")).isNotNull();
     assertThat(resolver.binding("prod-keep").isShadow()).isFalse();
@@ -170,10 +170,10 @@ class RuleAdminTest {
   @Test
   void discardRemovesShadowRefusesActiveAndMatchingFileReloadClearsRuntimeOverride() {
     RuleSet original = resolver.ruleSet();
-    admin.upsert(Map.of("id", "temp-shadow", "match", "tmp:*", "hot-qps", 20, "mode", "SHADOW"));
+    resolver.upsert(Map.of("id", "temp-shadow", "match", "tmp:*", "hot-qps", 20, "mode", "SHADOW"), COMPILER);
     assertThat(resolver.isRuntimeOverride()).isTrue();
 
-    RuleAdmin.MutationResult discarded = admin.discard("temp-shadow");
+    RuleResolver.MutationResult discarded = resolver.discard("temp-shadow");
     assertThat(discarded.changed()).isTrue();
     assertThat(resolver.binding("temp-shadow")).isNull();
     assertThat(resolver.isRuntimeOverride()).isTrue();
@@ -183,46 +183,55 @@ class RuleAdminTest {
     assertThat(resolver.reload(original, false)).isFalse();
     assertThat(resolver.isRuntimeOverride()).isFalse();
 
-    assertThatThrownBy(() -> admin.discard("prod-active"))
+    assertThatThrownBy(() -> resolver.discard("prod-active"))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("ACTIVE");
-    assertThatThrownBy(() -> admin.discard("defaults"))
+    assertThatThrownBy(() -> resolver.discard("defaults"))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("default");
-    assertThatThrownBy(() -> admin.promote("prod-active", true))
+    assertThatThrownBy(() -> resolver.promote("prod-active", true))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("already ACTIVE");
   }
 
   @Test
   void upsertEnforcesSingleValidationBoundaryAndPreservesOrderOnUpdate() {
-    assertThatThrownBy(() -> admin.upsert(Map.of("id", "bad", "match", "x:*", "hot-qps", 10, "bogus", 1)))
+    assertThatThrownBy(() -> resolver.upsert(Map.of("id", "bad", "match", "x:*", "hot-qps", 10, "bogus", 1), COMPILER))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("unknown rule field");
-    assertThatThrownBy(() -> admin.upsert(Map.of("id", "bad", "match", "x:*", "hot-qps", 10, "mode", "GHOST")))
+    assertThatThrownBy(() ->
+      resolver.upsert(Map.of("id", "bad", "match", "x:*", "hot-qps", 10, "mode", "GHOST"), COMPILER)
+    )
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("ACTIVE or SHADOW");
-    assertThatThrownBy(() -> admin.upsert(Map.of("id", "bad", "match", "exact", "hot-qps", 10, "hot-share", 0.2d)))
+    assertThatThrownBy(() ->
+      resolver.upsert(Map.of("id", "bad", "match", "exact", "hot-qps", 10, "hot-share", 0.2d), COMPILER)
+    )
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("hot-share");
-    assertThatThrownBy(() -> admin.upsert(Map.of("id", "defaults", "match", ".*", "hot-qps", 50)))
+    assertThatThrownBy(() -> resolver.upsert(Map.of("id", "defaults", "match", ".*", "hot-qps", 50), COMPILER))
       .isInstanceOf(IllegalStateException.class)
       .hasMessageContaining("reserved");
 
-    admin.upsert(Map.of("id", "s1", "match", "s:*", "hot-qps", 20, "mode", "SHADOW"));
+    resolver.upsert(Map.of("id", "s1", "match", "s:*", "hot-qps", 20, "mode", "SHADOW"), COMPILER);
     int originalOrder = resolver.binding("s1").rule().order();
-    admin.upsert(Map.of("id", "s1", "match", "s:*", "hot-qps", 30, "mode", "SHADOW"));
+    resolver.upsert(Map.of("id", "s1", "match", "s:*", "hot-qps", 30, "mode", "SHADOW"), COMPILER);
     assertThat(resolver.binding("s1").rule().order()).isEqualTo(originalOrder);
     assertThat(resolver.binding("s1").rule().hotCount()).isEqualTo(30L);
 
     // Omitted mode defaults to SHADOW; ACTIVE mode and overwriting ACTIVE rule ids are rejected.
-    RuleAdmin.MutationResult defaulted = admin.upsert(Map.of("id", "s-default", "match", "d:*", "hot-qps", 15));
-    assertThat(defaulted.mode()).isEqualTo(RuleMode.SHADOW);
-    assertThatThrownBy(() -> admin.upsert(Map.of("id", "bad-act", "match", "a:*", "hot-qps", 10, "mode", "ACTIVE")))
+    RuleResolver.MutationResult defaulted = resolver.upsert(
+      Map.of("id", "s-default", "match", "d:*", "hot-qps", 15),
+      COMPILER
+    );
+    assertThat(defaulted.mode()).isEqualTo(HotKeyRule.Mode.SHADOW);
+    assertThatThrownBy(() ->
+      resolver.upsert(Map.of("id", "bad-act", "match", "a:*", "hot-qps", 10, "mode", "ACTIVE"), COMPILER)
+    )
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("SHADOW");
     assertThatThrownBy(() ->
-      admin.upsert(Map.of("id", "prod-active", "match", "prod:*", "hot-qps", 10, "mode", "SHADOW"))
+      resolver.upsert(Map.of("id", "prod-active", "match", "prod:*", "hot-qps", 10, "mode", "SHADOW"), COMPILER)
     )
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("ACTIVE rule 'prod-active'");

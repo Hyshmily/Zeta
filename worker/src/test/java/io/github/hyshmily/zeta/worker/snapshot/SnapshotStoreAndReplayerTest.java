@@ -153,7 +153,7 @@ class SnapshotStoreAndReplayerTest {
       sessions::get,
       active::get,
       maxHotKeys,
-      new SnapshotSettings(
+      new HotspotSnapshot.Settings(
         fileEnabled,
         tempDir.toString(),
         "",
@@ -502,7 +502,7 @@ class SnapshotStoreAndReplayerTest {
         key -> activePrefixes.stream().anyMatch(key::startsWith),
         () -> true,
         16,
-        new SnapshotSettings(true, tempDir.toString(), "", 0L, false, true, 16, 60_000L, 50, 60_000L)
+        new HotspotSnapshot.Settings(true, tempDir.toString(), "", 0L, false, true, 16, 60_000L, 50, 60_000L)
       );
       store.saveImported(
         new HotspotSnapshot(

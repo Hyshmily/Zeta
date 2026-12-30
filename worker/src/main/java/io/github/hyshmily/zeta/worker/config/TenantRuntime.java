@@ -24,7 +24,6 @@ import io.github.hyshmily.zeta.worker.detection.DetectionPipeline;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingTarget;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleAdmin;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
@@ -41,8 +40,7 @@ import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
 import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.snapshot.HotspotReplayer;
-import io.github.hyshmily.zeta.worker.snapshot.SnapshotAdmin;
-import io.github.hyshmily.zeta.worker.snapshot.SnapshotSettings;
+import io.github.hyshmily.zeta.worker.snapshot.HotspotSnapshot;
 import io.github.hyshmily.zeta.worker.snapshot.SnapshotStore;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
@@ -64,26 +62,24 @@ import org.jspecify.annotations.Nullable;
 public final class TenantRuntime {
 
   private final WorkerHeartbeatProducer heartbeat;
+  private final HotspotSnapshot.Settings snapshot;
   private final SlidingWindowDetector detector;
   private final WorkerDetectionMetrics metrics;
-  private final WorkerConfigReloader reloader;
   private final HotSnapshotPublisher snapshots;
   private final SliceTotalWindow trafficWindow;
+  private final WorkerConfigReloader reloader;
   private final DecisionDispatcher dispatcher;
   private final WorkerBroadcaster broadcaster;
   private final ReportConsumer reportConsumer;
   private final SnapshotStore snapshotStore;
-  private final SnapshotAdmin snapshotAdmin;
   private final DetectionPipeline pipeline;
   private final DetectionSettings settings;
-  private final SnapshotSettings snapshot;
   private final WorkerLifecycle lifecycle;
   private final HotspotReplayer replayer;
   private final SessionRegistry sessions;
   private final HotKeyRegistry registry;
   private final ShadowTracker shadow;
   private final RuleResolver rules;
-  private final RuleAdmin ruleAdmin;
   private final String appName;
 
   private TenantRuntime(
@@ -92,7 +88,6 @@ public final class TenantRuntime {
     SlidingWindowDetector detector,
     WorkerDetectionMetrics metrics,
     RuleResolver rules,
-    RuleAdmin ruleAdmin,
     ShadowTracker shadow,
     HotKeyRegistry registry,
     WorkerBroadcaster broadcaster,
@@ -107,15 +102,13 @@ public final class TenantRuntime {
     SessionRegistry sessions,
     SnapshotStore snapshotStore,
     HotspotReplayer replayer,
-    SnapshotAdmin snapshotAdmin,
-    SnapshotSettings snapshot
+    HotspotSnapshot.Settings snapshot
   ) {
     this.appName = appName;
     this.settings = settings;
     this.detector = detector;
     this.metrics = metrics;
     this.rules = rules;
-    this.ruleAdmin = ruleAdmin;
     this.shadow = shadow;
     this.registry = registry;
     this.broadcaster = broadcaster;
@@ -130,7 +123,6 @@ public final class TenantRuntime {
     this.sessions = sessions;
     this.snapshotStore = snapshotStore;
     this.replayer = replayer;
-    this.snapshotAdmin = snapshotAdmin;
     this.snapshot = snapshot;
   }
 
@@ -183,9 +175,6 @@ public final class TenantRuntime {
       settings.maxTrackedKeys(),
       shadow
     );
-    RuleAdmin ruleAdmin = new RuleAdmin(rules, (payload, order) ->
-      DetectionSettings.resolveSingleRule(window, DetectionSettings.parseRuleSpec(payload), order)
-    );
 
     AtomicLong decisionVersion = new AtomicLong(0L);
     HotKeyRegistry registry = new HotKeyRegistry(
@@ -228,10 +217,7 @@ public final class TenantRuntime {
     // Promotion is gated on a real subscriber of the key: with zero sessions a broadcast would
     // accept no version and leave a ghost HOT lease that snapshots omit and later reports never
     // re-promote.
-    Predicate<String> hasPipelineSubscriber = checkServerSessionsOnActivation
-      ? sessions::hasSubscriberFor
-      : sender::hasSubscriberFor;
-    Predicate<String> hasReplaySubscriber = checkServerSessionsOnActivation
+    Predicate<String> hasSubscriber = checkServerSessionsOnActivation
       ? sessions::hasSubscriberFor
       : sender::hasSubscriberFor;
     DetectionPipeline pipeline = new DetectionPipeline(
@@ -240,7 +226,7 @@ public final class TenantRuntime {
       registry,
       dispatcher,
       shadow,
-      hasPipelineSubscriber,
+      hasSubscriber,
       settings.retentionMs(),
       settings.enabled()
     );
@@ -274,7 +260,7 @@ public final class TenantRuntime {
       plan.initialFingerprint()
     );
 
-    SnapshotSettings snap = plan.snapshot();
+    HotspotSnapshot.Settings snap = plan.snapshot();
     Path snapshotDir = SnapshotStore.defaultDir(snap.dir(), snap.epochFile());
     Path snapshotFile = SnapshotStore.snapshotFile(snapshotDir, identity.nodeId(), appName);
     SnapshotStore snapshotStore = new SnapshotStore(
@@ -299,13 +285,12 @@ public final class TenantRuntime {
       sweepScheduler,
       snapshotStore,
       sessions::size,
-      hasReplaySubscriber,
+      hasSubscriber,
       lifecycle::isPromoteEnabled,
       settings.maxHotKeys(),
       snap
     );
     lifecycle.onActivated(replayer::triggerStartupReplayIfReady);
-    SnapshotAdmin snapshotAdmin = new SnapshotAdmin(appName, snapshotStore, replayer, registry, snap);
 
     metrics.bindMeters(
       detector::activeWindows,
@@ -330,7 +315,6 @@ public final class TenantRuntime {
       detector,
       metrics,
       rules,
-      ruleAdmin,
       shadow,
       registry,
       broadcaster,
@@ -345,16 +329,16 @@ public final class TenantRuntime {
       sessions,
       snapshotStore,
       replayer,
-      snapshotAdmin,
       snap
     );
   }
 
   ZetaWorkerEndpoint.TenantView endpointView(GrpcWorkerServer server, CoolingWheels wheels) {
+    WindowGeometry window = settings.window();
     return new ZetaWorkerEndpoint.TenantView(
       appName,
       rules,
-      settings.window(),
+      window,
       registry,
       wheels,
       detector,
@@ -364,8 +348,8 @@ public final class TenantRuntime {
       token -> server.verifyAuthToken(appName, token),
       lifecycle,
       shadow,
-      ruleAdmin,
-      snapshotAdmin
+      (payload, order) -> DetectionSettings.resolveSingleRule(window, DetectionSettings.parseRuleSpec(payload), order),
+      replayer
     );
   }
 
@@ -387,10 +371,6 @@ public final class TenantRuntime {
 
   public RuleResolver rules() {
     return rules;
-  }
-
-  public RuleAdmin ruleAdmin() {
-    return ruleAdmin;
   }
 
   public ShadowTracker shadow() {
@@ -447,10 +427,6 @@ public final class TenantRuntime {
 
   public HotspotReplayer replayer() {
     return replayer;
-  }
-
-  public SnapshotAdmin snapshotAdmin() {
-    return snapshotAdmin;
   }
 
   public long snapshotExportIntervalMs() {

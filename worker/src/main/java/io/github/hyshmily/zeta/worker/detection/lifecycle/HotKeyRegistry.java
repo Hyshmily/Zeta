@@ -69,8 +69,8 @@ public class HotKeyRegistry {
   private final WindowProbe windowProbe;
   private final CoolingWheels wheels;
 
-  private final AtomicInteger replayHoldCount = new AtomicInteger();
   private final ConcurrentHashMap<String, HE> hotKeys = new ConcurrentHashMap<>();
+  private final AtomicInteger replayHoldCount = new AtomicInteger();
   private final LongAdder rejected = new LongAdder();
   private final ReentrantLock[] stripes;
   private final Semaphore permits;
@@ -189,41 +189,10 @@ public class HotKeyRegistry {
     ReentrantLock lock = stripe(hash);
     lock.lock();
     try {
-      return promoteLocked(hash, key, binding);
+      return commitSeat(hash, key, binding, 0L);
     } finally {
       lock.unlock();
     }
-  }
-
-  /**
-   * Promotes under the key's stripe lock: takes the seat, schedules the entry's first check and
-   * then publishes the entry.
-   *
-   * <p>The schedule precedes the map publication, so an entry visible to the lock-free repair scan
-   * already has a wheel owner.
-   *
-   * @param hash    the key's spread hash, reused for the wheel selection
-   * @param key     the cache key
-   * @param binding the eligible rule binding
-   * @return the committed entry, or {@code null} when the key is already hot or no seat is available
-   */
-  @Nullable
-  private HE promoteLocked(int hash, String key, RuleBinding binding) {
-    if (hotKeys.containsKey(key)) {
-      return null;
-    }
-    if (!permits.tryAcquire()) {
-      rejected.increment();
-      return null;
-    }
-
-    long version = decisionVersion.incrementAndGet();
-    HE entry = new HE(key, binding, TimeSource.monotonicMillis(), version);
-    TimerWheel wheel = wheels.select(hash);
-    wheel.schedule(entry);
-    hotKeys.put(key, entry);
-    binding.recordPromotion();
-    return entry;
   }
 
   /**
@@ -246,25 +215,39 @@ public class HotKeyRegistry {
     ReentrantLock lock = stripe(hash);
     lock.lock();
     try {
-      return promoteReplayLocked(hash, key, binding, holdMs);
+      return commitSeat(hash, key, binding, holdMs);
     } finally {
       lock.unlock();
     }
   }
 
+  /**
+   * Commits one promotion under the key's stripe lock: takes a seat, schedules the entry's first
+   * check, and then publishes the entry so any entry visible to the repair scan already has a wheel
+   * owner. {@code holdMs == 0} creates an organic entry; {@code holdMs > 0} creates a replay hold.
+   */
   @Nullable
-  private HE promoteReplayLocked(int hash, String key, RuleBinding binding, long holdMs) {
-    if (hotKeys.containsKey(key) || !permits.tryAcquire()) {
+  private HE commitSeat(int hash, String key, RuleBinding binding, long holdMs) {
+    if (hotKeys.containsKey(key)) {
+      return null;
+    }
+    if (!permits.tryAcquire()) {
+      if (holdMs == 0L) {
+        rejected.increment();
+      }
       return null;
     }
 
     long now = TimeSource.monotonicMillis();
     long version = decisionVersion.incrementAndGet();
-    long due = saturatedAdd(now, holdMs);
-    HE entry = new HE(key, binding, now, version, due, HE.REPLAY_HOLD);
-    TimerWheel wheel = wheels.select(hash);
-    wheel.schedule(entry);
-    replayHoldCount.incrementAndGet();
+    HE entry =
+      holdMs > 0L
+        ? new HE(key, binding, now, version, saturatedAdd(now, holdMs), HE.REPLAY_HOLD)
+        : new HE(key, binding, now, version);
+    wheels.select(hash).schedule(entry);
+    if (holdMs > 0L) {
+      replayHoldCount.incrementAndGet();
+    }
     hotKeys.put(key, entry);
     binding.recordPromotion();
     return entry;
@@ -383,28 +366,18 @@ public class HotKeyRegistry {
 
       HotKeyRule rule = fired.binding().rule();
       boolean wasReplayHold = fired.isReplayHold();
-      if (rule.isExpire()) {
-        if (wasReplayHold) {
-          long currentSum = windowProbe.windowSumAt(fired.key(), now);
-          long ruleTotal = rule.hasShare() ? fired.binding().trafficSumAt(now) : 0L;
-          // Uses 2-arg eligible intentionally: steady peak traffic during hold already raised the
-          // EWMA baseline, so re-checking surgeRatio would falsely expire an active hot key.
-          if (rule.eligible(currentSum, ruleTotal)) {
-            rearmNextProbe(fired, rule.firstDue(now), HE.NOT_BELOW, wheel);
-            replayHoldCount.decrementAndGet();
-            metrics.countReplayGraduated();
-            return null;
-          }
-          return markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.REPLAY_EXPIRE);
-        }
+      if (rule.isExpire() && !wasReplayHold) {
         return markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.EXPIRE);
       }
 
-      // A recovered window re-arms from now and clears the dwell; a window still below the cool band
-      // cools immediately from a replay hold or keeps/starts the LOW_QPS dwell otherwise.
       long currentSum = windowProbe.windowSumAt(fired.key(), now);
       long ruleTotal = rule.hasShare() ? fired.binding().trafficSumAt(now) : 0L;
-      if (!rule.belowCoolBand(currentSum, ruleTotal)) {
+      // For EXPIRE replay holds, 2-arg eligible excludes surgeRatio because steady peak traffic
+      // during the hold has already raised the EWMA baseline.
+      boolean stayHot = rule.isExpire()
+        ? rule.eligible(currentSum, ruleTotal)
+        : !rule.belowCoolBand(currentSum, ruleTotal);
+      if (stayHot) {
         rearmNextProbe(fired, rule.firstDue(now), HE.NOT_BELOW, wheel);
         if (wasReplayHold) {
           replayHoldCount.decrementAndGet();
@@ -417,6 +390,7 @@ public class HotKeyRegistry {
       if (wasReplayHold) {
         return markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.REPLAY_EXPIRE);
       }
+
       long belowSince = fired.belowSince == HE.NOT_BELOW ? now : fired.belowSince;
       if (now - belowSince >= rule.lowQpsForMs()) {
         return markTerminal(fired, wheel, WorkerDetectionMetrics.CoolReason.LOW_QPS);

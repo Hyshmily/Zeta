@@ -33,7 +33,12 @@ public enum MatchType {
   /** {@code pattern.matcher(key).matches()} — a whole-key match. */
   REGEX(2);
 
+  private static final String REGEX_PREFIX = "regex:";
+
   private final int specificity;
+
+  /** Parsed {@code match} expression pairing matcher type with its normalized pattern. */
+  public record Parsed(MatchType type, String pattern) {}
 
   MatchType(int specificity) {
     this.specificity = specificity;
@@ -42,6 +47,36 @@ public enum MatchType {
   /** Lower is more specific; used as a deterministic tiebreak inside one priority. */
   public int specificity() {
     return specificity;
+  }
+
+  /**
+   * Parses the unified match grammar: {@code regex:<pattern>} selects {@link #REGEX},
+   * {@code <prefix>*} (single trailing {@code *}) selects {@link #PREFIX}, and anything else
+   * selects {@link #EXACT}.
+   *
+   * @param rawMatch raw match expression
+   * @return parsed match type and normalized pattern
+   * @throws IllegalArgumentException when {@code rawMatch}, the regex source, or the prefix is blank
+   */
+  public static Parsed parse(@Nullable String rawMatch) {
+    if (rawMatch == null || rawMatch.isBlank()) {
+      throw new IllegalArgumentException("blank match");
+    }
+    if (rawMatch.startsWith(REGEX_PREFIX)) {
+      String pattern = rawMatch.substring(REGEX_PREFIX.length());
+      if (pattern.isBlank()) {
+        throw new IllegalArgumentException("blank regex match");
+      }
+      return new Parsed(REGEX, pattern);
+    }
+    if (rawMatch.endsWith("*") && rawMatch.indexOf('*') == rawMatch.length() - 1) {
+      String prefix = rawMatch.substring(0, rawMatch.length() - 1);
+      if (prefix.isBlank()) {
+        throw new IllegalArgumentException("blank prefix match '*'");
+      }
+      return new Parsed(PREFIX, prefix);
+    }
+    return new Parsed(EXACT, rawMatch);
   }
 
   /**

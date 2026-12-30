@@ -17,7 +17,8 @@ package io.github.hyshmily.zeta.worker.config;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.hyshmily.zeta.transport.TransportProperties;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
+import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
+import io.github.hyshmily.zeta.worker.snapshot.HotspotSnapshot;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
@@ -62,13 +63,13 @@ public class WorkerProperties {
   public static final long MIN_INTERVAL_MS = 100L;
 
   /** Snapshot interval, age, rate, entry, and hold bounds. */
-  public static final long MIN_EXPORT_INTERVAL_MS = 10_000L;
-  public static final long MIN_REPLAY_HOLD_MS = 1_000L;
-  public static final long MAX_REPLAY_HOLD_MS = 86_400_000L;
-  public static final int MIN_SNAPSHOT_ENTRIES = 1;
-  public static final int MAX_SNAPSHOT_ENTRIES = 100_000;
-  public static final int MIN_REPLAY_RATE = 1;
-  public static final int MAX_REPLAY_RATE = 10_000;
+  public static final long MIN_EXPORT_INTERVAL_MS = HotspotSnapshot.MIN_EXPORT_INTERVAL_MS;
+  public static final long MIN_REPLAY_HOLD_MS = HotspotSnapshot.MIN_HOLD_MS;
+  public static final long MAX_REPLAY_HOLD_MS = HotspotSnapshot.MAX_HOLD_MS;
+  public static final int MIN_SNAPSHOT_ENTRIES = HotspotSnapshot.MIN_ENTRIES;
+  public static final int MAX_SNAPSHOT_ENTRIES = HotspotSnapshot.MAX_ENTRIES;
+  public static final int MIN_REPLAY_RATE = HotspotSnapshot.MIN_RATE;
+  public static final int MAX_REPLAY_RATE = HotspotSnapshot.MAX_RATE;
 
   /** Allowed tenant identifier syntax, matching {@code ZetaAppProperties}. */
   static final Pattern TENANT_KEY_PATTERN = Pattern.compile("^[A-Za-z0-9_-]+$");
@@ -180,14 +181,14 @@ public class WorkerProperties {
   @JsonIgnore
   @AssertTrue(message = "zeta.worker.shutdown-drain-delay must be >= 0")
   public boolean isShutdownDrainDelayValid() {
-    return shutdownDrainDelay != null && !shutdownDrainDelay.isNegative() && isAtLeast(shutdownDrainDelay, 0L);
+    return isNonNegative(shutdownDrainDelay);
   }
 
   /** Validates {@link #warmupDuration} is unset, {@code 0}, or positive and fits in milliseconds. */
   @JsonIgnore
   @AssertTrue(message = "zeta.worker.warmup-duration must be >= 0")
   public boolean isWarmupDurationValid() {
-    return warmupDuration == null || (!warmupDuration.isNegative() && isAtLeast(warmupDuration, 0L));
+    return warmupDuration == null || isNonNegative(warmupDuration);
   }
 
   /** Validates tenant keys match {@code ^[A-Za-z0-9_-]+$}, specs are non-null, and overrides are valid. */
@@ -208,10 +209,7 @@ public class WorkerProperties {
       if (spec.getWindow() != null && !isAtLeast(spec.getWindow(), MIN_INTERVAL_MS)) {
         return false;
       }
-      if (
-        spec.getWarmupDuration() != null &&
-        (spec.getWarmupDuration().isNegative() || !isAtLeast(spec.getWarmupDuration(), 0L))
-      ) {
+      if (spec.getWarmupDuration() != null && !isNonNegative(spec.getWarmupDuration())) {
         return false;
       }
       if (spec.getAuthTokens() != null && !TransportProperties.areAuthTokensValid(spec.getAuthTokens())) {
@@ -238,6 +236,10 @@ public class WorkerProperties {
   /** Returns {@link #shutdownDrainDelay} in milliseconds. */
   public long shutdownDrainDelayMillis() {
     return shutdownDrainDelay != null ? shutdownDrainDelay.toMillis() : 0L;
+  }
+
+  private static boolean isNonNegative(@Nullable Duration duration) {
+    return duration != null && !duration.isNegative() && isAtLeast(duration, 0L);
   }
 
   private static boolean isAtLeast(@Nullable Duration duration, long minMs) {
@@ -288,10 +290,6 @@ public class WorkerProperties {
     private @Nullable Duration coolFor;
 
     private @Nullable Duration coolAfter;
-
-    /** Evaluation plane ({@code ACTIVE} or {@code SHADOW}); defaults to {@code ACTIVE}. */
-    @NotNull
-    private RuleMode mode = RuleMode.ACTIVE;
   }
 
   /**
@@ -327,7 +325,7 @@ public class WorkerProperties {
 
     /** Evaluation plane ({@code ACTIVE} or {@code SHADOW}); defaults to {@code ACTIVE}. */
     @NotNull
-    private RuleMode mode = RuleMode.ACTIVE;
+    private HotKeyRule.Mode mode = HotKeyRule.Mode.ACTIVE;
   }
 
   /** Snapshot persistence and predictive replay settings under {@code zeta.worker.snapshot}. */

@@ -19,8 +19,6 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -29,7 +27,7 @@ import java.util.function.BiConsumer;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Isolated, seat-bounded state table for {@link RuleMode#SHADOW} rule evaluation.
+ * Isolated, seat-bounded state table for {@link HotKeyRule.Mode#SHADOW} rule evaluation.
  *
  * <p>Shadow entries never enter {@link HotKeyRegistry}, {@code CoolingWheels}, {@code HE}, or wire
  * broadcasts. Ingest threads pay only a lock-free {@link #isHot(String)} map lookup when a key is
@@ -78,7 +76,7 @@ public final class ShadowTracker {
   }
 
   /**
-   * Attempts to promote {@code key} under a {@link RuleMode#SHADOW} {@code binding}.
+   * Attempts to promote {@code key} under a {@link HotKeyRule.Mode#SHADOW} {@code binding}.
    *
    * <p>Returns {@code false} immediately when the key is already shadow-hot, when the binding is
    * stale relative to {@code view}, or when no shadow seat is available.
@@ -91,7 +89,10 @@ public final class ShadowTracker {
       rejected.increment();
       return false;
     }
+
     ShadowEntry entry = new ShadowEntry(key, binding, TimeSource.monotonicMillis());
+    // Hold the entry monitor across publication so a concurrent sweep/eviction cannot decrement
+    // activeByRule before incrementActive runs.
     synchronized (entry) {
       if (entries.putIfAbsent(key, entry) != null) {
         permits.release();
@@ -151,8 +152,8 @@ public final class ShadowTracker {
   }
 
   /**
-   * Evicts shadow entries whose rule was removed, flipped to {@link RuleMode#ACTIVE}, or changed
-   * matcher {@code (type, pattern)} without inflating {@code shadow.cooled}.
+   * Evicts shadow entries whose rule was removed, flipped to {@link HotKeyRule.Mode#ACTIVE}, or
+   * changed matcher {@code (type, pattern)} without inflating {@code shadow.cooled}.
    */
   public void evictInvalidated(RuleResolver.View nextView) {
     if (entries.isEmpty()) {
@@ -197,16 +198,6 @@ public final class ShadowTracker {
   /** Visits every live {@code (key, ruleId)} pair in a weakly consistent pass. */
   public void forEachHot(BiConsumer<String, String> visitor) {
     entries.forEach((key, entry) -> visitor.accept(key, entry.binding.rule().id()));
-  }
-
-  /** Returns a snapshot of {@code key -> ruleId} for diagnostic diffing. */
-  public Map<String, String> hotKeyRules() {
-    if (entries.isEmpty()) {
-      return Map.of();
-    }
-    Map<String, String> copy = new LinkedHashMap<>();
-    forEachHot(copy::put);
-    return copy;
   }
 
   /** Returns free shadow seats; {@code availableSeats() + activeCount() == capacity()} at quiescence. */

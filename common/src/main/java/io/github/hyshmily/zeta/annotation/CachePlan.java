@@ -23,7 +23,6 @@ import io.github.hyshmily.zeta.policy.GetPolicy;
 import io.github.hyshmily.zeta.policy.InvalidatePolicy;
 import io.github.hyshmily.zeta.policy.KeyTemplate;
 import io.github.hyshmily.zeta.policy.PutPolicy;
-import io.github.hyshmily.zeta.policy.ScalarCodec;
 import io.github.hyshmily.zeta.policy.StalePolicy;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import java.lang.reflect.Array;
@@ -54,7 +53,12 @@ sealed interface CachePlan {
     PLAIN,
     OPTIONAL,
     COMPLETION_STAGE,
-    MONO,
+    MONO;
+
+    /** Whether this return kind is asynchronous ({@code CompletionStage} or {@code Mono}). */
+    boolean isAsync() {
+      return this == COMPLETION_STAGE || this == MONO;
+    }
   }
 
   /** The group's most-specific method: the reflective refresh target and {@code #root.methodName}. */
@@ -107,7 +111,7 @@ sealed interface CachePlan {
 
     /** Whether this read method declares an asynchronous return type ({@code CompletionStage} or {@code Mono}). */
     boolean isAsync() {
-      return returnKind == ReturnKind.COMPLETION_STAGE || returnKind == ReturnKind.MONO;
+      return returnKind.isAsync();
     }
 
     /**
@@ -776,21 +780,25 @@ sealed interface CachePlan {
     if (value == null) {
       return null;
     }
-    if (ScalarCodec.isContainer(value)) {
-      throw new IllegalStateException(
-        role +
-          " on " +
-          method +
-          " resolved to a container (" +
-          value.getClass().getName() +
-          "); build an explicit String key in SpEL"
-      );
+    if (KeyTemplate.isContainer(value)) {
+      throw containerKeyException(role, method, value);
     }
     String text = value instanceof String string ? string : String.valueOf(value);
     if (text.isBlank()) {
       throw blankKeyException(role, method);
     }
     return text;
+  }
+
+  private static IllegalStateException containerKeyException(String role, Method method, Object value) {
+    return new IllegalStateException(
+      role +
+        " on " +
+        method +
+        " resolved to a container (" +
+        value.getClass().getName() +
+        "); build an explicit String key in SpEL"
+    );
   }
 
   private static IllegalStateException blankKeyException(String role, Method method) {
@@ -875,20 +883,36 @@ sealed interface CachePlan {
       this.template = template;
     }
 
-    private record Concat(String[] literals, int[] slots, boolean[] canBeContainer, int capacity, int prefixLength) {
+    private record Concat(
+      String[] literals,
+      int[] slots,
+      boolean @Nullable [] canBeContainer,
+      int capacity,
+      int prefixLength,
+      boolean checkBlank
+    ) {
       static Concat of(CompiledExpression.ConcatTemplate compiled, @Nullable String keyPrefix) {
-        String[] literals = compiled.literals();
+        String[] rawLiterals = compiled.literals();
+        // Any non-blank literal segment from the SpEL expression guarantees the formatted key
+        // (after keyPrefix) is never blank, letting steady-state hits skip the whitespace scan.
+        boolean checkBlank = true;
+        int capacity = compiled.slots().length * 8;
+        for (String literal : rawLiterals) {
+          capacity += literal.length();
+          if (checkBlank && !literal.isBlank()) {
+            checkBlank = false;
+          }
+        }
+
+        String[] literals = rawLiterals;
         int prefixLength = 0;
         if (keyPrefix != null) {
-          literals = literals.clone();
+          literals = rawLiterals.clone();
           literals[0] = keyPrefix + literals[0];
           prefixLength = keyPrefix.length();
+          capacity += prefixLength;
         }
-        int capacity = compiled.slots().length * 8;
-        for (String literal : literals) {
-          capacity += literal.length();
-        }
-        return new Concat(literals, compiled.slots(), compiled.canBeContainer(), capacity, prefixLength);
+        return new Concat(literals, compiled.slots(), compiled.canBeContainer(), capacity, prefixLength, checkBlank);
       }
     }
 
@@ -975,28 +999,23 @@ sealed interface CachePlan {
     private String formatConcat(@Nullable Object[] args, Concat plan) {
       int[] slots = plan.slots();
       String[] literals = plan.literals();
-      boolean[] containerChecks = plan.canBeContainer();
       StringBuilder out = new StringBuilder(plan.capacity());
+      boolean @Nullable [] containerChecks = plan.canBeContainer();
+
       for (int i = 0; i < slots.length; i++) {
         out.append(literals[i]);
         Object value = args[slots[i]];
         if (value == null) {
           throw nullKeyException(expression, method, role);
         }
-        if (containerChecks[i] && ScalarCodec.isContainer(value)) {
-          throw new IllegalStateException(
-            role +
-              " on " +
-              method +
-              " resolved to a container (" +
-              value.getClass().getName() +
-              "); build an explicit String key in SpEL"
-          );
+        if (containerChecks != null && containerChecks[i] && KeyTemplate.isContainer(value)) {
+          throw containerKeyException(role, method, value);
         }
         out.append(value instanceof String text ? text : String.valueOf(value));
       }
+
       String text = out.append(literals[slots.length]).toString();
-      if (plan.prefixLength() == 0 ? text.isBlank() : isBlankFrom(text, plan.prefixLength())) {
+      if (plan.checkBlank() && (plan.prefixLength() == 0 ? text.isBlank() : isBlankFrom(text, plan.prefixLength()))) {
         throw blankKeyException(role, method);
       }
       return text;

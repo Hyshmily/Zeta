@@ -1082,7 +1082,7 @@ already struggling. Owner: `BackgroundReloader.reload`, `reloadNow`, `reloadAdmi
 **A timeout publishes off the shared timer thread.** `orTimeout` fires on the JDK's single,
 JVM-global delayer thread, and completing a future there runs every attached callback inline: a
 Caffeine bin lock, a breaker update, a log write, a scheduler re-arm, the leader's L1 commit, or the
-caller's own `whenComplete` on `prewarmIfAbsent`. One slow callback therefore froze _every_
+caller's own `whenComplete` on `WarmGate.prewarm` (`HotKeyCache.warmAsync`). One slow callback therefore froze _every_
 `CompletableFuture` timeout in the JVM, including the ones meant to release the very load that was
 stuck. `InterruptingAsync` still interrupts the worker inline — that part must be prompt, and it is
 what frees the pool thread — but publishes the terminal outcome on a supplied completion executor.

@@ -23,7 +23,7 @@ import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.endpoint.ZetaWorkerEndpoint;
-import io.github.hyshmily.zeta.worker.snapshot.SnapshotSettings;
+import io.github.hyshmily.zeta.worker.snapshot.HotspotSnapshot;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
 import java.util.Collection;
@@ -90,37 +90,36 @@ public final class TenantRuntimes implements AutoCloseable {
     }
   }
 
-  private static SnapshotSettings resolveSnapshot(
+  private static HotspotSnapshot.Settings resolveSnapshot(
     WorkerProperties properties,
     WorkerProperties.@Nullable SnapshotOverride override
   ) {
     WorkerProperties.Snapshot base = properties.getSnapshot();
-    boolean enabled = pick(override == null ? null : override.getEnabled(), base.isEnabled());
-    String dir = pick(override == null ? null : override.getDir(), base.getDir());
-    java.time.Duration interval = pick(
-      override == null ? null : override.getExportInterval(),
-      base.getExportInterval()
-    );
-    boolean exportOnShutdown = pick(
-      override == null ? null : override.getExportOnShutdown(),
-      base.isExportOnShutdown()
-    );
-    boolean replayOnStartup = pick(override == null ? null : override.getReplayOnStartup(), base.isReplayOnStartup());
-    int maxEntries = pick(override == null ? null : override.getMaxEntries(), base.getMaxEntries());
-    java.time.Duration maxAge = pick(override == null ? null : override.getMaxAge(), base.getMaxAge());
-    int replayRate = pick(override == null ? null : override.getReplayRate(), base.getReplayRate());
-    java.time.Duration replayHold = pick(override == null ? null : override.getReplayHold(), base.getReplayHold());
-    return new SnapshotSettings(
-      enabled,
-      dir,
+    if (override == null) {
+      return new HotspotSnapshot.Settings(
+        base.isEnabled(),
+        base.getDir(),
+        properties.getEpochFile(),
+        base.getExportInterval().toMillis(),
+        base.isExportOnShutdown(),
+        base.isReplayOnStartup(),
+        base.getMaxEntries(),
+        base.getMaxAge().toMillis(),
+        base.getReplayRate(),
+        base.getReplayHold().toMillis()
+      );
+    }
+    return new HotspotSnapshot.Settings(
+      pick(override.getEnabled(), base.isEnabled()),
+      pick(override.getDir(), base.getDir()),
       properties.getEpochFile(),
-      interval.toMillis(),
-      exportOnShutdown,
-      replayOnStartup,
-      maxEntries,
-      maxAge.toMillis(),
-      replayRate,
-      replayHold.toMillis()
+      pick(override.getExportInterval(), base.getExportInterval()).toMillis(),
+      pick(override.getExportOnShutdown(), base.isExportOnShutdown()),
+      pick(override.getReplayOnStartup(), base.isReplayOnStartup()),
+      pick(override.getMaxEntries(), base.getMaxEntries()),
+      pick(override.getMaxAge(), base.getMaxAge()).toMillis(),
+      pick(override.getReplayRate(), base.getReplayRate()),
+      pick(override.getReplayHold(), base.getReplayHold()).toMillis()
     );
   }
 
@@ -134,7 +133,7 @@ public final class TenantRuntimes implements AutoCloseable {
     GrpcWorkerServer.TenantAccess access,
     WorkerProperties.RuleDefaults baseDefaults,
     List<WorkerProperties.RuleSpec> baseRules,
-    SnapshotSettings snapshot,
+    HotspotSnapshot.Settings snapshot,
     @Nullable Path rulesPath,
     boolean seeded,
     byte @Nullable [] initialFingerprint
@@ -242,7 +241,7 @@ public final class TenantRuntimes implements AutoCloseable {
     DetectionSettings baseSettings,
     WorkerProperties.RuleDefaults baseDefaults,
     List<WorkerProperties.RuleSpec> baseRules,
-    SnapshotSettings snapshot,
+    HotspotSnapshot.Settings snapshot,
     List<String> baseTokens,
     List<String> baseIdentities,
     @Nullable Path explicitPath,

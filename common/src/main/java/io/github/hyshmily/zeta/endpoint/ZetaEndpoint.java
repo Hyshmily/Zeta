@@ -76,14 +76,14 @@ public class ZetaEndpoint {
   private final @Nullable HealthView healthView;
   private final @Nullable ConsistentHashRing ring;
   private final @Nullable HotKeyCache hotKeyCache;
-  private final @Nullable AccessCounter accessCounter;
   private final @Nullable KeyPolicyStore policyStore;
   private final @Nullable KeyReporter hotKeyReporter;
+  private final @Nullable AccessCounter accessCounter;
   private final @Nullable HeatDirectory heatDirectory;
   private final @Nullable WorkerListener workerListener;
-  private final @Nullable SubscriptionTracker subscriptionTracker;
-  private final @Nullable Cache<String, CacheEntry> caffeineCache;
   private final @Nullable CircuitBreakerRegistry circuitBreakers;
+  private final @Nullable Cache<String, CacheEntry> caffeineCache;
+  private final @Nullable SubscriptionTracker subscriptionTracker;
 
   @Builder.Default
   private final KeyRedactor keyRedactor = KeyRedactor.of(false);
@@ -259,8 +259,9 @@ public class ZetaEndpoint {
     result.put("clusterLease", formatLease(lease));
     result.put("keepWarmArmed", keepWarm != null && keepWarm.isArmed(key));
     result.put("policy", formatPolicy(key));
-    result.put("ringOwner", locateOwner(key));
-    result.put("warmingOwner", locateWarmingOwner(key));
+    ConsistentHashRing activeRing = reconciledRing();
+    result.put("ringOwner", locateOwner(activeRing, key));
+    result.put("warmingOwner", activeRing == null ? null : activeRing.locateWarmingOwner(key));
     return result;
   }
 
@@ -293,17 +294,11 @@ public class ZetaEndpoint {
     return info;
   }
 
-  private @Nullable String locateOwner(String key) {
-    ConsistentHashRing activeRing = reconciledRing();
+  private @Nullable String locateOwner(@Nullable ConsistentHashRing activeRing, String key) {
     if (activeRing == null) {
       return null;
     }
     return healthView != null ? activeRing.locateNode(key, healthView) : activeRing.locateNode(key);
-  }
-
-  private @Nullable String locateWarmingOwner(String key) {
-    ConsistentHashRing activeRing = reconciledRing();
-    return activeRing == null ? null : activeRing.locateWarmingOwner(key);
   }
 
   private @Nullable ConsistentHashRing reconciledRing() {

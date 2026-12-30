@@ -22,7 +22,7 @@ import io.github.hyshmily.zeta.sync.SyncType;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
 import io.github.hyshmily.zeta.testkit.sync.ManualScheduledExecutor;
 import io.github.hyshmily.zeta.testkit.sync.RecordingExecutor;
-import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -207,7 +207,7 @@ class SessionRegistryTest {
     assertThat(first.sent).isEmpty();
     assertThat(second.sent).hasSize(1);
 
-    SessionTarget targeted = registry.targetFor(firstSession);
+    FrameSender.Target targeted = registry.targetFor(firstSession);
     assertThat(targeted.subscription()).isEqualTo(PrefixSubscription.of("orders:"));
     assertThat(targeted.send(frame(WireFrame.TAG_HOT_SNAPSHOT, 8))).isEqualTo(1);
     assertThat(first.sent).hasSize(1);
@@ -364,7 +364,7 @@ class SessionRegistryTest {
       1 << 20,
       DIRECT
     );
-    SessionTarget target = registry.targetFor(session);
+    FrameSender.Target target = registry.targetFor(session);
 
     WireFrame pre = WireCodec.encodeSync("peer", 1L, SyncType.INVALIDATE, 1L, 1L, "orders:1");
     WireFrame selfEcho = WireCodec.encodeSync("app-1", 1L, SyncType.INVALIDATE, 2L, 2L, "orders:2");

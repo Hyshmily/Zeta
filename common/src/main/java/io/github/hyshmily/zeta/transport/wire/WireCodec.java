@@ -367,11 +367,7 @@ public final class WireCodec {
     Objects.requireNonNull(subscription, "subscription must not be null");
     int flags = additive ? SUBSCRIBE_FLAG_ADDITIVE : 0;
     if (subscription.isWildcard()) {
-      ByteWriter writer = new ByteWriter(3);
-      writer.writeByte(WireFrame.TAG_SUBSCRIBE);
-      writer.writeByte(flags | SUBSCRIBE_FLAG_WILDCARD);
-      writer.writeVarInt(0);
-      return new WireFrame(writer.takeBytes());
+      return new WireFrame(new byte[] { WireFrame.TAG_SUBSCRIBE, (byte) (flags | SUBSCRIBE_FLAG_WILDCARD), 0 });
     }
     String[] prefixes = subscription.rawPrefixes();
     if (prefixes.length > MAX_SUBSCRIBE_PREFIXES) {
@@ -418,6 +414,10 @@ public final class WireCodec {
     if (count < 0 || count > MAX_SUBSCRIBE_PREFIXES || count > reader.remaining() / 2) {
       throw new IllegalArgumentException("Malformed subscribe prefix count: " + count);
     }
+    if (count == 0) {
+      requireFullyConsumed(reader, "subscribe");
+      return new SubscribeMessage(PrefixSubscription.NONE, additive);
+    }
     String[] prefixes = new String[count];
     for (int i = 0; i < count; i++) {
       String prefix = reader.readString();
@@ -427,10 +427,7 @@ public final class WireCodec {
       prefixes[i] = prefix;
     }
     requireFullyConsumed(reader, "subscribe");
-    return new SubscribeMessage(
-      count == 0 ? PrefixSubscription.NONE : PrefixSubscription.ofLiterals(prefixes),
-      additive
-    );
+    return new SubscribeMessage(PrefixSubscription.ofLiterals(prefixes), additive);
   }
 
   /**
@@ -586,22 +583,9 @@ public final class WireCodec {
     String first = entries.get(0).key();
     int len = first.length();
     for (int e = 1, n = entries.size(); e < n && len > 0; e++) {
-      String key = entries.get(e).key();
-      int limit = Math.min(len, key.length());
-      int i = 0;
-      while (i < limit && first.charAt(i) == key.charAt(i)) {
-        i++;
-      }
-      len = i;
+      len = sharedPrefixLength(first, entries.get(e).key(), len);
     }
-    if (len > 0 && Character.isHighSurrogate(first.charAt(len - 1))) {
-      len--;
-    }
-    if (len == 0) {
-      return null;
-    }
-    String lcp = len == first.length() ? first : first.substring(0, len);
-    return lcp.isBlank() ? null : lcp;
+    return finalizePrefix(first, len);
   }
 
   /**
@@ -612,18 +596,26 @@ public final class WireCodec {
     if (a == null || a.isEmpty()) {
       return null;
     }
-    int limit = Math.min(a.length(), b.length());
+    return finalizePrefix(a, sharedPrefixLength(a, b, a.length()));
+  }
+
+  private static int sharedPrefixLength(String a, String b, int maxLen) {
+    int limit = Math.min(maxLen, b.length());
     int len = 0;
     while (len < limit && a.charAt(len) == b.charAt(len)) {
       len++;
     }
-    if (len > 0 && Character.isHighSurrogate(a.charAt(len - 1))) {
+    return len;
+  }
+
+  private static @Nullable String finalizePrefix(String base, int len) {
+    if (len > 0 && Character.isHighSurrogate(base.charAt(len - 1))) {
       len--;
     }
     if (len == 0) {
       return null;
     }
-    String lcp = len == a.length() ? a : a.substring(0, len);
+    String lcp = len == base.length() ? base : base.substring(0, len);
     return lcp.isBlank() ? null : lcp;
   }
 
@@ -715,6 +707,9 @@ public final class WireCodec {
    */
   public static @Nullable DecodedSync decodeSync(WireFrame frame, String selfInstanceId) {
     ByteReader reader = body(frame, WireFrame.TAG_SYNC, "sync");
+    if (matchesAsciiNullableString(frame.bytes(), reader.position(), selfInstanceId)) {
+      return null;
+    }
     String origin = reader.readNullableString();
     if (selfInstanceId.equals(origin)) {
       return null;

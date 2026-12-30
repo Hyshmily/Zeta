@@ -49,7 +49,7 @@ import org.jspecify.annotations.Nullable;
  *                        {@code hotCount}; {@code 0.0} disables share mode
  * @param surgeRatio      minimum ratio against the key's prior EWMA window baseline ({@code > 1.0})
  *                        required alongside {@code hotCount}; {@code 0.0} disables surge mode
- * @param mode            evaluation plane ({@link RuleMode#ACTIVE} or {@link RuleMode#SHADOW})
+ * @param mode            evaluation plane ({@link Mode#ACTIVE} or {@link Mode#SHADOW})
  */
 public record HotKeyRule(
   String id,
@@ -64,8 +64,20 @@ public record HotKeyRule(
   @Nullable Pattern regex,
   double hotShare,
   double surgeRatio,
-  RuleMode mode
+  Mode mode
 ) implements Comparable<HotKeyRule> {
+  /**
+   * Evaluation plane of a {@link HotKeyRule}.
+   *
+   * <p>{@link #ACTIVE} rules participate in live HOT/COOL decisions, seat allocation, and wire
+   * broadcasts. {@link #SHADOW} rules evaluate reported traffic solely in {@link ShadowTracker} and
+   * shadow Micrometer meters without affecting live HOT sets or emitting wire frames.
+   */
+  public enum Mode {
+    ACTIVE,
+    SHADOW,
+  }
+
   /** Creates a static-threshold active rule ({@code hotShare == 0.0, surgeRatio == 0.0}). */
   public HotKeyRule(
     String id,
@@ -92,7 +104,7 @@ public record HotKeyRule(
       regex,
       0.0d,
       0.0d,
-      RuleMode.ACTIVE
+      Mode.ACTIVE
     );
   }
 
@@ -123,7 +135,7 @@ public record HotKeyRule(
       regex,
       hotShare,
       0.0d,
-      RuleMode.ACTIVE
+      Mode.ACTIVE
     );
   }
 
@@ -155,7 +167,7 @@ public record HotKeyRule(
       regex,
       hotShare,
       surgeRatio,
-      RuleMode.ACTIVE
+      Mode.ACTIVE
     );
   }
 
@@ -298,11 +310,11 @@ public record HotKeyRule(
 
   /** Returns {@code true} when this rule evaluates exclusively on the shadow plane. */
   public boolean isShadow() {
-    return mode == RuleMode.SHADOW;
+    return mode == Mode.SHADOW;
   }
 
   /** Returns a copy of this rule switched to {@code targetMode}. */
-  public HotKeyRule withMode(RuleMode targetMode) {
+  public HotKeyRule withMode(Mode targetMode) {
     return mode == targetMode
       ? this
       : new HotKeyRule(

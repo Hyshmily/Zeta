@@ -175,31 +175,34 @@ public class WorkerDetectionMetrics {
 
   private final MeterRegistry registry;
   private final String appName;
+
   private final DecisionCounters undeliveredDecisions;
   private final DecisionCounters supersededDecisions;
   private final DecisionCounters droppedDecisions;
   private final DecisionCounters expiredDecisions;
   private final DecisionCounters elidedDecisions;
   private final DecisionCounters sentDecisions;
-  private final LongAdder epochDroppedReports = new LongAdder();
-  private final LongAdder disabledReports = new LongAdder();
-  private final LongAdder abortedPromotions = new LongAdder();
-  private final LongAdder lowQpsCools = new LongAdder();
-  private final LongAdder warmupPromoted = new LongAdder();
-  private final LongAdder expireCools = new LongAdder();
-  private final LongAdder replayExpireCools = new LongAdder();
-  private final LongAdder snapshotExportsOk = new LongAdder();
-  private final LongAdder snapshotExportsEmpty = new LongAdder();
-  private final LongAdder snapshotExportsFailed = new LongAdder();
-  private final LongAdder replayPromoted = new LongAdder();
-  private final LongAdder replayGraduated = new LongAdder();
-  private final LongAdder replaySkippedAlreadyHot = new LongAdder();
-  private final LongAdder replaySkippedUnowned = new LongAdder();
-  private final LongAdder replaySkippedFiltered = new LongAdder();
+
   private final LongAdder replaySkippedUnsubscribed = new LongAdder();
+  private final LongAdder replaySkippedAlreadyHot = new LongAdder();
+  private final LongAdder replaySkippedFiltered = new LongAdder();
   private final LongAdder replaySkippedCapacity = new LongAdder();
+  private final LongAdder snapshotExportsFailed = new LongAdder();
+  private final LongAdder replaySkippedUnowned = new LongAdder();
+  private final LongAdder snapshotExportsEmpty = new LongAdder();
+  private final LongAdder epochDroppedReports = new LongAdder();
   private final LongAdder replaySkippedStale = new LongAdder();
+  private final LongAdder snapshotExportsOk = new LongAdder();
+  private final LongAdder abortedPromotions = new LongAdder();
+  private final LongAdder replayExpireCools = new LongAdder();
+  private final LongAdder disabledReports = new LongAdder();
+  private final LongAdder replayGraduated = new LongAdder();
+  private final LongAdder warmupPromoted = new LongAdder();
+  private final LongAdder replayPromoted = new LongAdder();
+  private final LongAdder lowQpsCools = new LongAdder();
+  private final LongAdder expireCools = new LongAdder();
   private final LongAdder rechecks = new LongAdder();
+
   private final Timer coolingLateness;
   private final Timer reportEval;
 
@@ -759,10 +762,7 @@ public class WorkerDetectionMetrics {
 
   /** Registers (or replaces) the sliding-window traffic total gauge for a share-gated shadow rule. */
   public synchronized void shadowWindowTotal(String ruleId, LongSupplier windowTotal) {
-    Meter.Id previous = shadowWindowMeters.remove(ruleId);
-    if (previous != null) {
-      registry.remove(previous);
-    }
+    removeMeter(shadowWindowMeters, ruleId);
     Meter meter = Gauge.builder(METRIC_SHADOW_WINDOW_TOTAL, windowTotal, LongSupplier::getAsLong)
       .tag("app", appName)
       .tag("rule", ruleId)
@@ -775,18 +775,12 @@ public class WorkerDetectionMetrics {
 
   /** Removes only the shadow window-total gauge registered for {@code ruleId}. */
   public synchronized void unbindShadowRuleWindow(String ruleId) {
-    Meter.Id id = shadowWindowMeters.remove(ruleId);
-    if (id != null) {
-      registry.remove(id);
-    }
+    removeMeter(shadowWindowMeters, ruleId);
   }
 
   /** Registers (or replaces) the sliding-window traffic total gauge for a share-gated rule. */
   public synchronized void ruleWindowTotal(String ruleId, LongSupplier windowTotal) {
-    Meter.Id previous = ruleWindowMeters.remove(ruleId);
-    if (previous != null) {
-      registry.remove(previous);
-    }
+    removeMeter(ruleWindowMeters, ruleId);
     Meter meter = Gauge.builder(METRIC_RULE_WINDOW_TOTAL, windowTotal, LongSupplier::getAsLong)
       .tag("app", appName)
       .tag("rule", ruleId)
@@ -799,10 +793,7 @@ public class WorkerDetectionMetrics {
 
   /** Removes only the window-total gauge registered for {@code ruleId}. */
   public synchronized void unbindRuleWindow(String ruleId) {
-    Meter.Id id = ruleWindowMeters.remove(ruleId);
-    if (id != null) {
-      registry.remove(id);
-    }
+    removeMeter(ruleWindowMeters, ruleId);
   }
 
   public long startReportEval() {
@@ -844,9 +835,13 @@ public class WorkerDetectionMetrics {
         registry.remove(id);
       }
     }
-    Meter.Id windowId = windowMap.remove(ruleId);
-    if (windowId != null) {
-      registry.remove(windowId);
+    removeMeter(windowMap, ruleId);
+  }
+
+  private void removeMeter(Map<String, Meter.Id> windowMap, String ruleId) {
+    Meter.Id id = windowMap.remove(ruleId);
+    if (id != null) {
+      registry.remove(id);
     }
   }
 

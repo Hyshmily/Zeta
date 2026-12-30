@@ -335,19 +335,20 @@ public final class GrpcTransport implements AutoCloseable {
       }
       transport.open();
     } catch (IOException e) {
-      transport.beginClose();
-      if (ownsChannel) {
-        channel.shutdownNow();
-      }
+      abortOpen(transport, channel, ownsChannel);
       throw new UncheckedIOException("Failed to start client TLS reload watcher", e);
     } catch (RuntimeException | Error e) {
-      transport.beginClose();
-      if (ownsChannel) {
-        channel.shutdownNow();
-      }
+      abortOpen(transport, channel, ownsChannel);
       throw e;
     }
     return transport;
+  }
+
+  private static void abortOpen(GrpcTransport transport, ManagedChannel channel, boolean ownsChannel) {
+    transport.beginClose();
+    if (ownsChannel) {
+      channel.shutdownNow();
+    }
   }
 
   void open() {
@@ -420,7 +421,7 @@ public final class GrpcTransport implements AutoCloseable {
       try {
         desiredSub = desiredSub.union(subscription);
       } catch (IllegalArgumentException e) {
-        log.warn("Ignored subscription widening for worker link ({}): {}", e.getMessage());
+        log.warn("Ignored subscription widening for worker link: {}", e.getMessage());
         return;
       }
       current = generation;

@@ -106,9 +106,8 @@ public class CacheSyncPublisher {
     if (entries.size() == 1) {
       return publishInvalidateChunk(entries);
     }
-    PrefixSubscription sub = subscriptionSupplier == null ? null : subscriptionSupplier.get();
-    boolean useSub = sub != null && !sub.isWildcard() && !sub.isEmpty();
-    if (allShareGroup(entries, sub, useSub)) {
+    PrefixSubscription sub = activePrefixSubscription();
+    if (allShareGroup(entries, sub)) {
       return publishInvalidateGroup(entries);
     }
 
@@ -116,7 +115,7 @@ public class CacheSyncPublisher {
     List<SyncEntry> remainder = new ArrayList<>();
     Map<String, List<SyncEntry>> groups = new LinkedHashMap<>();
     for (SyncEntry entry : entries) {
-      groupBucket(groups, remainder, partitionKey(entry.key(), sub, useSub)).add(entry);
+      partitionBucket(groups, remainder, partitionKey(entry.key(), sub), ArrayList::new).add(entry);
     }
     for (List<SyncEntry> groupEntries : groups.values()) {
       published &= publishInvalidateGroup(groupEntries);
@@ -132,9 +131,8 @@ public class CacheSyncPublisher {
     if (entries.isEmpty()) {
       return 0;
     }
-    PrefixSubscription sub = subscriptionSupplier == null ? null : subscriptionSupplier.get();
-    boolean useSub = sub != null && !sub.isWildcard() && !sub.isEmpty();
-    if (entries.size() == 1 || allShareGroup(entries, sub, useSub)) {
+    PrefixSubscription sub = activePrefixSubscription();
+    if (entries.size() == 1 || allShareGroup(entries, sub)) {
       return publishUnpartitionedRefresh(entries);
     }
 
@@ -146,7 +144,7 @@ public class CacheSyncPublisher {
       if (claim == null) {
         continue;
       }
-      refreshBucket(groups, remainder, partitionKey(entry.key(), sub, useSub)).add(entry, claim);
+      partitionBucket(groups, remainder, partitionKey(entry.key(), sub), RefreshGroup::new).add(entry, claim);
     }
     for (RefreshGroup group : groups.values()) {
       failed += publishClaimedRefreshGroup(group.entries, group.claims);
@@ -247,52 +245,32 @@ public class CacheSyncPublisher {
     return failed;
   }
 
-  private static List<SyncEntry> groupBucket(
-    Map<String, List<SyncEntry>> groups,
-    List<SyncEntry> remainder,
-    @Nullable String key
-  ) {
+  private @Nullable PrefixSubscription activePrefixSubscription() {
+    PrefixSubscription sub = subscriptionSupplier == null ? null : subscriptionSupplier.get();
+    return sub != null && !sub.isWildcard() && !sub.isEmpty() ? sub : null;
+  }
+
+  private static <B> B partitionBucket(Map<String, B> groups, B remainder, @Nullable String key, Supplier<B> factory) {
     if (key == null) {
       return remainder;
     }
-    List<SyncEntry> existing = groups.get(key);
+    B existing = groups.get(key);
     if (existing != null) {
       return existing;
     }
     if (groups.size() >= MAX_PARTITION_GROUPS) {
       return remainder;
     }
-    List<SyncEntry> created = new ArrayList<>();
+    B created = factory.get();
     groups.put(key, created);
     return created;
   }
 
-  private static RefreshGroup refreshBucket(
-    Map<String, RefreshGroup> groups,
-    RefreshGroup remainder,
-    @Nullable String key
-  ) {
-    if (key == null) {
-      return remainder;
-    }
-    RefreshGroup existing = groups.get(key);
-    if (existing != null) {
-      return existing;
-    }
-    if (groups.size() >= MAX_PARTITION_GROUPS) {
-      return remainder;
-    }
-    RefreshGroup created = new RefreshGroup();
-    groups.put(key, created);
-    return created;
-  }
-
-  private static boolean allShareGroup(List<SyncEntry> entries, @Nullable PrefixSubscription sub, boolean useSub) {
-    if (useSub) {
-      PrefixSubscription nonNull = Objects.requireNonNull(sub);
-      String first = nonNull.matchedPrefix(entries.get(0).key());
+  private static boolean allShareGroup(List<SyncEntry> entries, @Nullable PrefixSubscription sub) {
+    if (sub != null) {
+      String first = sub.matchedPrefix(entries.get(0).key());
       for (int i = 1, n = entries.size(); i < n; i++) {
-        if (!Objects.equals(first, nonNull.matchedPrefix(entries.get(i).key()))) {
+        if (!Objects.equals(first, sub.matchedPrefix(entries.get(i).key()))) {
           return false;
         }
       }
@@ -310,8 +288,8 @@ public class CacheSyncPublisher {
     return true;
   }
 
-  private static @Nullable String partitionKey(String key, @Nullable PrefixSubscription sub, boolean useSub) {
-    return useSub ? Objects.requireNonNull(sub).matchedPrefix(key) : delimiterPrefix(key);
+  private static @Nullable String partitionKey(String key, @Nullable PrefixSubscription sub) {
+    return sub != null ? sub.matchedPrefix(key) : delimiterPrefix(key);
   }
 
   private static int delimiterIndex(String key) {

@@ -4,7 +4,7 @@
 
 Zeta 提供两套互补的可观测能力：
 
-- **Spring Boot Actuator 诊断端点（`/actuator/zeta`）**：在 App（`ZetaEndpoint`，只读）与 Worker（`ZetaWorkerEndpoint`，只读并支持鉴权 `POST /actuator/zeta` 规则热更新）上统一的排障端点。
+- **Spring Boot Actuator 诊断端点（`/actuator/zeta`）**：在 App（`ZetaEndpoint`，只读）与 Worker（`ZetaWorkerEndpoint`，提供只读诊断并支持鉴权 `POST` 操作：`/actuator/zeta`、`/actuator/zeta/rules` 与 `/actuator/zeta/snapshot`）上统一的排障端点。
 - **Micrometer 指标**：规范化 Prometheus/Grafana 指标命名（无 `.total` 后缀），完整提供描述、基础单位，并在未采样时上报 `Double.NaN`。
 
 ## 目录
@@ -37,7 +37,7 @@ management:
 ### Worker 双探针
 
 - **`/actuator/health/liveness`**：仅检查进程存活（`livenessState,ping`），避免短暂网络抖动触发容器重启（重启会清空内存窗口并抬高 Epoch）。
-- **`/actuator/health/readiness`**：反映上下文就绪状态，在加入预热 `WARMING` 期保持 `200 UP`（`ACCEPTING_TRAFFIC`），确保 Headless Service 将预热 Pod 暴露给 App 以接收双写上报。gRPC 端口在启动期绑定，绑定失败直接终止进程；停机期 `WorkerGracefulShutdown` 会先将就绪状态置为 `REFUSING_TRAFFIC`、广播 draining 心跳，并等待 `zeta.worker.shutdown-drain-delay` 后再排空 gRPC。
+- **`/actuator/health/readiness`**：反映上下文就绪状态，在加入预热 `WARMING` 期保持 `200 UP`（`ACCEPTING_TRAFFIC`），确保 Headless Service 将预热 Pod 暴露给 App 以接收双写上报。gRPC 端口在启动期绑定，绑定失败直接终止进程；停机期 `WorkerGracefulShutdown` 会先将就绪状态置为 `REFUSING_TRAFFIC`、广播 draining 心跳、执行尽力而为的停机快照导出（从等待中扣除导出耗时），并在等待完 `zeta.worker.shutdown-drain-delay` 后再排空 gRPC。
 
 ### 端点总览
 
@@ -99,8 +99,11 @@ curl -s "$APP/actuator/zeta?key=users:42" | jq
   "cluster": {
     "health": "healthy",
     "aliveWorkers": 3,
+    "warmingWorkers": 0,
+    "drainingWorkers": 0,
     "msSinceLastAnyHeartbeat": 420,
     "ringNodes": ["worker-0", "worker-1", "worker-2"],
+    "warmingNodes": [],
     "leases": 5,
     "coolDispatchRejections": 0,
     "subscription": {
@@ -152,6 +155,11 @@ curl -s -X POST -H "Content-Type: application/json" \
 
 ```jsonc
 {
+  "lifecycle": {
+    "state": "ACTIVE",
+    "warmupDurationMs": 2000,
+    "warmupRemainingMs": 0,
+  },
   "identity": {
     "appName": "order-service",
     "group": "default",
@@ -289,12 +297,12 @@ curl -s -X POST -H "Content-Type: application/json" \
 | `zeta.worker.cooling.scheduled`          | Gauge           | `app=<tenant>`                                                                                      | checks      | 当前挂在时间轮中的冷却检查数。                                                                              |
 | `zeta.worker.cooling.lateness`           | Timer           | `app=<tenant>`                                                                                      | —           | 到期冷却检查的处理延迟（按毫秒记录；Prometheus 导出为 `_seconds_*`）。                                      |
 | `zeta.worker.cooling.recheck`            | FunctionCounter | `app=<tenant>`                                                                                      | checks      | `LOW_QPS` 复查时窗口仍高于冷却阈值的次数。                                                                  |
-| `zeta.worker.cooling.reason`             | FunctionCounter | `app=<tenant>`, `reason=low_qps\|expire`                                                            | cools       | 按触发原因划分的冷却次数（`low_qps` 驻留或固定 `expire`）。                                                 |
+| `zeta.worker.cooling.reason`             | FunctionCounter | `app=<tenant>`, `reason=low_qps\|expire\|replay_expire`                                             | cools       | 按触发原因划分的冷却次数（`low_qps` 驻留、固定 `expire` 或未转正的 `replay_expire`）。                      |
 | `zeta.worker.snapshot.exports`           | FunctionCounter | `app=<tenant>`, `outcome=ok\|empty\|failed`                                                         | exports     | 有机快照导出尝试次数（空集合自动导出不会覆盖旧快照文件）。                                                  |
 | `zeta.worker.snapshot.entries`           | Gauge           | `app=<tenant>`                                                                                      | entries     | 最近一次成功导出的有机快照条目数（首次成功前为 `Double.NaN`）。                                             |
 | `zeta.worker.replay.promoted`            | FunctionCounter | `app=<tenant>`                                                                                      | promotions  | 晋升进入 `REPLAY_HOLD` 的 Key 数。                                                                          |
 | `zeta.worker.replay.graduated`           | FunctionCounter | `app=<tenant>`                                                                                      | graduations | 从回放保持期无缝转正为正常有机跟踪的 Key 数。                                                               |
-| `zeta.worker.replay.skipped`             | FunctionCounter | `app=<tenant>`, `reason=already_hot\|unowned\|filtered\|capacity\|stale`                            | keys        | 因已热、分片不归属、模式过滤、容量/上限或快照过期而跳过的回放 Key 数。                                      |
+| `zeta.worker.replay.skipped`             | FunctionCounter | `app=<tenant>`, `reason=already_hot\|unowned\|filtered\|unsubscribed\|capacity\|stale`              | keys        | 因已热、分片不归属、模式过滤、无匹配订阅者、容量/上限或快照过期而跳过的回放 Key 数。                        |
 | `zeta.worker.replay.queued`              | Gauge           | `app=<tenant>`                                                                                      | keys        | 当前活跃平滑回放中剩余待发送的 Key 数（空闲时为 `0`）。                                                     |
 | `zeta.worker.replay.holding`             | Gauge           | `app=<tenant>`                                                                                      | keys        | 当前仍处于 `REPLAY_HOLD` 状态的活跃 `HOT` 名额数。                                                          |
 | `zeta.worker.rule.matched`               | FunctionCounter | `app=<tenant>`, `rule=<id>`                                                                         | reports     | 达到规则晋升阈值的上报次数。                                                                                |

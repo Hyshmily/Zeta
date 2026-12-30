@@ -69,6 +69,7 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
 @Slf4j
 public class ZetaGrpcTransportAutoConfiguration {
 
+  /** Kept local so resolving {@code discovery://} does not touch Spring Cloud classes when absent. */
   private static final String DISCOVERY_URI_SCHEME = "discovery://";
 
   /** Activates the App stream transport whenever any cluster plane is active or discovery exists. */
@@ -330,11 +331,11 @@ public class ZetaGrpcTransportAutoConfiguration {
     private final ObjectProvider<WorkerListener> listeners;
     private final ObjectProvider<SyncReceiver> syncReceivers;
 
+    private volatile boolean accepting = true;
+    private volatile @Nullable HealthView healthView;
+    private volatile @Nullable ConsistentHashRing ring;
     private volatile @Nullable SyncReceiver syncReceiver;
     private volatile @Nullable WorkerListener workerListener;
-    private volatile @Nullable ConsistentHashRing ring;
-    private volatile @Nullable HealthView healthView;
-    private volatile boolean accepting = true;
 
     DownlinkDispatcher(
       ObjectProvider<WorkerListener> listeners,

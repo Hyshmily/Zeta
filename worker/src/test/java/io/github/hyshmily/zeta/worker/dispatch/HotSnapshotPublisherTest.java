@@ -27,7 +27,7 @@ import static org.mockito.Mockito.when;
 import io.github.hyshmily.zeta.sync.worker.HotSnapshot;
 import io.github.hyshmily.zeta.testkit.junit.ZetaLocks;
 import io.github.hyshmily.zeta.testkit.junit.ZetaUnitTest;
-import io.github.hyshmily.zeta.transport.SessionTarget;
+import io.github.hyshmily.zeta.transport.FrameSender;
 import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
@@ -134,12 +134,12 @@ class HotSnapshotPublisherTest {
     return new HotSnapshotPublisher(registry, broadcaster, new WorkerIdentity("worker-1", 7L), maxInboundMessageBytes);
   }
 
-  private static SessionTarget recordingTarget(PrefixSubscription sub, List<WireFrame> received) {
+  private static FrameSender.Target recordingTarget(PrefixSubscription sub, List<WireFrame> received) {
     return recordingTarget(sub, received, 1);
   }
 
-  private static SessionTarget recordingTarget(PrefixSubscription sub, List<WireFrame> received, int result) {
-    return new SessionTarget() {
+  private static FrameSender.Target recordingTarget(PrefixSubscription sub, List<WireFrame> received, int result) {
+    return new FrameSender.Target() {
       @Override
       public PrefixSubscription subscription() {
         return sub;
@@ -191,7 +191,7 @@ class HotSnapshotPublisherTest {
     List<WireFrame> ordersA = new ArrayList<>();
     List<WireFrame> ordersB = new ArrayList<>();
     List<WireFrame> wild = new ArrayList<>();
-    SessionTarget dupOrders = recordingTarget(PrefixSubscription.of("orders:"), ordersA);
+    FrameSender.Target dupOrders = recordingTarget(PrefixSubscription.of("orders:"), ordersA);
 
     publisher.publishAll(
       List.of(

@@ -325,12 +325,7 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
       requireLoaderUnset();
       Objects.requireNonNull(type, "type");
       Objects.requireNonNull(loader, "loader");
-      KeyTemplate template = compileTemplate(new Class<?>[] { type });
-      this.loader = key -> {
-        Object[] args = template.decode(key);
-        return args == null ? null : loader.apply((A) args[0]);
-      };
-      return this;
+      return bindTemplateLoader(new Class<?>[] { type }, args -> loader.apply((A) args[0]));
     }
 
     @Override
@@ -345,12 +340,9 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
       Objects.requireNonNull(firstType, "firstType");
       Objects.requireNonNull(secondType, "secondType");
       Objects.requireNonNull(loader, "loader");
-      KeyTemplate template = compileTemplate(new Class<?>[] { firstType, secondType });
-      this.loader = key -> {
-        Object[] args = template.decode(key);
-        return args == null ? null : loader.apply((A) args[0], (B) args[1]);
-      };
-      return this;
+      return bindTemplateLoader(new Class<?>[] { firstType, secondType }, args ->
+        loader.apply((A) args[0], (B) args[1])
+      );
     }
 
     @Override
@@ -362,7 +354,14 @@ public final class DefaultKeyPolicyRegistry implements KeyPolicyRegistry {
       requireLoaderUnset();
       List<Class<?>> types = List.copyOf(Objects.requireNonNull(slotTypes, "slotTypes"));
       Objects.requireNonNull(loader, "loader");
-      KeyTemplate template = compileTemplate(types.toArray(Class<?>[]::new));
+      return bindTemplateLoader(types.toArray(Class<?>[]::new), loader);
+    }
+
+    private KeyRegistration bindTemplateLoader(
+      Class<?>[] slotTypes,
+      Function<Object[], ? extends @Nullable Object> loader
+    ) {
+      KeyTemplate template = compileTemplate(slotTypes);
       this.loader = key -> {
         Object[] args = template.decode(key);
         return args == null ? null : loader.apply(args);

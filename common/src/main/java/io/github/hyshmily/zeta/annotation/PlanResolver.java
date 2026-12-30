@@ -93,9 +93,9 @@ public final class PlanResolver {
 
   /**
    * Repeatable containers this layer understands: repeated {@code @ZetaInvalidate} declarations
-   * (explicitly registered from the start) and repeated {@code @ZetaPut} declarations.
+   * and repeated {@code @ZetaPut} declarations.
    */
-  private static final RepeatableContainers REPEATABLE_VERBS = RepeatableContainers.of(
+  static final RepeatableContainers REPEATABLE_VERBS = RepeatableContainers.of(
     ZetaInvalidate.class,
     ZetaInvalidates.class
   ).and(ZetaPuts.class, ZetaPut.class);
@@ -307,17 +307,19 @@ public final class PlanResolver {
   }
 
   private void observePlanLiteral(@Nullable String literal) {
+    @Nullable
+    String event;
     if (literal == null || literal.isBlank()) {
       unboundedDynamicKey.set(true);
-      Consumer<@Nullable String> observer = subscriptionObserver;
-      if (observer != null) {
-        observer.accept(null);
-      }
+      event = null;
     } else if (staticPrefixes.add(literal)) {
-      Consumer<@Nullable String> observer = subscriptionObserver;
-      if (observer != null) {
-        observer.accept(literal);
-      }
+      event = literal;
+    } else {
+      return;
+    }
+    Consumer<@Nullable String> observer = subscriptionObserver;
+    if (observer != null) {
+      observer.accept(event);
     }
   }
 
@@ -1689,7 +1691,7 @@ public final class PlanResolver {
       List<WarmSpec> collectedWarm
     ) {
       boolean hasDecoder = decoderClass != null;
-      if (returnKind == CachePlan.ReturnKind.COMPLETION_STAGE || returnKind == CachePlan.ReturnKind.MONO) {
+      if (returnKind.isAsync()) {
         throw warmError(patternText, " does not support asynchronous return types (CompletionStage/Mono)");
       }
       KeyPattern.ParsedTemplate parsed;

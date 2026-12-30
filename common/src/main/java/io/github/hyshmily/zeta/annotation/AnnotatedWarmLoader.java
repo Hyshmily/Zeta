@@ -27,7 +27,6 @@ import io.github.hyshmily.zeta.policy.KeyDecoder;
 import io.github.hyshmily.zeta.policy.KeyPattern;
 import io.github.hyshmily.zeta.policy.KeyPolicyRegistry;
 import io.github.hyshmily.zeta.policy.KeyTemplate;
-import io.github.hyshmily.zeta.policy.ScalarCodec;
 import io.github.hyshmily.zeta.policy.WarmLoaderBinder;
 import io.github.hyshmily.zeta.util.CollectionSizing;
 import io.github.hyshmily.zeta.util.Internal;
@@ -144,57 +143,37 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
       return beanFactory.getBean(names[0], decoderClass);
     }
     if (names.length > 1) {
-      throw new IllegalStateException(
-        "@ZetaCached(pattern = \"" +
-          spec.pattern().raw() +
-          "\") on " +
-          spec.plan().specific() +
-          " matches multiple KeyDecoder beans of type " +
-          decoderClass.getName() +
-          ": " +
-          String.join(", ", names)
+      throw warmError(
+        spec,
+        " matches multiple KeyDecoder beans of type " + decoderClass.getName() + ": " + String.join(", ", names)
       );
     }
+
     if (
       decoderClass.isInterface() ||
       Modifier.isAbstract(decoderClass.getModifiers()) ||
       (decoderClass.isMemberClass() && !Modifier.isStatic(decoderClass.getModifiers()))
     ) {
-      throw new IllegalStateException(
-        "@ZetaCached(pattern = \"" +
-          spec.pattern().raw() +
-          "\") on " +
-          spec.plan().specific() +
-          " declares KeyDecoder " +
+      throw warmError(
+        spec,
+        " declares KeyDecoder " +
           decoderClass.getName() +
           ", which is neither a Spring bean nor a concrete top-level/static class"
       );
     }
+
     try {
       Constructor<? extends KeyDecoder> constructor = decoderClass.getDeclaredConstructor();
       ReflectionUtils.makeAccessible(constructor);
       return constructor.newInstance();
     } catch (NoSuchMethodException missing) {
-      throw new IllegalStateException(
-        "@ZetaCached(pattern = \"" +
-          spec.pattern().raw() +
-          "\") on " +
-          spec.plan().specific() +
-          " declares KeyDecoder " +
-          decoderClass.getName() +
-          " with no Spring bean and no accessible no-arg constructor",
+      throw warmError(
+        spec,
+        " declares KeyDecoder " + decoderClass.getName() + " with no Spring bean and no accessible no-arg constructor",
         missing
       );
     } catch (InstantiationException | IllegalAccessException | InvocationTargetException failure) {
-      throw new IllegalStateException(
-        "@ZetaCached(pattern = \"" +
-          spec.pattern().raw() +
-          "\") on " +
-          spec.plan().specific() +
-          " failed to instantiate KeyDecoder " +
-          decoderClass.getName(),
-        failure
-      );
+      throw warmError(spec, " failed to instantiate KeyDecoder " + decoderClass.getName(), failure);
     }
   }
 
@@ -461,26 +440,24 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
     );
   }
 
+  private static String specLabel(WarmSpec spec) {
+    return "@ZetaCached(pattern = \"" + spec.pattern().raw() + "\") on " + spec.plan().specific();
+  }
+
+  private static IllegalStateException warmError(WarmSpec spec, String detail) {
+    return new IllegalStateException(specLabel(spec) + detail);
+  }
+
+  private static IllegalStateException warmError(WarmSpec spec, String detail, Throwable cause) {
+    return new IllegalStateException(specLabel(spec) + detail, cause);
+  }
+
   private static IllegalStateException multipleBeans(WarmSpec spec, List<String> names) {
-    return new IllegalStateException(
-      "@ZetaCached(pattern = \"" +
-        spec.pattern().raw() +
-        "\") on " +
-        spec.plan().specific() +
-        " matches several beans: " +
-        String.join(", ", names)
-    );
+    return warmError(spec, " matches several beans: " + String.join(", ", names));
   }
 
   private static IllegalStateException noBean(WarmSpec spec) {
-    return new IllegalStateException(
-      "@ZetaCached(pattern = \"" +
-        spec.pattern().raw() +
-        "\") on " +
-        spec.plan().specific() +
-        " has no bean of type " +
-        spec.beanClass().getName()
-    );
+    return warmError(spec, " has no bean of type " + spec.beanClass().getName());
   }
 
   /**
@@ -666,7 +643,7 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
         }
         return;
       }
-      Class<?> boxed = ScalarCodec.box(expectedType);
+      Class<?> boxed = KeyTemplate.box(expectedType);
       if (!boxed.isInstance(value)) {
         throw decoderContractError(
           key,
@@ -679,10 +656,8 @@ public final class AnnotatedWarmLoader implements WarmLoaderBinder {
       return new IllegalStateException(
         "KeyDecoder " +
           Objects.requireNonNull(spec.decoderClass()).getName() +
-          " for @ZetaCached(pattern = \"" +
-          spec.pattern().raw() +
-          "\") on " +
-          spec.plan().specific() +
+          " for " +
+          specLabel(spec) +
           " decoding '" +
           CacheKeysPolicy.formatForLog(key) +
           "' " +

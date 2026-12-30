@@ -56,7 +56,7 @@ class ShadowRuleEvaluationTest {
     null,
     0.0d,
     0.0d,
-    RuleMode.ACTIVE
+    HotKeyRule.Mode.ACTIVE
   );
 
   private SimpleMeterRegistry meterRegistry;
@@ -77,10 +77,46 @@ class ShadowRuleEvaluationTest {
 
   @Test
   void candidatePrecedenceRespectsHigherSpecificityActiveAndRanksEqualSlotShadowAhead() {
-    HotKeyRule activeVip = lowQpsRule("vip-active", MatchType.PREFIX, "product:vip:", 0, 0, 50L, 5L, RuleMode.ACTIVE);
-    HotKeyRule activeBroad = lowQpsRule("prod-active", MatchType.PREFIX, "product:", 0, 1, 50L, 5L, RuleMode.ACTIVE);
-    HotKeyRule shadowBroad = lowQpsRule("prod-shadow", MatchType.PREFIX, "product:", 0, 2, 10L, 2L, RuleMode.SHADOW);
-    HotKeyRule shadowDup = lowQpsRule("prod-shadow-dup", MatchType.PREFIX, "product:", 0, 3, 5L, 1L, RuleMode.SHADOW);
+    HotKeyRule activeVip = lowQpsRule(
+      "vip-active",
+      MatchType.PREFIX,
+      "product:vip:",
+      0,
+      0,
+      50L,
+      5L,
+      HotKeyRule.Mode.ACTIVE
+    );
+    HotKeyRule activeBroad = lowQpsRule(
+      "prod-active",
+      MatchType.PREFIX,
+      "product:",
+      0,
+      1,
+      50L,
+      5L,
+      HotKeyRule.Mode.ACTIVE
+    );
+    HotKeyRule shadowBroad = lowQpsRule(
+      "prod-shadow",
+      MatchType.PREFIX,
+      "product:",
+      0,
+      2,
+      10L,
+      2L,
+      HotKeyRule.Mode.SHADOW
+    );
+    HotKeyRule shadowDup = lowQpsRule(
+      "prod-shadow-dup",
+      MatchType.PREFIX,
+      "product:",
+      0,
+      3,
+      5L,
+      1L,
+      HotKeyRule.Mode.SHADOW
+    );
     HotKeyRule activeExact = lowQpsRule(
       "exact-active",
       MatchType.EXACT,
@@ -89,7 +125,7 @@ class ShadowRuleEvaluationTest {
       4,
       80L,
       8L,
-      RuleMode.ACTIVE
+      HotKeyRule.Mode.ACTIVE
     );
     HotKeyRule shadowExact = lowQpsRule(
       "exact-shadow",
@@ -99,7 +135,7 @@ class ShadowRuleEvaluationTest {
       5,
       10L,
       2L,
-      RuleMode.SHADOW
+      HotKeyRule.Mode.SHADOW
     );
 
     RuleSet set = RuleSet.of(
@@ -136,13 +172,13 @@ class ShadowRuleEvaluationTest {
 
   @Test
   void rejectsShadowDefaultAndCountsModeFlipInFingerprint() {
-    HotKeyRule shadowDefault = DEFAULTS.withMode(RuleMode.SHADOW);
+    HotKeyRule shadowDefault = DEFAULTS.withMode(HotKeyRule.Mode.SHADOW);
     assertThatThrownBy(() -> RuleSet.of(List.of(), shadowDefault))
       .isInstanceOf(IllegalArgumentException.class)
       .hasMessageContaining("ACTIVE");
 
-    HotKeyRule activeRule = lowQpsRule("r", MatchType.PREFIX, "p:", 0, 0, 20L, 2L, RuleMode.ACTIVE);
-    HotKeyRule shadowRule = activeRule.withMode(RuleMode.SHADOW);
+    HotKeyRule activeRule = lowQpsRule("r", MatchType.PREFIX, "p:", 0, 0, 20L, 2L, HotKeyRule.Mode.ACTIVE);
+    HotKeyRule shadowRule = activeRule.withMode(HotKeyRule.Mode.SHADOW);
     assertThat(activeRule.definition()).isNotEqualTo(shadowRule.definition());
     assertThat(RuleSet.of(List.of(activeRule), DEFAULTS).hash()).isNotEqualTo(
       RuleSet.of(List.of(shadowRule), DEFAULTS).hash()
@@ -154,8 +190,8 @@ class ShadowRuleEvaluationTest {
 
   @Test
   void admissionGateCalibratesFromAdmitMinHotCountAndExactShadowBypassesGate(VirtualClock clock) {
-    HotKeyRule shadowLow = lowQpsRule("low-shadow", MatchType.PREFIX, "low:", 0, 0, 5L, 1L, RuleMode.SHADOW);
-    HotKeyRule shadowExact = lowQpsRule("exact-shadow", MatchType.EXACT, "vip:1", 0, 1, 3L, 1L, RuleMode.SHADOW);
+    HotKeyRule shadowLow = lowQpsRule("low-shadow", MatchType.PREFIX, "low:", 0, 0, 5L, 1L, HotKeyRule.Mode.SHADOW);
+    HotKeyRule shadowExact = lowQpsRule("exact-shadow", MatchType.EXACT, "vip:1", 0, 1, 3L, 1L, HotKeyRule.Mode.SHADOW);
     HotKeyRule activeHighPrio = lowQpsRule(
       "block-exact",
       MatchType.PREFIX,
@@ -164,7 +200,7 @@ class ShadowRuleEvaluationTest {
       2,
       100L,
       10L,
-      RuleMode.ACTIVE
+      HotKeyRule.Mode.ACTIVE
     );
     HotKeyRule shadowedExact = lowQpsRule(
       "shadowed-exact",
@@ -174,7 +210,7 @@ class ShadowRuleEvaluationTest {
       3,
       2L,
       1L,
-      RuleMode.SHADOW
+      HotKeyRule.Mode.SHADOW
     );
     RuleSet set = RuleSet.of(List.of(shadowLow, shadowExact, activeHighPrio, shadowedExact), DEFAULTS);
 
@@ -208,7 +244,7 @@ class ShadowRuleEvaluationTest {
 
   @Test
   void capBypassPreventsShadowHotOscillationUnderColdFlood(VirtualClock clock) {
-    HotKeyRule shadowRule = lowQpsRule("s", MatchType.PREFIX, "s:", 0, 0, 5L, 2L, RuleMode.SHADOW);
+    HotKeyRule shadowRule = lowQpsRule("s", MatchType.PREFIX, "s:", 0, 0, 5L, 2L, HotKeyRule.Mode.SHADOW);
     RuleSet set = RuleSet.of(List.of(shadowRule), DEFAULTS);
     SlidingWindowDetector detector = new SlidingWindowDetector(WINDOW, 2L, 0);
     ShadowTracker shadow = new ShadowTracker(16);
@@ -245,7 +281,7 @@ class ShadowRuleEvaluationTest {
 
   @Test
   void steadyHotDoesNotSpamAndActiveHotStillEvaluatesTighterShadowRule(VirtualClock clock) {
-    HotKeyRule activeLooser = lowQpsRule("a", MatchType.PREFIX, "k:", 0, 0, 5L, 1L, RuleMode.ACTIVE);
+    HotKeyRule activeLooser = lowQpsRule("a", MatchType.PREFIX, "k:", 0, 0, 5L, 1L, HotKeyRule.Mode.ACTIVE);
     HotKeyRule shadowTighter = new HotKeyRule(
       "s",
       MatchType.PREFIX,
@@ -259,7 +295,7 @@ class ShadowRuleEvaluationTest {
       null,
       0.10d,
       0.0d,
-      RuleMode.SHADOW
+      HotKeyRule.Mode.SHADOW
     );
     RuleSet set = RuleSet.of(List.of(activeLooser, shadowTighter), DEFAULTS);
     SlidingWindowDetector detector = new SlidingWindowDetector(WINDOW, 100L, 0);
@@ -293,7 +329,7 @@ class ShadowRuleEvaluationTest {
 
   @Test
   void sweepOnlyCoolingEnforcesLowQpsDwellRecoveryAndExpire(VirtualClock clock) {
-    HotKeyRule lowQpsShadow = lowQpsRule("low", MatchType.PREFIX, "low:", 0, 0, 10L, 4L, RuleMode.SHADOW);
+    HotKeyRule lowQpsShadow = lowQpsRule("low", MatchType.PREFIX, "low:", 0, 0, 10L, 4L, HotKeyRule.Mode.SHADOW);
     HotKeyRule expireShadow = new HotKeyRule(
       "exp",
       MatchType.PREFIX,
@@ -307,7 +343,7 @@ class ShadowRuleEvaluationTest {
       null,
       0.0d,
       0.0d,
-      RuleMode.SHADOW
+      HotKeyRule.Mode.SHADOW
     );
     RuleSet set = RuleSet.of(List.of(lowQpsShadow, expireShadow), DEFAULTS);
     SlidingWindowDetector detector = new SlidingWindowDetector(WINDOW, 100L, 0);
@@ -357,8 +393,8 @@ class ShadowRuleEvaluationTest {
 
   @Test
   void capacityRejectionAndInvalidationEvictionConserveSeatsWithoutInflatingCools(VirtualClock clock) {
-    HotKeyRule s1 = lowQpsRule("s1", MatchType.PREFIX, "s1:", 0, 0, 5L, 1L, RuleMode.SHADOW);
-    HotKeyRule s2 = lowQpsRule("s2", MatchType.PREFIX, "s2:", 0, 1, 5L, 1L, RuleMode.SHADOW);
+    HotKeyRule s1 = lowQpsRule("s1", MatchType.PREFIX, "s1:", 0, 0, 5L, 1L, HotKeyRule.Mode.SHADOW);
+    HotKeyRule s2 = lowQpsRule("s2", MatchType.PREFIX, "s2:", 0, 1, 5L, 1L, HotKeyRule.Mode.SHADOW);
     RuleSet set = RuleSet.of(List.of(s1, s2), DEFAULTS);
     ShadowTracker shadow = new ShadowTracker(2);
     RuleResolver resolver = new RuleResolver(set, 16, metrics, WINDOW, null, 0L, shadow);
@@ -394,7 +430,7 @@ class ShadowRuleEvaluationTest {
     int order,
     long hotCount,
     long coolCount,
-    RuleMode mode
+    HotKeyRule.Mode mode
   ) {
     return new HotKeyRule(
       id,

@@ -48,7 +48,7 @@ mvn -Pgrpc-loopback verify -pl transport-grpc -am                   # real-socke
 mvn -Pconcurrency test -pl testing/concurrency-verify -am           # Lincheck 4.0 concurrency verification
 mvn -Pconcurrency -DskipTests package -pl testing/concurrency-verify -am # shade JCStress 0.16 harness jar
 java -jar testing/concurrency-verify/target/jcstress.jar -m quick   # JCStress 0.16 quick memory-model run
-mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage -pl common,transport-grpc,worker -am  # PIT 1.31.0 (14 core classes across 3 modules)
+mvn -Pmutation test-compile org.pitest:pitest-maven:mutationCoverage -pl common,transport-grpc,worker -am  # PIT 1.31.1 (14 core classes across 3 modules)
 mvn -Pfuzz test -pl common -am                                      # Jazzer 0.30.0 WireCodec fuzzing
 mvn package -P artifacts -Dmaven.test.skip=true -pl common,transport-grpc,worker -am  # sources & Javadoc jars for published modules
 mvn clean package -DskipTests; mvn clean package -P release -Dmaven.test.skip=true -pl .,common,transport-grpc,worker -am  # release without re-running tests

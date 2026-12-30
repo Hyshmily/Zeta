@@ -26,7 +26,6 @@ import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HE;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleAdmin;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleReloader;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
@@ -35,8 +34,9 @@ import io.github.hyshmily.zeta.worker.detection.window.SlidingWindowDetector;
 import io.github.hyshmily.zeta.worker.detection.window.WindowGeometry;
 import io.github.hyshmily.zeta.worker.dispatch.connection.WorkerIdentity;
 import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
+import io.github.hyshmily.zeta.worker.snapshot.HotspotReplayer;
 import io.github.hyshmily.zeta.worker.snapshot.HotspotSnapshot;
-import io.github.hyshmily.zeta.worker.snapshot.SnapshotAdmin;
+import io.github.hyshmily.zeta.worker.snapshot.SnapshotStore;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -100,8 +100,8 @@ public class ZetaWorkerEndpoint {
     Predicate<@org.jspecify.annotations.Nullable String> authVerifier,
     @org.jspecify.annotations.Nullable WorkerLifecycle lifecycle,
     @org.jspecify.annotations.Nullable ShadowTracker shadow,
-    @org.jspecify.annotations.Nullable RuleAdmin ruleAdmin,
-    @org.jspecify.annotations.Nullable SnapshotAdmin snapshotAdmin
+    RuleResolver.@org.jspecify.annotations.Nullable RuleCompiler ruleCompiler,
+    @org.jspecify.annotations.Nullable HotspotReplayer replayer
   ) {}
 
   /** Single-tenant convenience constructor. */
@@ -204,7 +204,7 @@ public class ZetaWorkerEndpoint {
   ) {
     return switch (section) {
       case "shadow" -> shadowDiff(resolveTenant(app), ruleId, limit);
-      case "snapshot" -> requireSnapshotAdmin(resolveTenant(app)).status();
+      case "snapshot" -> snapshotStatus(resolveTenant(app));
       default -> throw new InvalidEndpointRequestException(
         "unknown section: " + section,
         "Unknown section '" + section + "'"
@@ -259,7 +259,7 @@ public class ZetaWorkerEndpoint {
     Map<String, Object> parsedPayload = parseJsonPayload(payload);
     return switch (section) {
       case "rules" -> operateRules(tenant, action, ruleId, replaceMatchingActive, parsedPayload);
-      case "snapshot" -> executeSnapshotAction(requireSnapshotAdmin(tenant), action, includeEntries, parsedPayload);
+      case "snapshot" -> operateSnapshot(tenant, action, includeEntries, parsedPayload);
       default -> throw new InvalidEndpointRequestException(
         "unknown section: " + section,
         "Unknown section '" + section + "'"
@@ -278,17 +278,11 @@ public class ZetaWorkerEndpoint {
       );
     }
     if (payload.length() > MAX_PAYLOAD_BYTES) {
-      throw new InvalidEndpointRequestException(
-        "payload exceeds " + MAX_PAYLOAD_BYTES + " bytes",
-        "The 'payload' parameter exceeds " + MAX_PAYLOAD_BYTES + " bytes"
-      );
+      throw payloadTooLarge();
     }
     byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
     if (bytes.length > MAX_PAYLOAD_BYTES) {
-      throw new InvalidEndpointRequestException(
-        "payload exceeds " + MAX_PAYLOAD_BYTES + " bytes",
-        "The 'payload' parameter exceeds " + MAX_PAYLOAD_BYTES + " bytes"
-      );
+      throw payloadTooLarge();
     }
     try {
       Map<String, Object> parsed = PAYLOAD_MAPPER.readValue(bytes, JSON_MAP_TYPE);
@@ -300,13 +294,23 @@ public class ZetaWorkerEndpoint {
       }
       return parsed;
     } catch (IOException e) {
-      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
       throw new InvalidEndpointRequestException(
-        "invalid JSON payload: " + detail,
+        "invalid JSON payload: " + errorDetail(e),
         "The 'payload' parameter must be a valid JSON object",
         e
       );
     }
+  }
+
+  private static InvalidEndpointRequestException payloadTooLarge() {
+    return new InvalidEndpointRequestException(
+      "payload exceeds " + MAX_PAYLOAD_BYTES + " bytes",
+      "The 'payload' parameter exceeds " + MAX_PAYLOAD_BYTES + " bytes"
+    );
+  }
+
+  private static String errorDetail(Throwable error) {
+    return error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
   }
 
   private TenantView requireAuthorizedTenant(@Nullable String app, @Nullable String token) {
@@ -324,31 +328,29 @@ public class ZetaWorkerEndpoint {
     @Nullable Boolean replaceMatchingActive,
     @Nullable Map<String, Object> payload
   ) {
-    RuleAdmin admin = tenant.ruleAdmin();
-    if (admin == null) {
+    RuleResolver.RuleCompiler compiler = tenant.ruleCompiler();
+    if (compiler == null) {
       throw new InvalidEndpointRequestException("not-configured", "runtime rule management is not configured");
     }
     if (action == null || action.isBlank()) {
       throw new InvalidEndpointRequestException("action is required", "The 'action' parameter is required");
     }
-    RuleAdmin.MutationResult result;
+    RuleResolver rules = tenant.rules();
+    RuleResolver.MutationResult result;
     try {
       result = switch (action) {
         case "upsert" -> {
           if (payload == null || payload.isEmpty()) {
             throw new IllegalArgumentException("payload is required for upsert");
           }
-          yield admin.upsert(payload);
+          yield rules.upsert(payload, compiler);
         }
-        case "promote" -> admin.promote(
-          requireTopLevelRuleId(ruleId),
-          replaceMatchingActive == null || replaceMatchingActive
-        );
-        case "discard" -> admin.discard(requireTopLevelRuleId(ruleId));
+        case "promote" -> rules.promote(ruleId, replaceMatchingActive == null || replaceMatchingActive);
+        case "discard" -> rules.discard(ruleId);
         default -> throw new IllegalArgumentException("unknown action: " + action);
       };
     } catch (IllegalArgumentException | IllegalStateException e) {
-      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+      String detail = errorDetail(e);
       throw new InvalidEndpointRequestException(detail, detail, e);
     }
     Map<String, Object> response = new LinkedHashMap<>();
@@ -366,33 +368,224 @@ public class ZetaWorkerEndpoint {
     return response;
   }
 
-  private static String requireTopLevelRuleId(@Nullable String ruleId) {
-    if (ruleId == null || ruleId.isBlank()) {
-      throw new IllegalArgumentException("ruleId must be a non-blank string");
-    }
-    return ruleId.trim();
-  }
-
-  private static SnapshotAdmin requireSnapshotAdmin(TenantView tenant) {
-    SnapshotAdmin admin = tenant.snapshotAdmin();
-    if (admin == null) {
+  private static HotspotReplayer requireReplayer(TenantView tenant) {
+    HotspotReplayer replayer = tenant.replayer();
+    if (replayer == null) {
       throw new InvalidEndpointRequestException("not-configured", "snapshot admin is not configured");
     }
-    return admin;
+    return replayer;
   }
 
-  private static Map<String, Object> executeSnapshotAction(
-    SnapshotAdmin admin,
+  /** Returns redacted snapshot metadata and active/last replay progress without emitting raw keys. */
+  private static Map<String, Object> snapshotStatus(TenantView tenant) {
+    HotspotReplayer replayer = requireReplayer(tenant);
+    SnapshotStore store = replayer.store();
+    HotspotSnapshot.Settings snap = replayer.settings();
+    Map<String, Object> view = new LinkedHashMap<>();
+    view.put("appName", tenant.appName());
+    view.put("enabled", store.isFileEnabled());
+    view.put("path", store.isFileEnabled() ? store.filePath().toString() : null);
+    view.put("fileExists", store.isFileEnabled() && store.fileExists());
+    view.put("fileSizeBytes", store.isFileEnabled() ? store.fileSizeBytes() : 0L);
+    view.put("exportIntervalMs", snap.exportIntervalMs());
+    view.put("exportOnShutdown", snap.exportOnShutdown());
+    view.put("replayOnStartup", snap.replayOnStartup());
+    view.put("maxEntries", store.maxEntries());
+    view.put("maxAgeMs", snap.maxAgeMs());
+    view.put("replayRate", snap.replayRate());
+    view.put("replayHoldMs", snap.replayHoldMs());
+    view.put("lastExport", toExportView(store.lastExport()));
+    view.put("replayActive", replayer.isActive());
+    view.put("replayQueued", replayer.queued());
+    view.put("replayHolding", tenant.registry().replayHoldCount());
+    view.put("lastReplay", toReplayView(replayer.status()));
+    return view;
+  }
+
+  private static Map<String, Object> operateSnapshot(
+    TenantView tenant,
     @Nullable String action,
     @Nullable Boolean includeEntries,
     @Nullable Map<String, Object> payload
   ) {
+    HotspotReplayer replayer = requireReplayer(tenant);
     try {
-      return admin.operate(action, includeEntries, payload);
+      if (action == null || action.isBlank()) {
+        throw new IllegalArgumentException("action is required (export, import, replay, cancel)");
+      }
+      return switch (action.trim()) {
+        case "export" -> exportSnapshot(tenant.appName(), replayer.store(), includeEntries);
+        case "import" -> importSnapshot(tenant.appName(), replayer, payload);
+        case "replay" -> replaySnapshot(tenant.appName(), replayer, payload);
+        case "cancel" -> cancelSnapshot(tenant.appName(), replayer);
+        default -> throw new IllegalArgumentException(
+          "Unsupported snapshot action '" + action + "' (expected export, import, replay, or cancel)"
+        );
+      };
     } catch (RuntimeException e) {
-      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+      String detail = errorDetail(e);
       throw new InvalidEndpointRequestException("snapshot failed: " + detail, detail, e);
     }
+  }
+
+  private static Map<String, Object> exportSnapshot(
+    String appName,
+    SnapshotStore store,
+    @Nullable Boolean includeEntries
+  ) {
+    HotspotSnapshot snapshot = store.exportToFile(false);
+    Map<String, Object> response = new LinkedHashMap<>();
+    response.put("appName", appName);
+    response.put("action", "export");
+    response.put("persisted", store.isFileEnabled());
+    response.put("path", store.isFileEnabled() ? store.filePath().toString() : null);
+    response.put("version", snapshot.version());
+    response.put("workerId", snapshot.workerId());
+    response.put("epoch", snapshot.epoch());
+    response.put("exportedAtMs", snapshot.exportedAtMs());
+    response.put("windowMs", snapshot.windowMs());
+    response.put("entryCount", snapshot.entries().size());
+    if (Boolean.TRUE.equals(includeEntries)) {
+      response.put("snapshot", snapshot);
+    }
+    return response;
+  }
+
+  private static Map<String, Object> importSnapshot(
+    String appName,
+    HotspotReplayer replayer,
+    @Nullable Map<String, Object> payload
+  ) {
+    if (payload == null || !payload.containsKey("snapshot")) {
+      throw new IllegalArgumentException("payload.snapshot is required for action=import");
+    }
+    SnapshotStore store = replayer.store();
+    HotspotReplayer.ReplayOptions options = HotspotReplayer.ReplayOptions.fromPayload(payload);
+    boolean triggerReplay = booleanOption(payload, "replay", false);
+    int parseLimit = snapshotParseLimit(store, options, triggerReplay);
+    HotspotSnapshot snapshot = store.parseAndValidate(payload.get("snapshot"), parseLimit);
+    boolean persisted = store.saveImported(snapshot);
+
+    Map<String, Object> response = new LinkedHashMap<>();
+    response.put("appName", appName);
+    response.put("action", "import");
+    response.put("persisted", persisted);
+    response.put("path", persisted ? store.filePath().toString() : null);
+    response.put("entryCount", snapshot.entries().size());
+    response.put("exportedAtMs", snapshot.exportedAtMs());
+    response.put("replayed", triggerReplay);
+    if (triggerReplay) {
+      response.put("replay", toStartView(replayer.startReplay(snapshot, options)));
+    }
+    return response;
+  }
+
+  private static Map<String, Object> replaySnapshot(
+    String appName,
+    HotspotReplayer replayer,
+    @Nullable Map<String, Object> payload
+  ) {
+    SnapshotStore store = replayer.store();
+    HotspotReplayer.ReplayOptions options = HotspotReplayer.ReplayOptions.fromPayload(payload);
+    int parseLimit = snapshotParseLimit(store, options, true);
+    HotspotSnapshot snapshot;
+    if (payload != null && payload.containsKey("snapshot")) {
+      snapshot = store.parseAndValidate(payload.get("snapshot"), parseLimit);
+    } else {
+      snapshot = store.readFromFile(parseLimit);
+      if (snapshot == null) {
+        throw new IllegalArgumentException("No snapshot file found at " + store.filePath());
+      }
+    }
+
+    HotspotReplayer.StartResult result = replayer.startReplay(snapshot, options);
+    Map<String, Object> response = new LinkedHashMap<>();
+    response.put("appName", appName);
+    response.put("action", "replay");
+    response.putAll(toStartView(result));
+    return response;
+  }
+
+  private static Map<String, Object> cancelSnapshot(String appName, HotspotReplayer replayer) {
+    Map<String, Object> response = new LinkedHashMap<>();
+    response.put("appName", appName);
+    response.put("action", "cancel");
+    response.put("cancelled", replayer.cancel());
+    return response;
+  }
+
+  private static int snapshotParseLimit(SnapshotStore store, HotspotReplayer.ReplayOptions options, boolean forReplay) {
+    if (forReplay && options.clusterNodes() != null && !options.clusterNodes().isEmpty()) {
+      return HotspotReplayer.MAX_ENTRIES;
+    }
+    return options.maxEntries() != null ? options.maxEntries() : store.maxEntries();
+  }
+
+  private static boolean booleanOption(Map<String, Object> payload, String key, boolean fallback) {
+    Object raw = payload.get(key);
+    if (raw == null) {
+      return fallback;
+    }
+    if (raw instanceof Boolean value) {
+      return value;
+    }
+    if (raw instanceof String text && ("true".equalsIgnoreCase(text) || "false".equalsIgnoreCase(text))) {
+      return Boolean.parseBoolean(text);
+    }
+    throw new IllegalArgumentException("payload." + key + " must be a boolean");
+  }
+
+  private static @org.jspecify.annotations.Nullable Map<String, Object> toExportView(
+    SnapshotStore.@org.jspecify.annotations.Nullable ExportStatus status
+  ) {
+    if (status == null) {
+      return null;
+    }
+    Map<String, Object> view = new LinkedHashMap<>();
+    view.put("outcome", status.outcome());
+    view.put("entries", status.entries());
+    view.put("exportedAtMs", status.exportedAtMs());
+    view.put("persisted", status.persisted());
+    view.put("error", status.error());
+    return view;
+  }
+
+  private static @org.jspecify.annotations.Nullable Map<String, Object> toReplayView(
+    HotspotReplayer.@org.jspecify.annotations.Nullable ReplaySummary summary
+  ) {
+    if (summary == null) {
+      return null;
+    }
+    Map<String, Object> view = new LinkedHashMap<>();
+    view.put("id", summary.id());
+    view.put("state", summary.state());
+    view.put("reason", summary.reason());
+    view.put("totalCandidates", summary.totalCandidates());
+    view.put("promoted", summary.promoted());
+    view.put("alreadyHot", summary.alreadyHot());
+    view.put("unowned", summary.unowned());
+    view.put("filtered", summary.filtered());
+    view.put("unsubscribed", summary.unsubscribed());
+    view.put("capacity", summary.capacity());
+    view.put("stale", summary.stale());
+    view.put("startedAtMs", summary.startedAtMs());
+    view.put("finishedAtMs", summary.finishedAtMs());
+    return view;
+  }
+
+  private static Map<String, Object> toStartView(HotspotReplayer.StartResult result) {
+    Map<String, Object> view = new LinkedHashMap<>();
+    view.put("id", result.id());
+    view.put("started", result.started());
+    view.put("queued", result.queued());
+    view.put("filtered", result.filtered());
+    view.put("unsubscribed", result.unsubscribed());
+    view.put("unowned", result.unowned());
+    view.put("capacitySkipped", result.capacitySkipped());
+    view.put("keysPerSecond", result.keysPerSecond());
+    view.put("holdMs", result.holdMs());
+    view.put("maxAgeMs", result.maxAgeMs());
+    return view;
   }
 
   private static RuleReloader.ReloadResult executeReload(TenantView tenant) {
@@ -403,7 +596,7 @@ public class ZetaWorkerEndpoint {
     try {
       return reloader.reload();
     } catch (RuntimeException e) {
-      String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+      String detail = errorDetail(e);
       throw new InvalidEndpointRequestException("reload failed: " + detail, detail, e);
     }
   }
@@ -509,16 +702,8 @@ public class ZetaWorkerEndpoint {
       totalBothHot += bucket.bothHotCount;
       totalShadowOnly += bucket.shadowOnlyCount;
       totalActiveOnly += bucket.activeOnlyCount;
-      for (String sample : bucket.shadowOnlySample) {
-        if (totalShadowOnlySample.size() < sampleLimit) {
-          totalShadowOnlySample.add(sample);
-        }
-      }
-      for (String sample : bucket.activeOnlySample) {
-        if (totalActiveOnlySample.size() < sampleLimit) {
-          totalActiveOnlySample.add(sample);
-        }
-      }
+      appendCapped(totalShadowOnlySample, bucket.shadowOnlySample, sampleLimit);
+      appendCapped(totalActiveOnlySample, bucket.activeOnlySample, sampleLimit);
       RuleBinding binding = bucket.binding;
       HotKeyRule rule = binding.rule();
       Map<String, Object> row = new LinkedHashMap<>();
@@ -555,6 +740,13 @@ public class ZetaWorkerEndpoint {
   private void addSample(List<String> target, String key, int limit) {
     if (target.size() < limit) {
       target.add(keyRedactor.redact(key));
+    }
+  }
+
+  private static void appendCapped(List<String> target, List<String> source, int limit) {
+    int remaining = limit - target.size();
+    if (remaining > 0 && !source.isEmpty()) {
+      target.addAll(source.size() <= remaining ? source : source.subList(0, remaining));
     }
   }
 

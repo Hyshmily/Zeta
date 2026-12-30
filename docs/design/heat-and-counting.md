@@ -64,7 +64,7 @@ a dead Worker cannot keep a key prewarmed. Owner: `HeatDirectory`, `VersionGuard
 **A decision from a dead incarnation never installs a lease.** `grant` first checks the incoming
 stamp against the health view, exactly as `isClusterHot` checks a resident one. Without that check,
 a HOT left in the queue when a Worker restarts or dies installed a lease and returned
-`newlyHot = true`; `prewarmIfAbsent` then called `isClusterHot`, which pruned the lease and queued
+`newlyHot = true`; `WarmGate.prewarm` (via `HotContext.prewarm()`) then called `isClusterHot`, which pruned the lease and queued
 `onCool(CoolEvent(..., INCARNATION_DEAD, false))` on the notification executor while the dispatcher
 thread was already running `HeatListener.onHot`. The two callbacks could arrive cool-first, leaving
 the caller's hot state permanently set for a key no Worker owns. A skipped incoming decision is reported through
@@ -82,10 +82,9 @@ tombstone, because overwriting another owner's tombstone would let an older HOT 
 pass the version guard and resurrect. A COOL from an already-dead incarnation never revokes a live
 lease: only a same-node, same-epoch HOT lease is pair-closed with `INCARNATION_DEAD`, the one case
 where the dead COOL is the last chance to emit the matching `onCool`. The ring rebuild runs before
-the compute so the bin lock never walks the health view. The rebuild triggers when either the
-resident owner or the sender is missing from the local ring: a Worker that just joined can take a
-shard before this node's ring observes the membership change, and checking only the owner rejected
-that legitimate COOL as a ghost. Owner: `HeatDirectory.revoke`, `HeatDirectory.isStaleCrossNodeCool`,
+the compute — unconditionally on every cross-node COOL so `WARMING -> ACTIVE` transitions of
+already-present Workers are never missed (see the cross-node reconcile entry below) — so the bin
+lock never walks the health view. Owner: `HeatDirectory.revoke`, `HeatDirectory.isStaleCrossNodeCool`,
 `HeatDirectory.reconcileRingForCrossNodeCool`.
 
 **A COOL or a takeover over a dead incarnation still ends the lease, on the dispatcher thread.**
@@ -122,7 +121,7 @@ Owner: `WorkerListener.applyDecision`, `HeatPolicy.onCool`, `CoolContext.cancelK
 `KeepWarm.cancelIfCold`, `HeatDirectory`.
 
 **A repeated HOT is not a new heat event.** `WorkerListener` puts `newlyHot` from the lease table on
-the decision's context, and the default handler prewarms only when `isNewlyHot()` is true and the
+the decision's context, and the default handler prewarms only when `newlyHot()` is true and the
 decision is not a connect-time snapshot. A repeat broadcast or a shard takeover over a live lease must
 not spend a load: with `keepWarm = OFF` it bypassed the pattern's opt-out, and for a key the source
 returns as absent it re-ran the loader on every broadcast. A snapshot is different for a live
@@ -219,9 +218,11 @@ renewals on, so a pattern that wants one declares `keepWarm` (or inherits the gl
 `KeepWarm` asks `resolveForKeepWarm`, which runs the complete longest-prefix resolution before it judges the
 trigger — a trigger scan over only the active prefixes would let `"users:vip:*"`'s `OFF` be
 bypassed by its parent (see [Key policy resolution and background warming](annotations-and-warming.md#key-policy-resolution-and-background-warming)). Owner:
-`KeyPolicyRegistry`, `KeyPolicyRegistry`, `Ttl`, `KeepWarm`. The shipped shape declared the two
+`KeyPolicyRegistry`, `KeyPolicyStore`, `Ttl`, `KeepWarm`. The shipped shape declared the two
 triggers on `@ZetaCached` and resolved them by namespace; a flat key has no derivable namespace at
-startup, so the declaration moved to the pattern registry and the annotation kept none.
+startup, so pattern declarations moved to `KeyPolicyRegistry` while `@ZetaCached` exposes
+`prewarm`/`keepWarm` (default `INHERIT`, requiring an explicit `pattern` when non-`INHERIT`) that
+register into the same `KeyPolicyStore`.
 
 **Every decision is sent once, and a same-incarnation batch is reduced.** `WorkerBroadcaster`
 publishes each HOT or COOL exactly once; the receiver's version guard makes a late duplicate

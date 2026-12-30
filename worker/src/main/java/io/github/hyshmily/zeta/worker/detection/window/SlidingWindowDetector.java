@@ -847,9 +847,9 @@ public class SlidingWindowDetector {
    * atomically by {@link ConcurrentHashMap#replace}; once it is gone, the next {@code putIfAbsent}
    * retries as a plain creation.
    *
-   * <p>Only a promotion candidate ({@code needSum}) pays the tracked-key admission sample. An
-   * already-hot report has a registry seat and must be recorded even at the cap, or the cool-down
-   * reads zero for a key that is still being served.
+   * <p>Non-seat candidates ({@code !bypassCap}) pay the tracked-key admission sample. Seat-holding
+   * reports ({@code bypassCap}) bypass the cap so a cold flood cannot erase an active or shadow-hot
+   * window and cause false {@code LOW_QPS} cooling.
    *
    * @param delta     the count to install in a fresh window or add on a lost race, including any
    *                  {@link AdmissionGate} prior count carried by the winning transition
@@ -1116,10 +1116,10 @@ public class SlidingWindowDetector {
    */
   private long windowSumAtSlice(String key, long nowSlice) {
     KeyWindow window = windows.get(key);
-    if (window == null) {
-      return 0L;
-    }
+    return window == null ? 0L : liveSum(window, nowSlice);
+  }
 
+  private long liveSum(KeyWindow window, long nowSlice) {
     long lastSlice = window.lastSlice;
     if (lastSlice == KeyWindow.EVICTED) {
       // The evictor tombstoned the entry before removing the mapping; a reader that raced the
@@ -1221,6 +1221,8 @@ public class SlidingWindowDetector {
     .thenComparingLong(ApproachingKey::windowSum)
     .thenComparing(ApproachingKey::key, Comparator.reverseOrder());
 
+  private static final Comparator<ApproachingKey> APPROACHING_BEST_FIRST = APPROACHING_WORSE_FIRST.reversed();
+
   /**
    * Returns up to {@code limit} non-hot live keys whose window sum is at least 50% of their
    * governing rule's {@code hotCount}, ordered by {@code ratio} descending, {@code windowSum}
@@ -1241,12 +1243,10 @@ public class SlidingWindowDetector {
     long nowSlice = sliceIndex(nowMonoMs);
     PriorityQueue<ApproachingKey> heap = new PriorityQueue<>(Math.min(limit, 64) + 1, APPROACHING_WORSE_FIRST);
     windows.forEach((key, window) -> {
-      long lastSlice = window.lastSlice;
-      if (lastSlice == KeyWindow.EVICTED || nowSlice - lastSlice > windowSize || isHot.test(key)) {
+      if (isHot.test(key)) {
         return;
       }
-      long silenceSlices = Math.max(0L, nowSlice - lastSlice);
-      long windowSum = sumWindow(window, lastSlice, (int) (windowSize + 1 - silenceSlices));
+      long windowSum = liveSum(window, nowSlice);
       if (windowSum <= 0L) {
         return;
       }
@@ -1278,7 +1278,7 @@ public class SlidingWindowDetector {
       return List.of();
     }
     List<ApproachingKey> ordered = new ArrayList<>(heap);
-    ordered.sort(APPROACHING_WORSE_FIRST.reversed());
+    ordered.sort(APPROACHING_BEST_FIRST);
     return List.copyOf(ordered);
   }
 
@@ -1295,12 +1295,7 @@ public class SlidingWindowDetector {
       return;
     }
     windows.forEach((key, window) -> {
-      long lastSlice = window.lastSlice;
-      if (lastSlice == KeyWindow.EVICTED || nowSlice - lastSlice > windowSize) {
-        return;
-      }
-      long silenceSlices = Math.max(0L, nowSlice - lastSlice);
-      long sum = sumWindow(window, lastSlice, (int) (windowSize + 1 - silenceSlices));
+      long sum = liveSum(window, nowSlice);
       if (sum >= floor) {
         consumer.accept(key, sum);
       }

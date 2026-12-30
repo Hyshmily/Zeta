@@ -233,10 +233,7 @@ public final class ReloadableTls implements AutoCloseable {
       }
       if (bundleName != null && sslBundles != null) {
         sslBundles.addBundleUpdateHandler(bundleName, this::applyBundle);
-        started = true;
-        return;
-      }
-      if (!watchedFiles.isEmpty()) {
+      } else if (!watchedFiles.isEmpty()) {
         FileWatcher created = new FileWatcher("tls-" + role, watchedFiles, this::reloadPem);
         try {
           created.start();
@@ -245,8 +242,6 @@ public final class ReloadableTls implements AutoCloseable {
           throw e;
         }
         this.watcher = created;
-        this.started = true;
-        return;
       }
       started = true;
     } finally {

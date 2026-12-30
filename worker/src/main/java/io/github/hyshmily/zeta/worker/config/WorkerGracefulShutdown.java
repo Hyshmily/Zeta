@@ -29,8 +29,9 @@ import org.springframework.context.SmartLifecycle;
 
 /**
  * First phase of Worker shutdown: marks readiness {@link ReadinessState#REFUSING_TRAFFIC}, notifies
- * draining listeners (heartbeats), and waits {@code drainDelayMs} so load balancers and DNS remove
- * the pod before gRPC drains.
+ * draining listeners (heartbeats), runs best-effort shutdown snapshot exports outside the lifecycle
+ * lock, and waits out any remaining {@code drainDelayMs} (minus export duration) so load balancers
+ * and DNS remove the pod before gRPC drains.
  */
 @Internal
 @Slf4j

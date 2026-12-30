@@ -17,6 +17,7 @@ package io.github.hyshmily.zeta.worker.detection.rule;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.util.Internal;
 import io.github.hyshmily.zeta.util.TimeSource;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingTarget;
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -33,19 +35,46 @@ import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Resolves active and shadow rules against an atomically swappable {@link RuleSet} snapshot and
- * caches per-key pattern resolutions.
+ * Resolves active and shadow rules against an atomically swappable {@link RuleSet} snapshot, caches
+ * per-key pattern resolutions, and serializes live reloads and runtime shadow mutations
+ * ({@link #upsert}, {@link #promote}, {@link #discard}).
  *
  * <p>Active rules and shadow rules each own an immutable {@link MatchIndex}; when no shadow rules
  * exist, no shadow index is allocated. Effective {@code EXACT} keys are indexed directly and bypass
  * the match cache. Reloads publish a new immutable {@link View}, reuse matching traffic windows and
  * surge trackers across edits and mode flips, and reset counters whenever a rule switches between
- * {@link RuleMode#ACTIVE} and {@link RuleMode#SHADOW}.
+ * {@link HotKeyRule.Mode#ACTIVE} and {@link HotKeyRule.Mode#SHADOW}. Runtime mutations mark the
+ * published snapshot as a non-persisted override ({@code persisted=false}) until the next file
+ * reload clears the flag.
  *
  * <p>design decisions: worker detection
  */
 @Slf4j
 public class RuleResolver {
+
+  /**
+   * Validation boundary translating an external payload into a {@link HotKeyRule} at {@code order}.
+   * Implemented by the configuration layer so {@code detection} stays acyclic with {@code config}.
+   */
+  @Internal
+  @FunctionalInterface
+  public interface RuleCompiler {
+    HotKeyRule compile(Map<String, Object> payload, int order);
+  }
+
+  /** Outcome of one runtime rule mutation ({@code upsert}, {@code promote}, or {@code discard}). */
+  @Internal
+  public record MutationResult(
+    boolean changed,
+    String ruleId,
+    HotKeyRule.Mode mode,
+    List<String> replacedActiveRuleIds,
+    String rulesHash,
+    int rulesCount,
+    long reloads,
+    boolean runtimeOverride,
+    boolean persisted
+  ) {}
 
   /** Floor for each match cache, so a tiny HOT capacity still gets a usable cache. */
   private static final int MIN_CACHE_SIZE = 1_024;
@@ -173,8 +202,8 @@ public class RuleResolver {
    * Atomically publishes {@code newRuleSet} if its fingerprint differs from the active snapshot.
    *
    * <p>A non-override reload clears {@link #isRuntimeOverride()} even when {@code rulesHash}
-   * matches. Counters are reused only when both rule id and {@link RuleMode} stay unchanged; traffic
-   * windows and surge trackers are reused whenever {@code (id, type, pattern)} match.
+   * matches. Counters are reused only when both rule id and {@link HotKeyRule.Mode} stay unchanged;
+   * traffic windows and surge trackers are reused whenever {@code (id, type, pattern)} match.
    *
    * @param newRuleSet      validated candidate rule set
    * @param runtimeOverride {@code true} for in-memory Actuator overrides; {@code false} for file reloads
@@ -186,25 +215,166 @@ public class RuleResolver {
     }
   }
 
-  /** Executes an atomic read-modify-reload mutation under {@link #reloadLock}. */
-  RuleAdmin.MutationResult mutate(Function<RuleSet, MutationPlan> planner) {
+  /**
+   * Inserts a new {@link HotKeyRule.Mode#SHADOW} rule or replaces an existing shadow rule with the
+   * same id, preserving its declaration order.
+   *
+   * @param payload  external rule specification validated via {@code compiler}
+   * @param compiler configuration-layer rule compiler
+   * @return mutation outcome
+   */
+  @Internal
+  public MutationResult upsert(@Nullable Map<String, Object> payload, RuleCompiler compiler) {
+    if (payload == null || payload.isEmpty()) {
+      throw new IllegalArgumentException("upsert payload must not be empty");
+    }
     synchronized (reloadLock) {
-      MutationPlan plan = planner.apply(snapshot.ruleSet);
-      boolean changed = reloadLocked(plan.nextRuleSet(), plan.runtimeOverride());
-      return new RuleAdmin.MutationResult(
-        changed,
-        plan.result().ruleId(),
-        plan.result().mode(),
-        plan.result().replacedActiveRuleIds(),
-        snapshot.hash,
-        snapshot.ruleSet.rules().size(),
-        reloadCount.get(),
-        runtimeOverride,
-        false
-      );
+      RuleSet current = snapshot.ruleSet;
+      List<HotKeyRule> rules = current.rules();
+      HotKeyRule probe = compiler.compile(payload, nextOrder(rules));
+      if (!probe.isShadow()) {
+        throw new IllegalArgumentException("upsert only accepts SHADOW rules; use promote to activate a rule");
+      }
+      String id = probe.id();
+      if (id.equals(current.defaultRule().id())) {
+        throw new IllegalArgumentException("cannot upsert reserved default rule '" + id + "'");
+      }
+
+      List<HotKeyRule> updated = new ArrayList<>(rules.size() + 1);
+      boolean replaced = false;
+      for (HotKeyRule existing : rules) {
+        if (existing.id().equals(id)) {
+          if (!existing.isShadow()) {
+            throw new IllegalArgumentException(
+              "cannot overwrite ACTIVE rule '" + id + "' with upsert; use a distinct SHADOW rule id"
+            );
+          }
+          updated.add(probe.withOrder(existing.order()));
+          replaced = true;
+        } else {
+          updated.add(existing);
+        }
+      }
+      if (!replaced) {
+        updated.add(probe);
+      }
+
+      boolean changed = reloadLocked(RuleSet.of(updated, current.defaultRule()), true);
+      return mutationResult(changed, id, probe.mode(), List.of());
     }
   }
 
+  /**
+   * Promotes a {@link HotKeyRule.Mode#SHADOW} rule to {@link HotKeyRule.Mode#ACTIVE}, optionally
+   * removing any existing active rule with identical {@code (type, pattern)}.
+   *
+   * @param ruleId                id of the shadow rule to promote
+   * @param replaceMatchingActive when {@code true}, remove active rules sharing {@code (type, pattern)}
+   * @return mutation outcome listing any replaced active rule ids
+   */
+  @Internal
+  public MutationResult promote(@Nullable String ruleId, boolean replaceMatchingActive) {
+    String id = requireRuleId(ruleId);
+    synchronized (reloadLock) {
+      RuleSet current = snapshot.ruleSet;
+      HotKeyRule target = requireExplicitRule(current, id);
+      if (!target.isShadow()) {
+        throw new IllegalArgumentException("rule '" + id + "' is already ACTIVE");
+      }
+
+      List<HotKeyRule> updated = new ArrayList<>(current.rules().size());
+      List<String> replacedIds = new ArrayList<>();
+      for (HotKeyRule existing : current.rules()) {
+        if (existing.id().equals(id)) {
+          updated.add(target.withMode(HotKeyRule.Mode.ACTIVE));
+        } else if (replaceMatchingActive && !existing.isShadow() && sameMatcher(existing, target)) {
+          replacedIds.add(existing.id());
+        } else {
+          updated.add(existing);
+        }
+      }
+
+      boolean changed = reloadLocked(RuleSet.of(updated, current.defaultRule()), true);
+      return mutationResult(changed, id, HotKeyRule.Mode.ACTIVE, List.copyOf(replacedIds));
+    }
+  }
+
+  /**
+   * Deletes a {@link HotKeyRule.Mode#SHADOW} rule; refuses active and default rules as a guardrail.
+   *
+   * @param ruleId id of the shadow rule to remove
+   * @return mutation outcome
+   */
+  @Internal
+  public MutationResult discard(@Nullable String ruleId) {
+    String id = requireRuleId(ruleId);
+    synchronized (reloadLock) {
+      RuleSet current = snapshot.ruleSet;
+      HotKeyRule target = requireExplicitRule(current, id);
+      if (!target.isShadow()) {
+        throw new IllegalArgumentException("cannot discard ACTIVE rule '" + id + "'");
+      }
+
+      List<HotKeyRule> updated = new ArrayList<>(current.rules().size() - 1);
+      for (HotKeyRule existing : current.rules()) {
+        if (!existing.id().equals(id)) {
+          updated.add(existing);
+        }
+      }
+
+      boolean changed = reloadLocked(RuleSet.of(updated, current.defaultRule()), true);
+      return mutationResult(changed, id, HotKeyRule.Mode.SHADOW, List.of());
+    }
+  }
+
+  @GuardedBy("reloadLock")
+  private MutationResult mutationResult(
+    boolean changed,
+    String ruleId,
+    HotKeyRule.Mode mode,
+    List<String> replacedActiveRuleIds
+  ) {
+    return new MutationResult(
+      changed,
+      ruleId,
+      mode,
+      replacedActiveRuleIds,
+      snapshot.hash,
+      snapshot.ruleSet.rules().size(),
+      reloadCount.get(),
+      runtimeOverride,
+      false
+    );
+  }
+
+  private static String requireRuleId(@Nullable String ruleId) {
+    if (ruleId == null || ruleId.isBlank()) {
+      throw new IllegalArgumentException("ruleId must not be blank");
+    }
+    return ruleId.trim();
+  }
+
+  private static HotKeyRule requireExplicitRule(RuleSet current, String id) {
+    if (id.equals(current.defaultRule().id())) {
+      throw new IllegalArgumentException("cannot modify reserved default rule '" + id + "'");
+    }
+    for (HotKeyRule rule : current.rules()) {
+      if (rule.id().equals(id)) {
+        return rule;
+      }
+    }
+    throw new IllegalArgumentException("unknown rule: " + id);
+  }
+
+  private static int nextOrder(List<HotKeyRule> rules) {
+    int max = -1;
+    for (HotKeyRule rule : rules) {
+      max = Math.max(max, rule.order());
+    }
+    return max + 1;
+  }
+
+  @GuardedBy("reloadLock")
   private boolean reloadLocked(RuleSet newRuleSet, boolean override) {
     View current = this.snapshot;
     if (newRuleSet.hash().equals(current.hash)) {
@@ -343,7 +513,7 @@ public class RuleResolver {
     return snapshot.hasSurgeRules;
   }
 
-  /** @return whether any {@link RuleMode#SHADOW} rule exists in the snapshot */
+  /** @return whether any {@link HotKeyRule.Mode#SHADOW} rule exists in the snapshot */
   public boolean hasShadowRules() {
     return snapshot.hasShadowRules();
   }
@@ -353,7 +523,7 @@ public class RuleResolver {
     return runtimeOverride;
   }
 
-  /** @return number of explicit {@link RuleMode#SHADOW} rules in the active snapshot */
+  /** @return number of explicit {@link HotKeyRule.Mode#SHADOW} rules in the active snapshot */
   public int shadowRuleCount() {
     return snapshot.shadowBindings.size();
   }
@@ -484,10 +654,7 @@ public class RuleResolver {
     Map<String, RuleBinding> exact = null;
     List<RuleBinding> scan = new ArrayList<>();
     for (HotKeyRule rule : ruleSet.activeRules()) {
-      RuleBinding binding = byId.get(rule.id());
-      if (binding == null) {
-        continue;
-      }
+      RuleBinding binding = Objects.requireNonNull(byId.get(rule.id()));
       if (rule.type() != MatchType.EXACT) {
         scan.add(binding);
       } else if (ruleSet.resolveActive(rule.pattern()) == rule) {
@@ -511,10 +678,7 @@ public class RuleResolver {
           if (exact == null) {
             exact = new HashMap<>();
           }
-          RuleBinding mapped = rule.isShadow() ? byId.get(rule.id()) : NO_SHADOW;
-          if (mapped != null) {
-            exact.put(rule.pattern(), mapped);
-          }
+          exact.put(rule.pattern(), rule.isShadow() ? Objects.requireNonNull(byId.get(rule.id())) : NO_SHADOW);
         }
       } else if (rule.isShadow()) {
         lastNonExactShadow = i;
@@ -524,12 +688,8 @@ public class RuleResolver {
     List<RuleBinding> scan = new ArrayList<>();
     for (int i = 0; i <= lastNonExactShadow; i++) {
       HotKeyRule rule = candidates.get(i);
-      if (rule.type() == MatchType.EXACT) {
-        continue;
-      }
-      RuleBinding binding = byId.get(rule.id());
-      if (binding != null) {
-        scan.add(binding);
+      if (rule.type() != MatchType.EXACT) {
+        scan.add(Objects.requireNonNull(byId.get(rule.id())));
       }
     }
     return MatchIndex.create(exact, scan, NO_SHADOW, cacheSize);
@@ -577,8 +737,6 @@ public class RuleResolver {
     binding.recordMatch();
     return binding;
   }
-
-  record MutationPlan(RuleSet nextRuleSet, boolean runtimeOverride, RuleAdmin.PlanResult result) {}
 
   /** Immutable exact-map, ordered scan array, and match cache shared by active and shadow planes. */
   private static final class MatchIndex {
@@ -651,13 +809,13 @@ public class RuleResolver {
     private final @Nullable MatchIndex shadowIndex;
     private final List<RuleBinding> shadowBindings;
     private final List<RuleBinding> bindings;
-    private final MatchIndex activeIndex;
     private final boolean staticActiveOnly;
+    private final MatchIndex activeIndex;
     private final boolean hasShareRules;
     private final boolean hasSurgeRules;
+    private final long warmWalkFloor;
     private final long minHotCount;
     private final long globalFloor;
-    private final long warmWalkFloor;
     private final RuleSet ruleSet;
     private final String hash;
 
@@ -715,14 +873,9 @@ public class RuleResolver {
       return warmWalkFloor;
     }
 
-    /** @return whether any {@link RuleMode#SHADOW} rule exists in this view */
+    /** @return whether any {@link HotKeyRule.Mode#SHADOW} rule exists in this view */
     public boolean hasShadowRules() {
       return shadowIndex != null;
-    }
-
-    /** @return whether this view indexes an effective active {@code EXACT} rule for {@code key} */
-    public boolean hasExactRule(String key) {
-      return activeIndex.exactRule(key) != null;
     }
 
     /** Returns the indexed effective active {@code EXACT} binding for {@code key}, or {@code null}. */

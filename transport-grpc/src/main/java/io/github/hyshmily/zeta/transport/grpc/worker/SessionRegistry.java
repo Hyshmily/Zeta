@@ -17,7 +17,6 @@ package io.github.hyshmily.zeta.transport.grpc.worker;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.github.hyshmily.zeta.transport.FrameSender;
-import io.github.hyshmily.zeta.transport.SessionTarget;
 import io.github.hyshmily.zeta.transport.wire.ByteWriter;
 import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireCodec;
@@ -43,7 +42,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
@@ -155,7 +153,7 @@ public final class SessionRegistry implements FrameSender {
     this.batchLingerMillis = batchLingerMillis;
     this.shards = new DeliveryShard[count];
     for (int i = 0; i < count; i++) {
-      this.shards[i] = new DeliveryShard();
+      this.shards[i] = new DeliveryShard(i);
     }
     this.fanoutExecutor = fanoutExecutor;
     this.lingerScheduler = lingerScheduler;
@@ -265,18 +263,8 @@ public final class SessionRegistry implements FrameSender {
     if (accepting != null && (registryClosed || !accepting.getAsBoolean())) {
       return null;
     }
-    int shardIndex = shardIndexOf(instanceId);
-    Session session = new Session(
-      instanceId,
-      shardIndex,
-      subscription,
-      observer,
-      capacity,
-      byteCapacity,
-      maxBatchBytes,
-      drainExecutor,
-      this::onClosed
-    );
+    DeliveryShard shard = shards[shardIndexOf(instanceId)];
+    Session session = new Session(instanceId, shard, subscription, observer, capacity, byteCapacity, drainExecutor);
     Session displaced = null;
     boolean refused = false;
     registryLock.lock();
@@ -333,15 +321,18 @@ public final class SessionRegistry implements FrameSender {
   /**
    * Updates the subscription of the live session belonging to {@code instanceId}.
    *
-   * @return a direct {@link SessionTarget} for the session when its canonical subscription changed,
-   *         or {@code null} otherwise
+   * @return a direct {@link FrameSender.Target} for the session when its canonical subscription
+   *         changed, or {@code null} otherwise
    */
-  public @Nullable SessionTarget updateSubscription(String instanceId, PrefixSubscription incoming, boolean additive) {
+  public FrameSender.@Nullable Target updateSubscription(
+    String instanceId,
+    PrefixSubscription incoming,
+    boolean additive
+  ) {
     Objects.requireNonNull(instanceId, "instanceId must not be null");
     Objects.requireNonNull(incoming, "incoming must not be null");
     boolean wakeShard = false;
     Session moved = null;
-    int shardIndex = -1;
     registryLock.lock();
     try {
       if (registryClosed) {
@@ -359,7 +350,6 @@ public final class SessionRegistry implements FrameSender {
       SubscriptionBucket from = Objects.requireNonNull(session.bucket, "registered session missing bucket");
       SubscriptionBucket to = getOrCreateBucketLocked(next);
       if (from != to) {
-        shardIndex = session.shardIndex;
         wakeShard = moveSessionLocked(session, from, to);
         rebuildRoutingLocked();
         moved = session;
@@ -367,10 +357,10 @@ public final class SessionRegistry implements FrameSender {
     } finally {
       registryLock.unlock();
     }
-    if (wakeShard) {
-      shards[shardIndex].scheduleDrain();
+    if (moved != null && wakeShard) {
+      moved.shard.scheduleDrain();
     }
-    return moved == null ? null : targetFor(moved);
+    return moved;
   }
 
   /** Offers one frame to every connected session. */
@@ -432,36 +422,11 @@ public final class SessionRegistry implements FrameSender {
   }
 
   /**
-   * Returns a single-session {@link SessionTarget} whose direct sends bypass
+   * Returns a single-session {@link FrameSender.Target} whose direct sends bypass
    * {@link SubscriptionBucket} straight into the session's permanent {@link DeliveryShard}.
    */
-  public SessionTarget targetFor(Session session) {
-    DeliveryShard shard = shards[session.shardIndex];
-    return new SessionTarget() {
-      @Override
-      public PrefixSubscription subscription() {
-        return session.subscription();
-      }
-
-      @Override
-      public int send(WireFrame frame) {
-        if (session.isClosed()) {
-          return 0;
-        }
-        int outcome;
-        synchronized (shard) {
-          outcome = shard.enqueueLocked(ShardDispatch.direct(frame, session, 1, false));
-        }
-        if (outcome < 0) {
-          dropped.incrementAndGet();
-          return 0;
-        }
-        if (outcome > 0) {
-          shard.scheduleDrain();
-        }
-        return 1;
-      }
-    };
+  public FrameSender.Target targetFor(Session session) {
+    return session;
   }
 
   /** Returns the live session count. */
@@ -598,8 +563,7 @@ public final class SessionRegistry implements FrameSender {
 
   @GuardedBy("registryLock")
   private boolean moveSessionLocked(Session session, SubscriptionBucket from, SubscriptionBucket to) {
-    int shardIndex = session.shardIndex;
-    DeliveryShard shard = shards[shardIndex];
+    DeliveryShard shard = session.shard;
     boolean wakeShard = false;
     ScheduledFuture<?> cancel = null;
     synchronized (from) {
@@ -768,35 +732,40 @@ public final class SessionRegistry implements FrameSender {
       if (node == null) {
         return accepted;
       }
-      if (allBuckets.length <= Long.SIZE) {
-        long seenMask = 0L;
-        int offset = 0;
-        int prefixLen = prefix.length();
-        while (node != null) {
-          int remaining = prefixLen - offset;
-          String edge = node.edge;
-          int edgeLen = edge.length();
-          int compare = Math.min(remaining, edgeLen);
-          for (int i = 0; i < compare; i++) {
-            if (edge.charAt(i) != prefix.charAt(offset + i)) {
-              return accepted;
-            }
+
+      boolean wide = allBuckets.length > Long.SIZE;
+      long seenMask = 0L;
+      long[] seenWords = wide ? new long[(allBuckets.length + 63) >>> 6] : null;
+      int offset = 0;
+      int prefixLen = prefix.length();
+      while (node != null) {
+        int remaining = prefixLen - offset;
+        String edge = node.edge;
+        int edgeLen = edge.length();
+        int compare = Math.min(remaining, edgeLen);
+        for (int i = 0; i < compare; i++) {
+          if (edge.charAt(i) != prefix.charAt(offset + i)) {
+            return accepted;
           }
-          if (remaining <= edgeLen) {
-            // Walk leaves without allocating seenMask[1] on the common single-branch case.
-            if (node.children.length == 0) {
-              for (int i = 0; i < node.buckets.length; i++) {
-                long bit = 1L << node.bucketIds[i];
-                if ((seenMask & bit) == 0L) {
-                  seenMask |= bit;
-                  accepted += node.buckets[i].enqueue(frame, excludeInstanceId, sync);
-                }
+        }
+        if (remaining <= edgeLen) {
+          if (!wide && node.children.length == 0) {
+            // Single-node hit within 64 buckets avoids allocating a bitset array.
+            for (int i = 0; i < node.buckets.length; i++) {
+              long bit = 1L << node.bucketIds[i];
+              if ((seenMask & bit) == 0L) {
+                seenMask |= bit;
+                accepted += node.buckets[i].enqueue(frame, excludeInstanceId, sync);
               }
-              return accepted;
             }
-            long[] seenHolder = { seenMask };
-            return accepted + collectSubtreeFast(node, frame, excludeInstanceId, sync, seenHolder);
+            return accepted;
           }
+          long[] words = seenWords != null ? seenWords : new long[] { seenMask };
+          return accepted + collectSubtree(node, frame, excludeInstanceId, sync, words);
+        }
+        if (seenWords != null) {
+          accepted += emitNode(node, frame, excludeInstanceId, sync, seenWords);
+        } else {
           for (int i = 0; i < node.buckets.length; i++) {
             long bit = 1L << node.bucketIds[i];
             if ((seenMask & bit) == 0L) {
@@ -804,96 +773,28 @@ public final class SessionRegistry implements FrameSender {
               accepted += node.buckets[i].enqueue(frame, excludeInstanceId, sync);
             }
           }
-          offset += edgeLen;
-          node = node.findChild(prefix.charAt(offset));
         }
-        return accepted;
-      }
-      long[] seenWords = new long[(allBuckets.length + 63) >>> 6];
-      return accepted + collectPrefixWide(node, prefix, 0, frame, excludeInstanceId, sync, seenWords);
-    }
-
-    private static int collectSubtreeFast(
-      RadixNode node,
-      WireFrame frame,
-      @Nullable String excludeInstanceId,
-      boolean sync,
-      long[] seenMask
-    ) {
-      int accepted = emitNodeFast(node, frame, excludeInstanceId, sync, seenMask);
-      for (RadixNode child : node.children) {
-        accepted += collectSubtreeFast(child, frame, excludeInstanceId, sync, seenMask);
+        offset += edgeLen;
+        node = node.findChild(prefix.charAt(offset));
       }
       return accepted;
     }
 
-    private static int emitNodeFast(
-      RadixNode node,
-      WireFrame frame,
-      @Nullable String excludeInstanceId,
-      boolean sync,
-      long[] seenMask
-    ) {
-      int accepted = 0;
-      SubscriptionBucket[] buckets = node.buckets;
-      int[] ids = node.bucketIds;
-      long mask = seenMask[0];
-      for (int i = 0; i < buckets.length; i++) {
-        long bit = 1L << ids[i];
-        if ((mask & bit) != 0L) {
-          continue;
-        }
-        mask |= bit;
-        accepted += buckets[i].enqueue(frame, excludeInstanceId, sync);
-      }
-      seenMask[0] = mask;
-      return accepted;
-    }
-
-    private static int collectPrefixWide(
-      RadixNode node,
-      String prefix,
-      int offset,
-      WireFrame frame,
-      @Nullable String excludeInstanceId,
-      boolean sync,
-      long[] seenWords
-    ) {
-      int remaining = prefix.length() - offset;
-      String edge = node.edge;
-      int edgeLen = edge.length();
-      int compare = Math.min(remaining, edgeLen);
-      for (int i = 0; i < compare; i++) {
-        if (edge.charAt(i) != prefix.charAt(offset + i)) {
-          return 0;
-        }
-      }
-      if (remaining <= edgeLen) {
-        return collectSubtreeWide(node, frame, excludeInstanceId, sync, seenWords);
-      }
-      int accepted = emitNodeWide(node, frame, excludeInstanceId, sync, seenWords);
-      RadixNode child = node.findChild(prefix.charAt(offset + edgeLen));
-      if (child != null) {
-        accepted += collectPrefixWide(child, prefix, offset + edgeLen, frame, excludeInstanceId, sync, seenWords);
-      }
-      return accepted;
-    }
-
-    private static int collectSubtreeWide(
+    private static int collectSubtree(
       RadixNode node,
       WireFrame frame,
       @Nullable String excludeInstanceId,
       boolean sync,
       long[] seenWords
     ) {
-      int accepted = emitNodeWide(node, frame, excludeInstanceId, sync, seenWords);
+      int accepted = emitNode(node, frame, excludeInstanceId, sync, seenWords);
       for (RadixNode child : node.children) {
-        accepted += collectSubtreeWide(child, frame, excludeInstanceId, sync, seenWords);
+        accepted += collectSubtree(child, frame, excludeInstanceId, sync, seenWords);
       }
       return accepted;
     }
 
-    private static int emitNodeWide(
+    private static int emitNode(
       RadixNode node,
       WireFrame frame,
       @Nullable String excludeInstanceId,
@@ -1129,7 +1030,7 @@ public final class SessionRegistry implements FrameSender {
 
     @GuardedBy("this")
     private void addMemberLocked(Session session) {
-      int shardIndex = session.shardIndex;
+      int shardIndex = session.shard.index;
       Map<String, Session> members = membersByShard[shardIndex];
       if (members == null) {
         members = new HashMap<>(4);
@@ -1142,7 +1043,7 @@ public final class SessionRegistry implements FrameSender {
 
     @GuardedBy("this")
     private boolean removeMemberLocked(Session session) {
-      int shardIndex = session.shardIndex;
+      int shardIndex = session.shard.index;
       Map<String, Session> members = membersByShard[shardIndex];
       if (members != null && members.remove(session.instanceId(), session)) {
         sessionsByShard[shardIndex] = members.isEmpty() ? EMPTY_SESSIONS : members.values().toArray(Session[]::new);
@@ -1159,37 +1060,11 @@ public final class SessionRegistry implements FrameSender {
 
     @GuardedBy("this")
     private boolean copyCarryoverLocked(Session session, DeliveryShard shard) {
-      String instanceId = session.instanceId();
-      boolean wake = false;
       synchronized (shard) {
-        if (controlQueue != null) {
-          for (PendingEntry entry : controlQueue) {
-            if (instanceId.equals(entry.excludeInstanceId)) {
-              continue;
-            }
-            int outcome = shard.enqueueLocked(ShardDispatch.direct(entry.frame, session, 1, false));
-            if (outcome < 0) {
-              dropped.incrementAndGet();
-            } else if (outcome > 0) {
-              wake = true;
-            }
-          }
-        }
-        if (syncQueue != null) {
-          for (PendingEntry entry : syncQueue) {
-            if (instanceId.equals(entry.excludeInstanceId)) {
-              continue;
-            }
-            int outcome = shard.enqueueLocked(ShardDispatch.direct(entry.frame, session, 1, true));
-            if (outcome < 0) {
-              dropped.incrementAndGet();
-            } else if (outcome > 0) {
-              wake = true;
-            }
-          }
-        }
+        boolean wakeControl = shard.copyCarryoverLocked(controlQueue, session, false);
+        boolean wakeSync = shard.copyCarryoverLocked(syncQueue, session, true);
+        return wakeControl || wakeSync;
       }
-      return wake;
     }
 
     private int enqueue(WireFrame frame, @Nullable String excludeInstanceId, boolean sync) {
@@ -1230,10 +1105,7 @@ public final class SessionRegistry implements FrameSender {
 
         if (!draining) {
           if (shouldFlushNowLocked()) {
-            lingerGen++;
-            lingerArmed = false;
-            cancel = takeLingerFutureLocked();
-            draining = true;
+            cancel = startDrainLocked();
             action = 1;
           } else if (!lingerArmed) {
             armedGen = ++lingerGen;
@@ -1325,27 +1197,19 @@ public final class SessionRegistry implements FrameSender {
 
     private void expediteLinger() {
       ScheduledFuture<?> cancel;
-      boolean schedule;
       synchronized (this) {
         if (closed || draining || !hasQueuedLocked()) {
           return;
         }
-        lingerGen++;
-        lingerArmed = false;
-        cancel = takeLingerFutureLocked();
-        draining = true;
-        schedule = true;
+        cancel = startDrainLocked();
       }
       if (cancel != null) {
         cancel.cancel(false);
       }
-      if (schedule) {
-        scheduleDrain();
-      }
+      scheduleDrain();
     }
 
     private void onLingerExpired(long gen) {
-      boolean schedule;
       synchronized (this) {
         if (closed || !lingerArmed || lingerGen != gen || draining || !hasQueuedLocked()) {
           return;
@@ -1353,11 +1217,8 @@ public final class SessionRegistry implements FrameSender {
         lingerArmed = false;
         lingerFuture = null;
         draining = true;
-        schedule = true;
       }
-      if (schedule) {
-        scheduleDrain();
-      }
+      scheduleDrain();
     }
 
     private boolean awaitPending(long deadline) {
@@ -1369,10 +1230,7 @@ public final class SessionRegistry implements FrameSender {
             return false;
           }
           if (!draining && lingerArmed && hasQueuedLocked()) {
-            lingerGen++;
-            lingerArmed = false;
-            cancel = takeLingerFutureLocked();
-            draining = true;
+            cancel = startDrainLocked();
             expedite = true;
           } else {
             long remainingMillis = deadline - TimeSource.monotonicMillis();
@@ -1393,6 +1251,14 @@ public final class SessionRegistry implements FrameSender {
           scheduleDrain();
         }
       }
+    }
+
+    @GuardedBy("this")
+    private @Nullable ScheduledFuture<?> startDrainLocked() {
+      lingerGen++;
+      lingerArmed = false;
+      draining = true;
+      return takeLingerFutureLocked();
     }
 
     private void closeQueue() {
@@ -1668,18 +1534,15 @@ public final class SessionRegistry implements FrameSender {
         if (members.length == 0) {
           continue;
         }
-        String shardExclude = s == excludeShard ? excludeInstanceId : null;
+        String shardExclude = null;
         int recipients = members.length;
-        if (shardExclude != null) {
-          boolean present = false;
-          for (Session member : members) {
-            if (shardExclude.equals(member.instanceId())) {
-              present = true;
-              break;
+        if (s == excludeShard && excludeInstanceId != null) {
+          Map<String, Session> shardMembers = membersByShard[s];
+          if (shardMembers != null && shardMembers.containsKey(excludeInstanceId)) {
+            if (--recipients == 0) {
+              continue;
             }
-          }
-          if (present && --recipients == 0) {
-            continue;
+            shardExclude = excludeInstanceId;
           }
         }
         DeliveryShard shard = shards[s];
@@ -1743,12 +1606,18 @@ public final class SessionRegistry implements FrameSender {
     return tag == WireFrame.TAG_HEARTBEAT || tag == WireFrame.TAG_HOT_SNAPSHOT;
   }
 
+  private static boolean isBatchable(WireFrame frame) {
+    byte tag = frame.tag();
+    return tag != WireFrame.TAG_BATCH && tag != WireFrame.TAG_SUBSCRIBE && !isImmediate(frame);
+  }
+
   /**
    * Permanent fan-out shard serializing every {@link Session#offer} call for its pinned sessions.
    */
   private final class DeliveryShard {
 
     private final Runnable drainTask = this::drain;
+    private final int index;
 
     @GuardedBy("this")
     private final ArrayDeque<ShardDispatch> controlQueue = new ArrayDeque<>(INITIAL_QUEUE_CAPACITY);
@@ -1764,6 +1633,54 @@ public final class SessionRegistry implements FrameSender {
 
     @GuardedBy("this")
     private boolean closed;
+
+    private DeliveryShard(int index) {
+      this.index = index;
+    }
+
+    private int maxBatchBytes() {
+      return SessionRegistry.this.maxBatchBytes;
+    }
+
+    private void onSessionClosed(Session session) {
+      onClosed(session);
+    }
+
+    private int sendDirect(WireFrame frame, Session session) {
+      int outcome;
+      synchronized (this) {
+        outcome = enqueueLocked(ShardDispatch.direct(frame, session, 1, false));
+      }
+      if (outcome < 0) {
+        dropped.incrementAndGet();
+        return 0;
+      }
+      if (outcome > 0) {
+        scheduleDrain();
+      }
+      return 1;
+    }
+
+    @GuardedBy("this")
+    private boolean copyCarryoverLocked(@Nullable ArrayDeque<PendingEntry> queue, Session session, boolean sync) {
+      if (queue == null) {
+        return false;
+      }
+      String instanceId = session.instanceId();
+      boolean wake = false;
+      for (PendingEntry entry : queue) {
+        if (instanceId.equals(entry.excludeInstanceId)) {
+          continue;
+        }
+        int outcome = enqueueLocked(ShardDispatch.direct(entry.frame, session, 1, sync));
+        if (outcome < 0) {
+          dropped.incrementAndGet();
+        } else if (outcome > 0) {
+          wake = true;
+        }
+      }
+      return wake;
+    }
 
     /**
      * Enqueues one dispatch while holding {@code this}.
@@ -1917,27 +1834,25 @@ public final class SessionRegistry implements FrameSender {
    * <p>The session monitor is never held across {@code onNext}, {@code onCompleted}, or
    * {@code onClosed}, keeping writes and deregistration deadlock-free against outer locks.
    */
-  public static final class Session {
+  public static final class Session implements FrameSender.Target {
 
     private static final int SCHEDULED_BUDGET = 64;
 
     private final ServerCallStreamObserver<WireFrame> observer;
-    private final Consumer<Session> onClosed;
     private final Executor drainExecutor;
+    private final DeliveryShard shard;
     private final String instanceId;
-    private final int maxBatchBytes;
     private final int byteCapacity;
-    private final int shardIndex;
     private final int capacity;
 
     @GuardedBy("this")
-    private final ArrayDeque<WireFrame> controlPending = new ArrayDeque<>();
+    private final ArrayDeque<WireFrame> controlPending = new ArrayDeque<>(INITIAL_QUEUE_CAPACITY);
 
     @GuardedBy("this")
-    private final ArrayDeque<WireFrame> syncPending = new ArrayDeque<>();
+    private @Nullable ArrayDeque<WireFrame> syncPending;
 
-    private volatile PrefixSubscription subscription;
     private volatile @Nullable SubscriptionBucket bucket;
+    private volatile PrefixSubscription subscription;
     private volatile boolean registered;
     private volatile boolean closed;
 
@@ -1952,24 +1867,20 @@ public final class SessionRegistry implements FrameSender {
 
     private Session(
       String instanceId,
-      int shardIndex,
+      DeliveryShard shard,
       PrefixSubscription subscription,
       ServerCallStreamObserver<WireFrame> observer,
       int capacity,
       int byteCapacity,
-      int maxBatchBytes,
-      Executor drainExecutor,
-      Consumer<Session> onClosed
+      Executor drainExecutor
     ) {
       this.instanceId = instanceId;
-      this.shardIndex = shardIndex;
+      this.shard = shard;
       this.subscription = subscription;
       this.observer = observer;
       this.capacity = capacity;
       this.byteCapacity = byteCapacity;
-      this.maxBatchBytes = maxBatchBytes;
       this.drainExecutor = drainExecutor;
-      this.onClosed = onClosed;
       observer.setOnReadyHandler(this::resume);
       observer.setOnCancelHandler(this::close);
     }
@@ -1980,8 +1891,14 @@ public final class SessionRegistry implements FrameSender {
     }
 
     /** Returns the active canonical subscription for this session. */
+    @Override
     public PrefixSubscription subscription() {
       return subscription;
+    }
+
+    @Override
+    public int send(WireFrame frame) {
+      return closed ? 0 : shard.sendDirect(frame, this);
     }
 
     boolean isClosed() {
@@ -2089,37 +2006,27 @@ public final class SessionRegistry implements FrameSender {
     @GuardedBy("this")
     private BatchTake pollBatchLocked(int limit) {
       boolean sync = controlPending.isEmpty();
-      ArrayDeque<WireFrame> queue = sync ? syncPending : controlPending;
+      ArrayDeque<WireFrame> queue = sync ? Objects.requireNonNull(syncPending) : controlPending;
       WireFrame first = Objects.requireNonNull(queue.pollFirst());
       if (sync) {
         syncPendingBytes -= first.size();
       }
-      if (
-        limit <= 1 ||
-        queue.isEmpty() ||
-        first.tag() == WireFrame.TAG_BATCH ||
-        first.tag() == WireFrame.TAG_SUBSCRIBE ||
-        isImmediate(first)
-      ) {
+      if (limit <= 1 || queue.isEmpty() || !isBatchable(first)) {
         return new BatchTake(first, 1);
       }
 
+      int maxBytes = shard.maxBatchBytes();
       long batchBytes = 2L + ByteWriter.varIntSize(first.size()) + (long) first.size();
       WireFrame[] buf = null;
       int count = 1;
       while (count < limit) {
         WireFrame next = queue.peekFirst();
-        if (
-          next == null ||
-          next.tag() == WireFrame.TAG_BATCH ||
-          next.tag() == WireFrame.TAG_SUBSCRIBE ||
-          isImmediate(next)
-        ) {
+        if (next == null || !isBatchable(next)) {
           break;
         }
         int size = next.size();
         long cost = ByteWriter.varIntSize(size) + (long) size;
-        if (batchBytes + cost > maxBatchBytes) {
+        if (batchBytes + cost > maxBytes) {
           break;
         }
         queue.pollFirst();
@@ -2206,17 +2113,23 @@ public final class SessionRegistry implements FrameSender {
         return true;
       }
       int size = frame.size();
-      if (syncPending.size() >= capacity || size > byteCapacity - syncPendingBytes) {
+      ArrayDeque<WireFrame> syncQueue = syncPending;
+      int queued = syncQueue == null ? 0 : syncQueue.size();
+      if (queued >= capacity || size > byteCapacity - syncPendingBytes) {
         return false;
       }
-      syncPending.addLast(frame);
+      if (syncQueue == null) {
+        syncQueue = new ArrayDeque<>(INITIAL_QUEUE_CAPACITY);
+        syncPending = syncQueue;
+      }
+      syncQueue.addLast(frame);
       syncPendingBytes += size;
       return true;
     }
 
     @GuardedBy("this")
     private boolean hasPendingLocked() {
-      return !controlPending.isEmpty() || !syncPending.isEmpty();
+      return !controlPending.isEmpty() || (syncPending != null && !syncPending.isEmpty());
     }
 
     synchronized boolean markRegistered() {
@@ -2252,7 +2165,9 @@ public final class SessionRegistry implements FrameSender {
       }
       closed = true;
       controlPending.clear();
-      syncPending.clear();
+      if (syncPending != null) {
+        syncPending.clear();
+      }
       syncPendingBytes = 0L;
       return true;
     }
@@ -2264,14 +2179,14 @@ public final class SessionRegistry implements FrameSender {
         // Already cancelled or completed.
       } finally {
         if (registered) {
-          onClosed.accept(this);
+          shard.onSessionClosed(this);
         }
       }
     }
 
     /** Returns frames still queued for this session across both queues. */
     synchronized int pending() {
-      return controlPending.size() + syncPending.size();
+      return controlPending.size() + (syncPending == null ? 0 : syncPending.size());
     }
 
     /** Returns payload bytes still queued for the sync plane. */

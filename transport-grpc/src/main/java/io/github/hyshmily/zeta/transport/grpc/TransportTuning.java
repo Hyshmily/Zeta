@@ -49,7 +49,6 @@ public record TransportTuning(
   long batchLingerMillis
 ) {
   private static final long MAX_PERMIT_KEEP_ALIVE_MS = 7_500L;
-  private static final long MAX_BATCH_LINGER_MS = 100L;
   private static final long PERMIT_DENOMINATOR = 4L;
 
   /**
@@ -86,9 +85,9 @@ public record TransportTuning(
           keepAliveMillis
       );
     }
-    if (batchLingerMillis < 0L || batchLingerMillis > MAX_BATCH_LINGER_MS) {
+    if (batchLingerMillis < 0L || batchLingerMillis > TransportProperties.MAX_BATCH_LINGER_MS) {
       throw new IllegalArgumentException(
-        "batchLingerMillis must be in [0, " + MAX_BATCH_LINGER_MS + "], got " + batchLingerMillis
+        "batchLingerMillis must be in [0, " + TransportProperties.MAX_BATCH_LINGER_MS + "], got " + batchLingerMillis
       );
     }
   }

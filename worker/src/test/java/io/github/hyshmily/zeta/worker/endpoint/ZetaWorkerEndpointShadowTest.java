@@ -26,8 +26,6 @@ import io.github.hyshmily.zeta.worker.detection.lifecycle.CoolingWheels;
 import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleAdmin;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
@@ -59,7 +57,7 @@ class ZetaWorkerEndpointShadowTest {
     null,
     0.0d,
     0.0d,
-    RuleMode.ACTIVE
+    HotKeyRule.Mode.ACTIVE
   );
 
   private static ZetaWorkerEndpoint.TenantView createView(String app, String token) {
@@ -76,7 +74,7 @@ class ZetaWorkerEndpointShadowTest {
       null,
       0.0d,
       0.0d,
-      RuleMode.ACTIVE
+      HotKeyRule.Mode.ACTIVE
     );
     HotKeyRule shadowRule = new HotKeyRule(
       "prod-shadow",
@@ -91,7 +89,7 @@ class ZetaWorkerEndpointShadowTest {
       null,
       0.0d,
       0.0d,
-      RuleMode.SHADOW
+      HotKeyRule.Mode.SHADOW
     );
     WorkerDetectionMetrics metrics = new WorkerDetectionMetrics(null, app);
     SlidingWindowDetector detector = new SlidingWindowDetector(WINDOW, 100L, 0);
@@ -104,9 +102,6 @@ class ZetaWorkerEndpointShadowTest {
       null,
       0L,
       shadow
-    );
-    RuleAdmin admin = new RuleAdmin(resolver, (payload, order) ->
-      DetectionSettings.resolveSingleRule(WINDOW, DetectionSettings.parseRuleSpec(payload), order)
     );
     HotKeyRegistry registry = new HotKeyRegistry(
       16,
@@ -128,7 +123,7 @@ class ZetaWorkerEndpointShadowTest {
       token::equals,
       null,
       shadow,
-      admin,
+      (payload, order) -> DetectionSettings.resolveSingleRule(WINDOW, DetectionSettings.parseRuleSpec(payload), order),
       null
     );
   }

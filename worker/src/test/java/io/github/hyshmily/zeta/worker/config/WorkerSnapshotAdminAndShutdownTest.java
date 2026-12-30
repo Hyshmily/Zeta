@@ -32,7 +32,6 @@ import io.github.hyshmily.zeta.worker.detection.lifecycle.HotKeyRegistry;
 import io.github.hyshmily.zeta.worker.detection.rule.HotKeyRule;
 import io.github.hyshmily.zeta.worker.detection.rule.MatchType;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleBinding;
-import io.github.hyshmily.zeta.worker.detection.rule.RuleMode;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleResolver;
 import io.github.hyshmily.zeta.worker.detection.rule.RuleSet;
 import io.github.hyshmily.zeta.worker.detection.rule.ShadowTracker;
@@ -44,8 +43,6 @@ import io.github.hyshmily.zeta.worker.lifecycle.WorkerLifecycle;
 import io.github.hyshmily.zeta.worker.metrics.WorkerDetectionMetrics;
 import io.github.hyshmily.zeta.worker.snapshot.HotspotReplayer;
 import io.github.hyshmily.zeta.worker.snapshot.HotspotSnapshot;
-import io.github.hyshmily.zeta.worker.snapshot.SnapshotAdmin;
-import io.github.hyshmily.zeta.worker.snapshot.SnapshotSettings;
 import io.github.hyshmily.zeta.worker.snapshot.SnapshotStore;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -180,7 +177,7 @@ class WorkerSnapshotAdminAndShutdownTest {
     );
     ManualScheduledExecutor scheduler = new ManualScheduledExecutor();
     AtomicInteger sessions = new AtomicInteger(1);
-    SnapshotSettings snapSettings = new SnapshotSettings(
+    HotspotSnapshot.Settings snapSettings = new HotspotSnapshot.Settings(
       true,
       tempDir.toString(),
       "",
@@ -206,7 +203,6 @@ class WorkerSnapshotAdminAndShutdownTest {
       16,
       snapSettings
     );
-    SnapshotAdmin admin = new SnapshotAdmin("orders", store, replayer, registry, snapSettings);
     ZetaWorkerEndpoint endpoint = new ZetaWorkerEndpoint(
       Map.of(
         "orders",
@@ -224,7 +220,7 @@ class WorkerSnapshotAdminAndShutdownTest {
           null,
           null,
           null,
-          admin
+          replayer
         )
       ),
       KeyRedactor.of(false),
@@ -318,7 +314,7 @@ class WorkerSnapshotAdminAndShutdownTest {
       null,
       0.0d,
       0.0d,
-      RuleMode.SHADOW
+      HotKeyRule.Mode.SHADOW
     );
     RuleResolver rules = new RuleResolver(
       RuleSet.of(List.of(shadowRule), DEFAULT),
@@ -380,7 +376,7 @@ class WorkerSnapshotAdminAndShutdownTest {
       ignored -> {},
       ignored -> {}
     );
-    SnapshotSettings snapSettings = new SnapshotSettings(
+    HotspotSnapshot.Settings snapSettings = new HotspotSnapshot.Settings(
       true,
       tempDir.toString(),
       "",

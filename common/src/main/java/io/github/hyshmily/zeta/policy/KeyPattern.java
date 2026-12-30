@@ -240,6 +240,7 @@ public final class KeyPattern {
         "key pattern template must begin with a non-blank literal prefix, got: " + CacheKeysPolicy.formatForLog(pattern)
       );
     }
+
     int totalLiteralLength = 0;
     for (int i = 0; i < literals.size(); i++) {
       String part = literals.get(i);
@@ -305,13 +306,26 @@ public final class KeyPattern {
    * @return the non-negative index, or {@code -1} when {@code token} is not a positional index
    */
   public static int parseSlotIndex(String token) {
-    int length = token.length();
-    if (length == 0 || length > 10 || (length > 1 && token.charAt(0) == '0')) {
+    return parseSlotIndex(token, 0);
+  }
+
+  /**
+   * Parses a canonical non-negative integer index starting at {@code start} without leading zeros,
+   * signs, or substring allocation.
+   *
+   * @param text  the source text
+   * @param start inclusive start index within {@code text}
+   * @return the non-negative index, or {@code -1} when invalid or out of {@code int} range
+   */
+  public static int parseSlotIndex(String text, int start) {
+    int length = text.length();
+    int digits = length - start;
+    if (digits <= 0 || digits > 10 || (digits > 1 && text.charAt(start) == '0')) {
       return -1;
     }
     long value = 0L;
-    for (int i = 0; i < length; i++) {
-      int digit = token.charAt(i) - '0';
+    for (int i = start; i < length; i++) {
+      int digit = text.charAt(i) - '0';
       if (digit < 0 || digit > 9) {
         return -1;
       }
@@ -427,15 +441,11 @@ public final class KeyPattern {
     for (int j = 1; j < slotCount; j++) {
       String sep = literals[j];
       int pos = key.indexOf(sep, cursor + 1);
-      if (pos < 0) {
-        return false;
-      }
-      cursor = pos + sep.length();
-      if (cursor >= end) {
+      if (pos < 0 || (cursor = pos + sep.length()) >= end) {
         return false;
       }
     }
-    return cursor < end;
+    return true;
   }
 
   @Override

@@ -15,6 +15,7 @@
  */
 package io.github.hyshmily.zeta.transport;
 
+import io.github.hyshmily.zeta.transport.wire.PrefixSubscription;
 import io.github.hyshmily.zeta.transport.wire.WireFrame;
 import io.github.hyshmily.zeta.util.Internal;
 import org.jspecify.annotations.Nullable;
@@ -29,6 +30,16 @@ import org.jspecify.annotations.Nullable;
 @Internal
 @FunctionalInterface
 public interface FrameSender {
+  /**
+   * Single connected App downlink target exposing its active {@link PrefixSubscription} for
+   * snapshot filtering and direct delivery.
+   */
+  @Internal
+  interface Target extends FrameSender {
+    /** Returns the canonical subscription currently active for this session. */
+    PrefixSubscription subscription();
+  }
+
   /**
    * Offers one encoded frame to every target session represented by this sender.
    *

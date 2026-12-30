@@ -31,6 +31,12 @@
       "defaultValue": "30s"
     },
     {
+      "name": "zeta.transport.batch-linger",
+      "type": "java.time.Duration",
+      "description": "Worker-only micro-batching coalesce window per subscription bucket for decisions and sync frames into TAG_BATCH (0ms disables linger; valid range 0ms..100ms).",
+      "defaultValue": "2ms"
+    },
+    {
       "name": "zeta.transport.auth-tokens",
       "type": "java.util.List<java.lang.String>",
       "description": "Ordered shared bearer tokens for the x-zeta-auth header; Apps send the first entry and Workers accept any entry in constant time.",

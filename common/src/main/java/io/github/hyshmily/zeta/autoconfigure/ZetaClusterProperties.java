@@ -62,6 +62,9 @@ public class ZetaClusterProperties {
   /** Upper bound for the adaptive heartbeat RTO floor. */
   public static final long ADAPTIVE_FLOOR_MAX_MS = 3_000L;
 
+  /** Maximum literal entries accepted in {@link #subscriptions}; mirrors the wire subscribe limit. */
+  public static final int MAX_SUBSCRIPTIONS = 4096;
+
   private static final String WORKER_ENABLED_KEY = "zeta.worker.enabled";
   private static final String CLUSTER_ENABLED_KEY = "zeta.cluster.enabled";
   private static final String WORKERS_KEY = "zeta.workers";
@@ -96,9 +99,6 @@ public class ZetaClusterProperties {
   /** Explicit literal downlink key prefixes (or bare {@code "*"}) subscribed in addition to declared patterns. */
   @NotNull
   private List<String> subscriptions = new ArrayList<>();
-
-  /** Maximum literal entries accepted in {@link #subscriptions}; mirrors the wire subscribe limit. */
-  public static final int MAX_SUBSCRIPTIONS = 4096;
 
   /** Returns the configured heartbeat timeout in milliseconds. */
   public long heartbeatTimeoutMillis() {

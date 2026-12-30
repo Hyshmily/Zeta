@@ -29,11 +29,9 @@ import org.springframework.aot.hint.RuntimeHints;
 import org.springframework.beans.factory.aot.BeanRegistrationAotContribution;
 import org.springframework.beans.factory.aot.BeanRegistrationAotProcessor;
 import org.springframework.beans.factory.support.RegisteredBean;
-import org.springframework.core.ResolvableType;
 import org.springframework.core.annotation.AnnotationFilter;
 import org.springframework.core.annotation.MergedAnnotation;
 import org.springframework.core.annotation.MergedAnnotations;
-import org.springframework.core.annotation.RepeatableContainers;
 import org.springframework.util.ReflectionUtils;
 
 /**
@@ -43,22 +41,18 @@ import org.springframework.util.ReflectionUtils;
 @Internal
 public final class ZetaAnnotationAotProcessor implements BeanRegistrationAotProcessor {
 
-  private static final RepeatableContainers REPEATABLE_VERBS = RepeatableContainers.of(
-    ZetaInvalidate.class,
-    ZetaInvalidates.class
-  ).and(ZetaPuts.class, ZetaPut.class);
-
   @Override
   public @Nullable BeanRegistrationAotContribution processAheadOfTime(RegisteredBean registeredBean) {
     Class<?> beanClass = registeredBean.getBeanClass();
     Set<Class<?>> enumTypes = new LinkedHashSet<>();
-    Set<Class<?>> decoderTypes = new LinkedHashSet<>();
     List<Method> annotatedMethods = new ArrayList<>();
+    Set<Class<?>> decoderTypes = new LinkedHashSet<>();
+
     for (Method method : ReflectionUtils.getUniqueDeclaredMethods(beanClass)) {
       MergedAnnotations annotations = MergedAnnotations.from(
         method,
         MergedAnnotations.SearchStrategy.TYPE_HIERARCHY,
-        REPEATABLE_VERBS,
+        PlanResolver.REPEATABLE_VERBS,
         AnnotationFilter.PLAIN
       );
       if (!hasCacheVerb(annotations)) {
@@ -70,6 +64,7 @@ public final class ZetaAnnotationAotProcessor implements BeanRegistrationAotProc
     if (annotatedMethods.isEmpty()) {
       return null;
     }
+
     return (generationContext, beanRegistrationCode) -> {
       RuntimeHints hints = generationContext.getRuntimeHints();
       for (Method method : annotatedMethods) {
@@ -104,7 +99,7 @@ public final class ZetaAnnotationAotProcessor implements BeanRegistrationAotProc
     }
     Class<?>[] erased = method.getParameterTypes();
     for (int i = 0; i < erased.length; i++) {
-      Class<?> resolved = ResolvableType.forMethodParameter(method, i, beanClass).resolve(erased[i]);
+      Class<?> resolved = PlanResolver.resolveParameterType(method, i, beanClass, erased[i]);
       if (resolved.isEnum()) {
         enumTypes.add(resolved);
       }

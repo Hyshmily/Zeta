@@ -136,7 +136,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     this.ruleResolver = ruleResolver;
     this.tokenUpdater = tokenUpdater;
     this.identityUpdater = identityUpdater;
-    this.baseDefaults = copyDefaults(baseDefaults);
+    this.baseDefaults = DetectionSettings.copyDefaults(baseDefaults);
     this.baseRules = List.copyOf(baseRules);
     this.lastAppliedTokens = List.copyOf(initialAuthTokens);
     this.lastAppliedIdentities = List.copyOf(initialClientIdentities);
@@ -334,17 +334,6 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     return new Binder(ConfigurationPropertySources.from(sources));
   }
 
-  private static WorkerProperties.RuleDefaults copyDefaults(WorkerProperties.RuleDefaults source) {
-    WorkerProperties.RuleDefaults copy = new WorkerProperties.RuleDefaults();
-    copy.setHotQps(source.getHotQps());
-    copy.setHotShare(source.getHotShare());
-    copy.setSurgeRatio(source.getSurgeRatio());
-    copy.setCoolQps(source.getCoolQps());
-    copy.setCoolFor(source.getCoolFor());
-    copy.setCoolAfter(source.getCoolAfter());
-    return copy;
-  }
-
   @GuardedBy("reloadLock")
   private ReloadResult reloadFrom(Path path) {
     LoadedConfig loaded = loadConfig(path, window, baseDefaults, baseRules, true);
@@ -360,7 +349,7 @@ public final class WorkerConfigReloader implements RuleReloader, AutoCloseable, 
     }
 
     RuleSet newRuleSet = loaded.ruleSet();
-    boolean rulesReloaded = ruleResolver.reload(newRuleSet, false);
+    boolean rulesReloaded = ruleResolver.reload(newRuleSet);
     if (rulesReloaded) {
       log.info(
         "Reloaded rules from '{}': rules={}, rulesHash={}, reloads={}",

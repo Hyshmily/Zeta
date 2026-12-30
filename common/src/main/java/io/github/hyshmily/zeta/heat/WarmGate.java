@@ -74,6 +74,23 @@ public final class WarmGate {
     HotKeyCache cache,
     @Nullable HeatView heatView
   ) {
+    return prewarm(key, policies, cache, heatView, 0L, null);
+  }
+
+  /**
+   * Cluster-triggered prewarm variant with optional random dispersion jitter scheduled on
+   * {@code scheduler}. Runs the full admission gate sequence before drawing jitter so keys with no
+   * loader, an {@code OFF} trigger, a live resident, or a missing heat signal return immediately
+   * without queuing a delayed task, then re-runs the same gates when the delayed task fires.
+   */
+  public static CompletionStage<WarmOutcome> prewarm(
+    String key,
+    KeyPolicyStore policies,
+    HotKeyCache cache,
+    @Nullable HeatView heatView,
+    long prewarmJitterMs,
+    @Nullable ScheduledExecutorService scheduler
+  ) {
     if (!policies.isWarmEnabled()) {
       return WarmOutcome.DISABLED.stage();
     }
@@ -91,38 +108,24 @@ public final class WarmGate {
     if (heatView != null && !heatView.matches(policy.prewarm(), key)) {
       return WarmOutcome.TRIGGER_REJECTED.stage();
     }
+
+    if (prewarmJitterMs > 0L && scheduler != null && heatView != null) {
+      long delayMs = ThreadLocalRandom.current().nextLong(prewarmJitterMs + 1L);
+      if (delayMs > 0L) {
+        return scheduleDelayedPrewarm(key, policies, cache, heatView, delayMs, scheduler);
+      }
+    }
     return cache.warmAsync(key, loader, policy.ttl().hardTtlMs(), policy.ttl().softTtlMs());
   }
 
-  /**
-   * Cluster-triggered prewarm variant with optional random dispersion jitter scheduled on
-   * {@code scheduler}. Delegates the full admission gate sequence to {@link #prewarm(String,
-   * KeyPolicyStore, HotKeyCache, HeatView)} both immediately and when a delayed task fires, so
-   * there is a single owner for the gate order.
-   */
-  public static CompletionStage<WarmOutcome> prewarm(
+  private static CompletionStage<WarmOutcome> scheduleDelayedPrewarm(
     String key,
     KeyPolicyStore policies,
     HotKeyCache cache,
-    @Nullable HeatView heatView,
-    long prewarmJitterMs,
-    @Nullable ScheduledExecutorService scheduler
+    HeatView heatView,
+    long delayMs,
+    ScheduledExecutorService scheduler
   ) {
-    if (prewarmJitterMs <= 0L || scheduler == null || heatView == null) {
-      return prewarm(key, policies, cache, heatView);
-    }
-    if (!policies.isWarmEnabled()) {
-      return WarmOutcome.DISABLED.stage();
-    }
-    if (cache.hasLiveEntry(key)) {
-      return WarmOutcome.ALREADY_RESIDENT.stage();
-    }
-
-    long delayMs = ThreadLocalRandom.current().nextLong(prewarmJitterMs + 1L);
-    if (delayMs == 0L) {
-      return prewarm(key, policies, cache, heatView);
-    }
-
     DelayedPrewarmFuture result = new DelayedPrewarmFuture();
     try {
       ScheduledFuture<?> scheduled = scheduler.schedule(
@@ -146,10 +149,10 @@ public final class WarmGate {
         TimeUnit.MILLISECONDS
       );
       result.attach(scheduled);
+      return result;
     } catch (RejectedExecutionException rejected) {
-      result.complete(policies.isWarmEnabled() ? WarmOutcome.SATURATED : WarmOutcome.DISABLED);
+      return policies.isWarmEnabled() ? WarmOutcome.SATURATED.stage() : WarmOutcome.DISABLED.stage();
     }
-    return result;
   }
 
   private static final class DelayedPrewarmFuture extends CompletableFuture<WarmOutcome> {

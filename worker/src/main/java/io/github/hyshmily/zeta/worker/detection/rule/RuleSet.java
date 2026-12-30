@@ -25,22 +25,11 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * An immutable, totally ordered rule snapshot plus its derived promotion floor
- * and fingerprint.
+ * Immutable, totally ordered rule snapshot plus its derived promotion floors and fingerprint.
  *
- * <p>
- * The snapshot is built once from the Worker's startup configuration, so every derived fact —
- * precedence order, floor and fingerprint — is computed in the constructor and cannot disagree with
- * the rules.
- *
- * <p>
- * {@link #hash()} is a fingerprint of the effective rule text, computed once
- * per rule set and
- * exposed by the Worker's detection endpoint: every Worker loading the same
- * YAML computes the same
- * value, so comparing two Workers' endpoints is the observable signal that they
- * judge traffic
- * differently.
+ * <p>Precedence order, plane split, floors, and fingerprint are computed once at construction so
+ * they can never disagree. {@link #hash()} fingerprints the canonical rule text across Workers so
+ * mismatched rule sets surface immediately on {@code /actuator/zeta}.
  */
 public final class RuleSet {
 
@@ -100,7 +89,7 @@ public final class RuleSet {
    * the canonical text once.
    *
    * <p>Rule ids must be unique across both modes and the default rule so Micrometer tags and admin
-   * mutations identify exactly one rule. The default rule must be {@link RuleMode#ACTIVE}.
+   * mutations identify exactly one rule. The default rule must be {@link HotKeyRule.Mode#ACTIVE}.
    *
    * @param rules       the configured rules, in any order
    * @param defaultRule the active rule unmatched keys resolve to; never {@code null}
@@ -138,14 +127,14 @@ public final class RuleSet {
     return shadowRules;
   }
 
-  /** @return {@code true} when at least one {@link RuleMode#SHADOW} rule is configured */
+  /** @return {@code true} when at least one {@link HotKeyRule.Mode#SHADOW} rule is configured */
   public boolean hasShadowRules() {
     return !shadowRules.isEmpty();
   }
 
   /**
    * Candidate ordering across both planes: preserves {@link HotKeyRule} precedence while ranking
-   * {@link RuleMode#SHADOW} ahead of {@link RuleMode#ACTIVE} rules sharing identical
+   * {@link HotKeyRule.Mode#SHADOW} ahead of {@link HotKeyRule.Mode#ACTIVE} rules sharing identical
    * {@code (priority, type, pattern)}.
    */
   public List<HotKeyRule> candidateRules() {
@@ -248,17 +237,12 @@ public final class RuleSet {
       if (current.isShadow()) {
         continue;
       }
-      int promoted = -1;
       for (int j = i + 1; j < candidates.size(); j++) {
         HotKeyRule later = candidates.get(j);
         if (later.isShadow() && sameSlot(current, later)) {
-          promoted = j;
+          candidates.add(i, candidates.remove(j));
           break;
         }
-      }
-      if (promoted > i) {
-        HotKeyRule shadow = candidates.remove(promoted);
-        candidates.add(i, shadow);
       }
     }
     return List.copyOf(candidates);

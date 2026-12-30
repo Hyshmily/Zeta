@@ -216,7 +216,7 @@ public class ClusterHealth implements HealthView {
       } else {
         boolean wasAlive = aliveAt(record, now);
         WorkerState previousState = record.state;
-        WorkerState nextState = hb.state().ordinal() > previousState.ordinal() ? hb.state() : previousState;
+        WorkerState nextState = previousState.advanceTo(hb.state());
         startedDraining = previousState != WorkerState.DRAINING && nextState == WorkerState.DRAINING;
         activated = previousState == WorkerState.WARMING && nextState == WorkerState.ACTIVE;
         record.state = nextState;
@@ -625,8 +625,7 @@ public class ClusterHealth implements HealthView {
    */
   @Override
   public boolean isCurrentIncarnation(String workerId, long epoch) {
-    WorkerHealthRecord record = records.get(workerId);
-    return record != null && record.epoch == epoch && aliveAt(record, TimeSource.monotonicMillis());
+    return isCurrentIncarnation(workerId, epoch, TimeSource.monotonicMillis());
   }
 
   /**
@@ -772,8 +771,8 @@ public class ClusterHealth implements HealthView {
           }
           rttVar4xMs = Math.max(4L * MDEV_FLOOR_MS, rttVar4xMs + delta);
         }
-        long state = estimateOrWarmup;
-        estimateOrWarmup = state < -1L ? state + 1L : srttMs + rttVar4xMs;
+        long current = estimateOrWarmup;
+        estimateOrWarmup = current < -1L ? current + 1L : srttMs + rttVar4xMs;
       }
       aliveState = now;
     }

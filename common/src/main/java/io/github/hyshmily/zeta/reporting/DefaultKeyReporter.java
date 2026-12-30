@@ -31,7 +31,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Predicate;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.Nullable;
 
@@ -51,6 +50,12 @@ import org.jspecify.annotations.Nullable;
 @Slf4j
 @Internal
 public class DefaultKeyReporter implements KeyReporter {
+
+  /**
+   * Upper bound on report frame bytes before the first entry: tag (1), {@code id} (8),
+   * {@code timestamp} (8), {@code targetEpoch} (8), and declared entry count varint (5).
+   */
+  private static final long HEADER_BYTES = 30L;
 
   private final String appName;
   private final int consumerCount;
@@ -108,7 +113,7 @@ public class DefaultKeyReporter implements KeyReporter {
 
   /**
    * Starts the reporter and its background {@link Dispatcher}. Safe to invoke repeatedly; a
-   * previously failed start may be retried, while a stopped reporter ignores subsequent starts.
+   * failed start may be retried, while a stopped reporter ignores subsequent starts.
    */
   @Override
   public void start() {
@@ -281,46 +286,25 @@ public class DefaultKeyReporter implements KeyReporter {
     Set<String> activeNodes = snapshot.activeNodes();
     Set<String> warmingNodes = snapshot.warmingNodes();
     int capacity = activeNodes.size() + warmingNodes.size();
-    String[] targets = new String[capacity];
-    boolean[] warming = new boolean[capacity];
-    long[] epochs = new long[capacity];
     long now = TimeSource.monotonicMillis();
-    int activeCount = collectTargets(activeNodes, false, now, targets, epochs, warming, 0);
-    int totalCount = collectTargets(warmingNodes, true, now, targets, epochs, warming, activeCount);
+    String[] targets = new String[capacity];
+    long[] epochs = new long[capacity];
+    int activeCount = collectTargets(activeNodes, now, targets, epochs, 0);
+    int totalCount = collectTargets(warmingNodes, now, targets, epochs, activeCount);
     if (totalCount == 0) {
       dropWithoutWorker(keyCount, "No Worker node has a routable epoch");
       return null;
     }
-    int warmingCount = totalCount - activeCount;
-    boolean dualReport = activeCount > 0 && warmingCount > 0;
-    return new Admission(
-      current,
-      snapshot,
-      TimeSource.currentTimeMillis(),
-      targets,
-      epochs,
-      warming,
-      totalCount,
-      dualReport
-    );
+    return new Admission(current, snapshot, TimeSource.currentTimeMillis(), targets, epochs, activeCount, totalCount);
   }
 
-  private int collectTargets(
-    Set<String> nodes,
-    boolean isWarming,
-    long now,
-    String[] targets,
-    long[] epochs,
-    boolean[] warming,
-    int offset
-  ) {
+  private int collectTargets(Set<String> nodes, long now, String[] targets, long[] epochs, int offset) {
     int count = offset;
     for (String node : nodes) {
       long epoch = healthView.routableEpochOf(node, now);
       if (epoch != HealthView.UNKNOWN_EPOCH) {
         targets[count] = node;
         epochs[count] = epoch;
-        warming[count] = isWarming;
         count++;
       }
     }
@@ -378,7 +362,6 @@ public class DefaultKeyReporter implements KeyReporter {
     private final ConsistentHashRing.RingSnapshot snapshot;
     private final Map<String, Integer> bucketIndex;
     private final ShardBucket[] orderedBuckets;
-    private final Predicate<String> admitted;
     private final @Nullable ShardBucket sole;
     private final boolean dualReport;
 
@@ -389,14 +372,13 @@ public class DefaultKeyReporter implements KeyReporter {
       int targetCount = admission.count();
       int perShard = Math.max(1, keyCount / Math.max(1, targetCount));
       this.snapshot = admission.snapshot();
-      this.dualReport = admission.dualReport();
+      this.dualReport = admission.isDualReport();
       this.orderedBuckets = new ShardBucket[targetCount];
       this.bucketIndex = new HashMap<>(CollectionSizing.capacity(targetCount));
       for (int i = 0; i < targetCount; i++) {
         orderedBuckets[i] = new ShardBucket(perShard);
         bucketIndex.put(admission.targets()[i], i);
       }
-      this.admitted = bucketIndex::containsKey;
       this.sole = targetCount == 1 ? orderedBuckets[0] : null;
     }
 
@@ -474,7 +456,7 @@ public class DefaultKeyReporter implements KeyReporter {
     }
 
     private @Nullable ShardBucket routePrimaryFallback(String key) {
-      String fallback = snapshot.locatePrimary(key, admitted);
+      String fallback = snapshot.locatePrimary(key, bucketIndex::containsKey);
       if (fallback == null) {
         noteUnroutable(key, "locatePrimary returned null");
         return null;
@@ -490,7 +472,7 @@ public class DefaultKeyReporter implements KeyReporter {
 
   /**
    * Enqueues a single-target tide snapshot without allocating {@link Shards}, {@link HashMap},
-   * {@link Predicate}, or {@link ShardBucket}. Compacts into fresh arrays only if any entry carries
+   * or {@link ShardBucket}. Compacts into fresh arrays only if any entry carries
    * a {@code null} key or non-positive count.
    */
   private void enqueueSingleTarget(TideSnapshot batch, Admission admission) {
@@ -503,8 +485,6 @@ public class DefaultKeyReporter implements KeyReporter {
         return;
       }
     }
-    long deadlineNanos =
-      queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
     enqueueTarget(
       admission.targets()[0],
       admission.epochs()[0],
@@ -514,7 +494,7 @@ public class DefaultKeyReporter implements KeyReporter {
       counts,
       n,
       TimeSource.monotonicMillis(),
-      deadlineNanos,
+      offerDeadlineNanos(),
       false
     );
   }
@@ -539,8 +519,6 @@ public class DefaultKeyReporter implements KeyReporter {
     if (size == 0) {
       return;
     }
-    long deadlineNanos =
-      queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
     enqueueTarget(
       admission.targets()[0],
       admission.epochs()[0],
@@ -550,7 +528,7 @@ public class DefaultKeyReporter implements KeyReporter {
       validCounts,
       size,
       TimeSource.monotonicMillis(),
-      deadlineNanos,
+      offerDeadlineNanos(),
       false
     );
   }
@@ -559,7 +537,7 @@ public class DefaultKeyReporter implements KeyReporter {
    * Offers all sharded batches to the admitted {@link Dispatcher}: {@code ACTIVE} buckets enqueue
    * first under the shared whole-flush timeout budget, then {@code WARMING} dual-report buckets
    * enqueue non-blocking ({@code offer(batch, 0)}) so a slow warming Worker never stalls active
-   * traffic. During cold bootstrap ({@code !admission.dualReport()}), warming buckets are the
+   * traffic. During cold bootstrap ({@code !admission.isDualReport()}), warming buckets are the
    * primary targets and share the full offer budget with zero dual-report count.
    *
    * @param shards    per-target shard buckets ordered active-first
@@ -570,15 +548,15 @@ public class DefaultKeyReporter implements KeyReporter {
     Dispatcher current = admission.dispatcher();
     long enqueuedAt = TimeSource.monotonicMillis();
     ShardBucket[] buckets = shards.orderedBuckets();
-    long deadlineNanos =
-      queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
+    long deadlineNanos = offerDeadlineNanos();
+    boolean dualReport = admission.isDualReport();
 
     for (int i = 0, n = admission.count(); i < n; i++) {
       ShardBucket bucket = buckets[i];
       if (bucket.size == 0) {
         continue;
       }
-      boolean nonBlockingWarming = admission.dualReport() && admission.warming()[i];
+      boolean nonBlockingWarming = dualReport && admission.isWarming(i);
       enqueueTarget(
         admission.targets()[i],
         admission.epochs()[i],
@@ -592,6 +570,10 @@ public class DefaultKeyReporter implements KeyReporter {
         nonBlockingWarming
       );
     }
+  }
+
+  private long offerDeadlineNanos() {
+    return queueOfferTimeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(queueOfferTimeoutMs) : 0L;
   }
 
   private void enqueueTarget(
@@ -646,17 +628,11 @@ public class DefaultKeyReporter implements KeyReporter {
   /**
    * Returns how many entries, starting at {@code offset}, fit one report frame: at most
    * {@link ReportMessage#MAX_ENTRIES} and at most {@link ReportMessage#MAX_FRAME_BYTES} of encoded
-   * frame — header included.
+   * frame — header included (design decisions: reporting).
    *
-   * <p>The header is part of the budget, not slack outside it: a frame carries a tag, three
-   * fixed-width longs and the declared entry count before its first entry,
-   * and a frame one byte over {@code MAX_FRAME_BYTES} is refused whole by the transport. Sizing the
-   * entries alone let a shard fill the budget exactly and then push the header past it, so several
-   * hundred healthy keys disappeared with the one overlong key that completed the frame.
-   *
-   * <p>Always at least one entry. A single key larger than the whole budget must reach the
-   * transport, whose size guard reports it once and costs only that key; returning zero would leave
-   * this loop on the same offset forever.
+   * <p>The header ({@link #HEADER_BYTES}) is reserved out of the frame budget so an assembled frame
+   * never exceeds {@code MAX_FRAME_BYTES}. Always returns at least one entry when an entry remains,
+   * so a single overlong key is handed to the transport's size guard rather than stalling the loop.
    *
    * @param keys      the shard's key array
    * @param offset    the first entry of the frame
@@ -678,12 +654,6 @@ public class DefaultKeyReporter implements KeyReporter {
     }
     return count;
   }
-
-  /**
-   * Upper bound on report frame bytes before the first entry: tag (1), {@code id} (8),
-   * {@code timestamp} (8), {@code targetEpoch} (8), and declared entry count varint (5).
-   */
-  private static final long HEADER_BYTES = 30L;
 
   /**
    * Upper bound on one encoded entry: a varint byte length, the UTF-8 bytes of the key, and a
@@ -722,14 +692,17 @@ public class DefaultKeyReporter implements KeyReporter {
   }
 
   /**
-   * Per-flush admission snapshot capturing the active dispatcher, wire wall-clock timestamp and
-   * parallel arrays of admitted Worker node IDs and epochs.
+   * Per-flush admission snapshot capturing the active dispatcher, ring snapshot, wall-clock
+   * timestamp, and parallel arrays of admitted Worker node IDs and epochs with {@code ACTIVE}
+   * targets in {@code [0, activeCount)} and {@code WARMING} targets in {@code [activeCount, count)}.
    *
-   * @param dispatcher active dispatcher captured at admission
-   * @param timestamp  wall-clock milliseconds stamped on every shard batch
-   * @param targets    admitted Worker node IDs, valid over {@code [0, count)}
-   * @param epochs     captured epochs parallel to {@code targets}, valid over {@code [0, count)}
-   * @param count      number of admitted Workers (positive)
+   * @param dispatcher  active dispatcher captured at admission
+   * @param snapshot    immutable hash-ring snapshot reconciled for this flush
+   * @param timestamp   wall-clock milliseconds stamped on every shard batch
+   * @param targets     admitted Worker node IDs, valid over {@code [0, count)}
+   * @param epochs      captured epochs parallel to {@code targets}, valid over {@code [0, count)}
+   * @param activeCount number of admitted {@code ACTIVE} Workers in {@code [0, activeCount)}
+   * @param count       total number of admitted Workers (positive)
    */
   private record Admission(
     Dispatcher dispatcher,
@@ -737,10 +710,17 @@ public class DefaultKeyReporter implements KeyReporter {
     long timestamp,
     String[] targets,
     long[] epochs,
-    boolean[] warming,
-    int count,
-    boolean dualReport
-  ) {}
+    int activeCount,
+    int count
+  ) {
+    boolean isDualReport() {
+      return activeCount > 0 && count > activeCount;
+    }
+
+    boolean isWarming(int index) {
+      return index >= activeCount;
+    }
+  }
 
   /**
    * One target Worker's shard while it is being assembled: parallel arrays that grow by doubling.
@@ -825,9 +805,8 @@ public class DefaultKeyReporter implements KeyReporter {
     void start() {
       running = true;
       for (int i = 0; i < consumerCount; i++) {
-        // execute(), not submit(): the discarded Future of submit() captures any Error the loop
-        // throws and swallows it, so an OOM or linkage failure killed one consumer thread silently
-        // and permanently halved the publish capacity.
+        // execute(), not submit(): a discarded Future swallows Errors instead of surfacing them
+        // through the thread's uncaught exception handler.
         consumers.execute(this::consumeLoop);
       }
     }
